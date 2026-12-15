@@ -1,0 +1,15 @@
+.settings-section { display: flex; flex-direction: column; gap: var(--sp-4); max-inline-size: 860px; }
+.settings-section + .settings-section { padding-block-start: var(--sp-5); border-block-start: 1px solid var(--line-divider); }
+.setting-row, .inline-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-inline-size: 0; }
+.setting-row { justify-content: space-between; gap: var(--sp-3); }
+.setting-row > div:first-child { flex: 1 1 310px; min-inline-size: 0; }
+.inline-actions { overflow-wrap: anywhere; }
+.settings-section label { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.settings-section .field-select, [name="warmup_interval"] { inline-size: auto; max-inline-size: min(100%, 24em); }
+.field-input.short-number { inline-size: 7em; }
+.settings-section .field-hint { margin-block-start: var(--sp-1); }
+.settings-section .field-error { min-height: 0; }
+.settings-section fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.backup-section, .resume-option { overflow-wrap: anywhere; }
+.resume-option { padding-block: var(--sp-2); border-top: 1px solid var(--line-divider); }
+.settings-section h3 { font-size: var(--fs-body); font-weight: 600; }

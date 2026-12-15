@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>账号管理 · LoginFerry（号渡）</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <img src="/icon.svg" width="32" height="32" alt="">
+    <strong>LoginFerry（号渡）</strong>
+    <button id="end" class="quiet" hidden>断开</button>
+  </header>
+  <main>
+    <section id="pair">
+      <h1>连接这台电脑</h1>
+      <p>在电脑终端运行 <code>acct web</code>，然后输入终端显示的一次性配对码。</p>
+      <form id="pair-form" autocomplete="off">
+        <label for="code">配对码</label>
+        <input id="code" required autocapitalize="characters" spellcheck="false" autocorrect="off" maxlength="24" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="pair-note">
+        <small id="pair-note">配对码 2 分钟内有效。连接后可查看额度和切换电脑上的账号。</small>
+        <button type="submit" class="primary" id="connect">连接电脑</button>
+      </form>
+    </section>
+    <section id="roster" hidden>
+      <div class="top"><h1 tabindex="-1" id="title">电脑上的账号</h1><button class="quiet" id="refresh">刷新列表</button></div>
+      <p id="time"></p>
+      <div id="rows"></div>
+    </section>
+    <p id="message" role="status" aria-live="polite"></p>
+  </main>
+  <dialog id="confirm" aria-labelledby="heading" aria-describedby="impact">
+    <h2 id="heading">切换账号</h2>
+    <p id="target"></p>
+    <p id="impact"></p>
+    <div class="actions"><button id="cancel" autofocus>取消</button><button id="apply" class="primary">确认切换</button></div>
+  </dialog>
+</body>
+</html>

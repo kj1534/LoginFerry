@@ -1,0 +1,21 @@
+[package]
+name = "acct-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+acct-path-guard = { path = "../acct-path-guard" }
+acct-protocol = { path = "../acct-protocol" }
+base64.workspace = true
+chrono.workspace = true
+flate2 = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

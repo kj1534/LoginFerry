@@ -1,0 +1,136 @@
+/* 账本表与数据表：按设备分组的额度账本 + 设置页数据表。 */
+
+.ledger-table,
+.data-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+
+.ledger-table th,
+.data-table th {
+  padding: 0 var(--sp-3);
+  height: 32px;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  font-weight: 500;
+  color: var(--ink-tertiary);
+  text-align: left;
+  border-bottom: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+
+.ledger-table td,
+.data-table td {
+  padding: 0 var(--sp-3);
+  border-top: 1px solid var(--line-divider);
+  vertical-align: middle;
+  min-width: 0;
+}
+
+.ledger-groups { display: grid; gap: var(--sp-3); }
+.ledger-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--line-strong);
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  overflow-wrap: anywhere;
+}
+.ledger-group-head h2 { font-size: var(--fs-body); }
+.ledger-group-head .btn { margin-left: auto; }
+
+.tightest-window {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-sunken);
+  border-radius: var(--r-sm);
+  overflow-wrap: anywhere;
+}
+
+/* 账本行：48px；点击行进入工作台 */
+.ledger-row {
+  height: 48px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease);
+}
+
+.ledger-row:hover td {
+  background: var(--surface-sunken);
+}
+
+.ledger-row[aria-selected="true"] td,
+.data-table tr[aria-selected="true"] td {
+  background: var(--accent-soft);
+}
+
+.ledger-empty-row { height: 48px; }
+
+.ledger-row--offline td {
+  color: var(--ink-tertiary);
+}
+
+.data-table.discovery-table td:last-child {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: var(--sp-2);
+}
+.data-table.discovery-table th:last-child { text-align: start; }
+.col-device { width: 160px; }
+.magpie-ledger-table .col-actions { width: 112px; }
+
+.cell-num {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 数据表（设置页）：表头常驻，操作列右对齐 */
+.data-table tbody tr {
+  height: 40px;
+}
+
+.data-table td:last-child,
+.data-table th:last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.data-table tr[data-expandable] {
+  cursor: pointer;
+}
+
+.data-table-detail td {
+  background: var(--surface-sunken);
+  padding: var(--sp-3);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* 行内链接：整行可点时仍保留链接语义，不继承主色 */
+.row-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.row-link:hover {
+  text-decoration: underline;
+  color: var(--accent);
+}
+
+/* 长列表：跳过视口外的行渲染，但保留占位高度避免滚动条跳动 */
+.virtual-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 40px;
+}

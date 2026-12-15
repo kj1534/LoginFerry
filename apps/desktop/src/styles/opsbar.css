@@ -1,0 +1,53 @@
+/* ── 底部运维栏 ───────────────────────────────────────── */
+.ops-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: 36px;
+  padding: 0 var(--sp-4);
+  font-size: var(--fs-body);
+  color: var(--ink-secondary);
+}
+
+.ops-bar-summary--warn { color: var(--warn); }
+.ops-bar-summary--danger { color: var(--danger); }
+.ops-bar-right { margin-left: auto; }
+
+.ops-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  height: min(40vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line-divider);
+}
+
+/* ── 高度降级 ─────────────────────────────────────────── */
+@media (max-height: 720px) {
+  .ops-drawer-panel { height: min(40vh, 280px); }
+}
+
+.issues-panel { display: grid; gap: var(--sp-4); }
+.issue-group { margin-top: var(--sp-2); }
+.issue-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  background: var(--surface-sunken);
+}
+.issue-group-head h4 { margin: 0 auto 0 0; }
+.recovery-row, .health-check-row {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-bottom: 1px solid var(--line-divider);
+  overflow-wrap: anywhere;
+}
+.recovery-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.health-check-row { grid-template-columns: 20px minmax(0, 1fr) minmax(0, 1.25fr); }
+.health-check-icon { text-align: center; }
+.health-check-row--pass .health-check-icon { color: var(--ok); }
+.health-check-row--fail .health-check-icon { color: var(--danger); }
+.health-check-row--skipped { color: var(--ink-tertiary); }

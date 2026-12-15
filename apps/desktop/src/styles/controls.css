@@ -1,0 +1,190 @@
+/* 控件：按钮、分段控件、表单输入、额度条、标签、进度与骨架。 */
+
+/* ── 按钮 ─────────────────────────────────────────────── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  height: var(--h-control);
+  padding: 0 var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.btn--md { height: var(--h-control); padding: 0 var(--sp-4); }
+.btn--sm { height: var(--h-control-compact); padding: 0 var(--sp-2); }
+
+.btn--primary { background: var(--accent); border-color: var(--accent); color: var(--ink-on-accent); }
+.btn--primary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn--primary:active:not(:disabled):not([aria-disabled="true"]) { background: var(--accent-pressed); border-color: var(--accent-pressed); }
+
+.btn--secondary { background: var(--surface-canvas); border-color: var(--line-control); color: var(--ink-primary); }
+.btn--secondary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--surface-sunken); }
+
+.btn--ghost { background: transparent; color: var(--ink-secondary); }
+.btn--ghost:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--surface-sunken); color: var(--ink-primary); }
+
+.btn--danger { background: var(--surface-canvas); border-color: var(--danger); color: var(--danger); }
+.btn--danger:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--danger-soft); }
+
+/* 禁用：原生 `disabled` 与无障碍 `aria-disabled` 同一副长相；`aria-disabled` 仍可 Tab 聚焦，且两者都不再响应悬停/按下 */
+.btn[aria-disabled="true"],
+.btn:disabled {
+  background: var(--surface-sunken);
+  border-color: var(--line-strong);
+  color: var(--ink-disabled);
+  cursor: not-allowed;
+}
+
+/* ── 分段控件 ─────────────────────────────────────────── */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+}
+
+.segmented-item {
+  display: inline-flex;
+  align-items: center;
+  height: var(--h-control-compact);
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-weight: 400;
+  white-space: nowrap;
+  transition: background-color var(--dur-base) var(--ease), color var(--dur-base) var(--ease);
+}
+
+.segmented-item:hover { color: var(--ink-primary); }
+
+/* tabs：选中项下划线（消耗 1 处主色配额）；radio：纯白抬起块 */
+.segmented--tabs .segmented-item[aria-selected="true"] {
+  color: var(--ink-primary);
+  font-weight: 500;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.segmented--radio .segmented-item[aria-checked="true"] {
+  background: var(--surface-canvas);
+  color: var(--ink-primary);
+  font-weight: 500;
+  box-shadow: 0 0 0 1px var(--line-divider);
+}
+
+/* ── 表单 ─────────────────────────────────────────────── */
+.field-input,
+.field-select,
+.field-textarea {
+  width: 100%;
+  height: var(--h-control);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line-control);
+  border-radius: var(--r-sm);
+  background: var(--surface-canvas);
+  color: var(--ink-primary);
+}
+
+.field-select { max-width: 180px; text-overflow: ellipsis; }
+
+.field-textarea {
+  height: auto;
+  min-height: 120px;
+  padding: var(--sp-2);
+  font-family: var(--font-mono);
+  resize: vertical;
+}
+
+.field-input:read-only,
+.field-textarea:read-only { color: var(--ink-secondary); }
+
+.field-input[aria-invalid="true"],
+.field-select[aria-invalid="true"],
+.field-textarea[aria-invalid="true"] { border-color: var(--danger); }
+
+.field-hint,
+.field-error {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+}
+.field-hint { color: var(--ink-tertiary); }
+.field-error { color: var(--danger); }
+
+/* ── 额度条：4px 高，scaleX 过渡不触发重排 ────────────── */
+.quota-bar {
+  position: relative;
+  height: 4px;
+  width: 100%;
+  /* flex 行里也不塌成 0 宽：空轨道仍占住自己的位置 */
+  flex: 1 1 0;
+  min-width: 24px;
+  border-radius: 2px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--bar-fill);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform var(--dur-base) var(--ease);
+}
+
+.quota-bar--warn .quota-bar-fill { background: var(--bar-warn); }
+.quota-bar--danger .quota-bar-fill { background: var(--bar-danger); }
+.quota-bar--aside .quota-bar-fill { background: var(--bar-aside); }
+
+/* 离线回退：空心描边，不画填充 */
+.quota-bar--offline { background: transparent; border: 1px solid var(--line-control); }
+.quota-bar--offline .quota-bar-fill { background: transparent; }
+
+/* ── 标签 ─────────────────────────────────────────────── */
+.tag {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  color: var(--ink-secondary);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  white-space: nowrap;
+}
+
+/* 极短拉丁标识：5h / 7d / CLI / WSL */
+.tag--code { font-size: var(--fs-tag); line-height: var(--lh-tag); font-family: var(--font-mono); }
+.tag--ok { background: var(--ok-soft); color: var(--ok); }
+.tag--warn { background: var(--warn-soft); color: var(--warn); }
+.tag--danger { background: var(--danger-soft); color: var(--danger); }
+
+/* ── 复制失败时的命令原文：整块可一次选中，手动复制不用挑字符 ── */
+.cmd-fallback {
+  display: block;
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--surface-canvas);
+  box-shadow: inset 0 0 0 1px var(--line-divider);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

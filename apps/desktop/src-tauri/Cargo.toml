@@ -1,0 +1,42 @@
+[package]
+name = "account-switcher-desktop"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "LoginFerry（号渡）桌面端"
+
+[lib]
+name = "account_switcher_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "account-switcher-desktop"
+path = "src/main.rs"
+
+# 独立 workspace：桌面壳不进入根 Cargo workspace，避免 workspace 依赖串味。
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+acct-path-guard = { path = "../../../crates/acct-path-guard" }
+acct-protocol = { path = "../../../crates/acct-protocol" }
+acct-transport = { path = "../../../crates/acct-transport" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-updater = "2.14.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+toml = "0.8"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+# 原生文件/目录选择器（打开/选择路径），Windows 用系统对话框。
+rfd = "0.15"
+tempfile = "3"
+zeroize = "1"
+base64 = "0.22"
+minisign-verify = "0.3"
+
+[profile.dev]
+debug = 1

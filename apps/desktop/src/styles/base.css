@@ -1,0 +1,202 @@
+/* 基础层：重置、排版、焦点环、滚动条与通用工具类。 */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--surface-chrome);
+  color: var(--ink-primary);
+  font-family: var(--font);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure,
+pre {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+h1 {
+  font-size: var(--fs-title);
+  line-height: var(--lh-title);
+  font-weight: 600;
+}
+
+h2,
+h3 {
+  font-size: var(--fs-section);
+  line-height: var(--lh-section);
+  font-weight: 600;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button, select, input[type=checkbox], summary {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+input::placeholder, textarea::placeholder { color: var(--ink-tertiary); opacity: 1; }
+input, textarea { caret-color: var(--accent); }
+h1, h2 { text-wrap: balance; }
+:where(a, button, input, select, summary) { scroll-margin-block: 12px; }
+
+table {
+  border-collapse: collapse;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--selection-ink);
+  text-shadow: none;
+}
+
+/* 统一焦点环：2px 实线 + 2px 偏移 */
+:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+/* 滚动条：细轨 + Token 颜色，不占用额外视觉层级 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--bar-aside) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--bar-aside);
+  border-radius: var(--r-sm);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-tertiary);
+}
+
+/* 工具类 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* 跳转链接：默认移出视口，键盘聚焦时才回到左上角 */
+.skip-link {
+  position: fixed;
+  top: var(--sp-2);
+  left: var(--sp-2);
+  z-index: 10;
+  transform: translateY(-200%);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--surface-canvas);
+  color: var(--ink-primary);
+  font-weight: 500;
+  box-shadow: var(--shadow-overlay);
+}
+
+.skip-link:focus-visible {
+  transform: none;
+}
+
+/* ── 进度与骨架 ───────────────────────────────────────── */
+.indeterminate-bar {
+  position: relative;
+  height: 2px;
+  background: var(--bar-track);
+  overflow: hidden;
+}
+
+.indeterminate-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 30%;
+  background: var(--bar-fill);
+  animation: indeterminate-slide 1.2s var(--ease) infinite;
+}
+
+@keyframes indeterminate-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(333%); }
+}
+
+.skeleton-line {
+  height: var(--lh-body);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+}
+
+.skeleton-line + .skeleton-line { margin-top: var(--sp-2); }
+.skeleton-line--short { width: 40%; }
+.skeleton-line--full { width: 100%; }

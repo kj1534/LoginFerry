@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / Tauri / Rust
+node_modules/
+dist/
+build/
+/src-tauri/target/
+**/target/
+
+# Local runtime & credentials
+.local/
+runtime/
+logs/
+imports/
+exports/
+*.log
+.env
+.env.*
+accounts.json
+transaction.json
+*.credentials.json
+*.credentials.json.*
+antigravity-oauth-token*

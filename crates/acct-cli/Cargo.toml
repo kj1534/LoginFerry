@@ -1,0 +1,23 @@
+[package]
+name = "acct-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "acct"
+path = "src/main.rs"
+
+[dependencies]
+acct-core = { path = "../acct-core" }
+acct-protocol = { path = "../acct-protocol" }
+chrono.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+httparse = "1"
+ring = "0.17"
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true

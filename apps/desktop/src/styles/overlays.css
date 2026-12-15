@@ -1,0 +1,171 @@
+/* 浮层：原生 <dialog> 抽屉与弹窗、弹出菜单、底部运维栏展开面板。
+ * 全站仅这 3 类浮层允许带 --shadow-overlay。 */
+
+/* ── 原生 dialog 重置 ─────────────────────────────────── */
+dialog {
+  padding: 0;
+  border: 0;
+  background: var(--surface-raised);
+  color: var(--ink-primary);
+}
+
+dialog::backdrop {
+  background: var(--scrim);
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 48px;
+  padding: 0 var(--sp-5);
+  border-bottom: 1px solid var(--line-divider);
+}
+
+.dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--sp-4) var(--sp-5);
+}
+
+.dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  min-height: 48px;
+  padding: 0 var(--sp-5);
+  border-top: 1px solid var(--line-divider);
+}
+
+.dialog-footnote {
+  margin-right: auto;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--ink-tertiary);
+}
+
+/* ── 抽屉：460px 右侧滑入，遮罩覆盖主区域，不推挤布局 ── */
+.drawer-dialog {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: 460px;
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  margin: 0;
+  border-left: 1px solid var(--line-divider);
+  box-shadow: var(--shadow-overlay);
+  overscroll-behavior: contain;
+}
+
+/* ── 弹窗：sm 440 / md 480 / lg 520，仅内容区纵向滚动 ─── */
+.modal-dialog {
+  width: 480px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-overlay);
+  overscroll-behavior: contain;
+}
+
+.modal-dialog--sm { width: 440px; }
+.modal-dialog--md { width: 480px; }
+.modal-dialog--lg { width: 520px; }
+
+/* 仅在打开时接管 display，避免覆盖 UA 的 dialog:not([open]) { display: none } */
+.drawer-dialog[open],
+.modal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── ⋯ 弹出菜单 ───────────────────────────────────────── */
+.popover-menu {
+  position: fixed;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  z-index: 20;
+  min-width: 168px;
+  width: min(300px, calc(100vw - 32px));
+  padding: var(--sp-1);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-overlay);
+  overscroll-behavior: contain;
+}
+
+.popover-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  height: var(--h-control);
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: var(--fs-body);
+  text-align: left;
+}
+
+.popover-menu-item:hover { background: var(--surface-sunken); }
+.popover-menu-item[aria-disabled="true"] { color: var(--ink-disabled); cursor: not-allowed; }
+
+/* 带副标题的项：高度自适应，主文字与说明各占一行。 */
+.popover-menu-item--sub {
+  height: auto;
+  min-height: var(--h-control);
+  padding: var(--sp-1) var(--sp-3);
+  align-items: flex-start;
+}
+
+.popover-menu-label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.popover-menu-sub {
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--ink-tertiary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.popover-menu-group-label {
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--ink-tertiary);
+}
+
+.popover-menu-sep { height: 1px; margin: var(--sp-1) 0; background: var(--line-divider); }
+
+.switch-compare {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-sunken);
+}
+.switch-compare-account { display: grid; gap: var(--sp-1); overflow-wrap: anywhere; }
+.switch-compare .agy-buckets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.switch-compare .field-select { width: 100%; max-width: 100%; }
+.switch-default-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  background: var(--surface-raised);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+}
