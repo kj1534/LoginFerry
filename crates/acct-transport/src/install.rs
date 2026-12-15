@@ -1813,7 +1813,7 @@ mod tests {
         let pos = find_zip_eocd(&hidden).unwrap();
         hidden[pos + 8..pos + 12].copy_from_slice(&[1, 0, 1, 0]);
         assert!(extract_acct_binary("windows.zip", &hidden).is_err());
-        for kind in [b'1', b'2', b'5', b'x'] {
+        for &kind in b"125x" {
             let archive = tar_gz_typed(&[("acct", BINARY, b'0'), ("LICENSE", b"MIT", kind)]);
             assert!(extract_acct_binary("linux.tar.gz", &archive).is_err());
         }
