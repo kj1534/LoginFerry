@@ -22,6 +22,8 @@ jobs:
   validate:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
     runs-on: linux-x64
+    container:
+      image: localhost/loginferry-ci:rust1001-950-lock86da1c5e2b95-r1
     timeout-minutes: 90
     defaults:
       run:
@@ -30,7 +32,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Prepare isolated Linux toolchain
+      - name: Verify local Linux CI image and prepare isolated offline Cargo home
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
@@ -55,36 +57,35 @@ jobs:
           fi
           test -f /etc/machine-id && test ! -L /etc/machine-id
           grep -Eq '^[0-9a-f]{32}$' /etc/machine-id
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config tini
-          mkdir -p "$RUNNER_TEMP/loginferry-rustup"
-          cd "$RUNNER_TEMP/loginferry-rustup"
-          base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
-          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
-          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
-          hash=$(cut -d' ' -f1 rustup-init.sha256)
-          [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
-          printf '%s  rustup-init\n' "$hash" | sha256sum -c -
-          chmod +x rustup-init
-          export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
-          # Bootstrap rustup without downloading a toolchain. Retry the exact
-          # requested toolchain once, using only the official Rust source.
-          timeout --kill-after=30s 2m ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
-          install_toolchain() {
-            local configured_dist="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}"
-            local configured_update="${RUSTUP_UPDATE_ROOT:-https://static.rust-lang.org/rustup}"
-            if timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER="$configured_dist" RUSTUP_UPDATE_ROOT="$configured_update" \
-              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update; then
-              return 0
-            fi
-            echo "Configured Rust distribution unavailable; retrying the same exact toolchain once from the official Rust source." >&2
-            timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup \
-              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update
-          }
-          install_toolchain 1.100.1 --component clippy --component rustfmt
-          printf 'RUSTUP_TOOLCHAIN=1.100.1\n' >> "$GITHUB_ENV"
-          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
-          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          for tool in cc gcc make pkg-config tini node; do
+            command -v "$tool"
+          done
+          image_root=/opt/loginferry
+          lock_sha=86da1c5e2b958697ee4a2fc1ef6ddf75acab085307f7c12f976a6f534f9af382
+          if [[ ! -f "$image_root/Cargo.lock.sha256" ]] || [[ "$(cat "$image_root/Cargo.lock.sha256")" != "$lock_sha  Cargo.lock" ]]; then
+            echo "LoginFerry CI image lock receipt is missing or incorrect; provision the required local CI image before dispatch." >&2
+            exit 1
+          fi
+          if ! sha256sum --strict -c "$image_root/Cargo.lock.sha256"; then
+            echo "LoginFerry Cargo.lock changed; rebuild the local CI image/vendor snapshot and update its pinned image tag and lock hash." >&2
+            exit 1
+          fi
+          test -d "$image_root/vendor"
+          test -s "$image_root/cargo-config.toml"
+          grep -Eq '^[[:space:]]*directory[[:space:]]*=[[:space:]]*"/opt/loginferry/vendor"[[:space:]]*$' "$image_root/cargo-config.toml"
+          export CARGO_HOME="$(mktemp -d "$RUNNER_TEMP/loginferry-cargo.XXXXXX")"
+          install -m 0600 "$image_root/cargo-config.toml" "$CARGO_HOME/config.toml"
+          export CARGO_NET_OFFLINE=true
+          toolchain="$image_root/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+          export PATH="$toolchain/bin:$PATH"
+          for tool in rustc cargo cargo-clippy clippy-driver cargo-fmt rustfmt; do
+            test "$(command -v "$tool")" = "$toolchain/bin/$tool"
+          done
+          rustc --version | grep -Eq '^rustc 1\.100\.1 '
+          cargo --version | grep -Eq '^cargo 1\.100\.1 '
+          test "$(rustc --print sysroot)" = "$toolchain"
+          printf 'CARGO_HOME=%s\nCARGO_NET_OFFLINE=true\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$toolchain/bin" >> "$GITHUB_PATH"
       - name: Check formatting and release scripts
         run: |
           set -euo pipefail
@@ -101,14 +102,16 @@ jobs:
           # A dedicated subreaper remains the parent of cargo for the entire
           # suite, and passes through the real test exit code.
           tini -s -- cargo test --workspace --locked -- --test-threads=1
-      - name: Fetch pinned official NSIS build tool
+      - name: Intake pinned official NSIS build tool from the local CI image
         run: |
           set -euo pipefail
+          nsis=/opt/loginferry/nsis-3.13.zip
+          expected=ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+          test -s "$nsis"
+          printf '%s  %s\n' "$expected" "$nsis" | sha256sum --strict -c -
           mkdir -p dist/nsis-toolchain
-          cd dist/nsis-toolchain
-          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 90 --proto '=https' --proto-redir '=https' \
-            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -o nsis-3.13.zip
-          printf '%s  nsis-3.13.zip\n' ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8 | sha256sum -c -
+          install -m 0644 "$nsis" dist/nsis-toolchain/nsis-3.13.zip
+          printf '%s  dist/nsis-toolchain/nsis-3.13.zip\n' "$expected" | sha256sum --strict -c -
       - uses: https://data.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
         with:
           name: nsis-toolchain-3.13
@@ -236,6 +239,8 @@ jobs:
   linux-cli:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
     runs-on: linux-x64
+    container:
+      image: localhost/loginferry-ci:rust1001-950-lock86da1c5e2b95-r1
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -246,7 +251,6 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
-      RUSTUP_TOOLCHAIN: "1.95.0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
       # Debian's native x64 musl-gcc emits a loader-bearing static PIE with
@@ -261,49 +265,55 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Prepare musl tools inside the disposable container
+      - name: Verify local CI image and prepare isolated offline musl tools
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
           test "$(id -u)" = 0
           node --version | grep -Eq '^v24\.'
-          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
-            dpkg --add-architecture arm64
+          test -f /.dockerenv
+          for tool in cc gcc make pkg-config node readelf strip musl-gcc; do
+            command -v "$tool"
+          done
+          case "$TARGET" in
+            x86_64-unknown-linux-musl) ;;
+            aarch64-unknown-linux-musl)
+              for tool in aarch64-linux-musl-gcc aarch64-linux-gnu-ar qemu-aarch64; do
+                command -v "$tool"
+              done
+              ;;
+            *) exit 1 ;;
+          esac
+          image_root=/opt/loginferry
+          lock_sha=86da1c5e2b958697ee4a2fc1ef6ddf75acab085307f7c12f976a6f534f9af382
+          if [[ ! -f "$image_root/Cargo.lock.sha256" ]] || [[ "$(cat "$image_root/Cargo.lock.sha256")" != "$lock_sha  Cargo.lock" ]]; then
+            echo "LoginFerry CI image lock receipt is missing or incorrect; provision the required local CI image before dispatch." >&2
+            exit 1
           fi
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config binutils musl-tools
-          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
-            apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu musl-dev:arm64 qemu-user
-            command -v aarch64-linux-musl-gcc
-            command -v qemu-aarch64
+          if ! sha256sum --strict -c "$image_root/Cargo.lock.sha256"; then
+            echo "LoginFerry Cargo.lock changed; rebuild the local CI image/vendor snapshot and update its pinned image tag and lock hash." >&2
+            exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/loginferry-rustup"
-          cd "$RUNNER_TEMP/loginferry-rustup"
-          base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
-          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
-          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
-          hash=$(cut -d' ' -f1 rustup-init.sha256)
-          [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
-          printf '%s  rustup-init\n' "$hash" | sha256sum -c -
-          chmod +x rustup-init
-          export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
-          # Bootstrap rustup without downloading a toolchain. Retry the exact
-          # requested toolchain once, using only the official Rust source.
-          timeout --kill-after=30s 2m ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
-          install_toolchain() {
-            local configured_dist="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}"
-            local configured_update="${RUSTUP_UPDATE_ROOT:-https://static.rust-lang.org/rustup}"
-            if timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER="$configured_dist" RUSTUP_UPDATE_ROOT="$configured_update" \
-              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update; then
-              return 0
-            fi
-            echo "Configured Rust distribution unavailable; retrying the same exact toolchain once from the official Rust source." >&2
-            timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup \
-              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update
-          }
-          install_toolchain "$RUSTUP_TOOLCHAIN" --target "$TARGET"
-          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
-          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          test -d "$image_root/vendor"
+          test -s "$image_root/cargo-config.toml"
+          grep -Eq '^[[:space:]]*directory[[:space:]]*=[[:space:]]*"/opt/loginferry/vendor"[[:space:]]*$' "$image_root/cargo-config.toml"
+          export CARGO_HOME="$(mktemp -d "$RUNNER_TEMP/loginferry-cargo.XXXXXX")"
+          install -m 0600 "$image_root/cargo-config.toml" "$CARGO_HOME/config.toml"
+          export CARGO_NET_OFFLINE=true
+          toolchain="$image_root/toolchains/1.95.0-x86_64-unknown-linux-gnu"
+          export PATH="$toolchain/bin:$PATH"
+          for tool in rustc cargo; do
+            test "$(command -v "$tool")" = "$toolchain/bin/$tool"
+          done
+          rustc --version | grep -Eq '^rustc 1\.95\.0 '
+          cargo --version | grep -Eq '^cargo 1\.95\.0 '
+          test "$(rustc --print sysroot)" = "$toolchain"
+          target_libdir="$(rustc --print target-libdir --target "$TARGET")"
+          test -d "$target_libdir"
+          find "$target_libdir" -maxdepth 1 -type f -name 'libstd-*.rlib' -print -quit | grep -q .
+          test -s "$toolchain/share/doc/rust/COPYRIGHT-library.html"
+          printf 'CARGO_HOME=%s\nCARGO_NET_OFFLINE=true\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$toolchain/bin" >> "$GITHUB_PATH"
       - name: Build static CLI and verify its extracted binary
         run: |
           set -euo pipefail

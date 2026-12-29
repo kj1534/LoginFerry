@@ -1,6 +1,6 @@
 # LoginFerry 验证范围与发布前检查
 
-本页说明 0.4.1 候选实现的验证范围。候选构建尚未发布，完整验证与发布验收未结束。[本版说明](release-0.4.1.md)记录当前功能和限制，[命令契约](cli-contract.md)和[原生桌面说明](../apps/desktop-native/DESIGN.md)说明操作行为。
+本页说明 0.4.1 的实现与验证范围，以及各候选构建的正式发布验收要求。实际是否正式发布和资产可用性以[发布页](https://github.com/kj1534/LoginFerry/releases)为准。[本版说明](release-0.4.1.md)记录当前功能和限制，[命令契约](cli-contract.md)和[原生桌面说明](../apps/desktop-native/DESIGN.md)说明操作行为。
 
 ## 账号与服务的安全边界
 
@@ -17,7 +17,7 @@
 
 ## 安装器与更新
 
-0.4.1 候选采用独立的 Windows x64 LoginFerry 安装与更新链路，直接使用固定官方 NSIS 3.13，按用户安装至 `%LOCALAPPDATA%\Programs\LoginFerry\app`。原 AccountSwitcher 账号数据及偏好目录保持不变，不迁移、不删除。旧安装器及其更新链路不属于当前支持范围。发布验收须使用最终同源产物。
+0.4.1 采用独立的 Windows x64 LoginFerry 安装与更新链路，直接使用固定官方 NSIS 3.13，按用户安装至 `%LOCALAPPDATA%\Programs\LoginFerry\app`。原 AccountSwitcher 账号数据及偏好目录保持不变，不迁移、不删除。旧安装器及其更新链路不属于当前支持范围。发布验收须使用最终同源产物。
 
 - 在独立系统用户或虚拟机进行 Windows 仓库测试，避免接触日常 Credential Manager。
 - 检查 Linux x86_64 与 ARM64 静态命令行包、Windows x64 CLI、新 Windows 安装包、离线归档与许可清单，确认同版伴随程序。

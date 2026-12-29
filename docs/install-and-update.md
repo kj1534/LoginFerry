@@ -2,7 +2,7 @@
 
 ## 安装 Windows 桌面端
 
-从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载同一已发布版本的安装包和 `SHA256SUMS.txt`。下文描述 0.4.1 候选安装与更新契约；候选仍待正式验收，尚未对外发布。0.3.0 已发布版本及 0.4.0 内测包使用旧安装链路，下述新安装包不沿用旧安装身份。
+从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载同一已发布版本的安装包和 `SHA256SUMS.txt`。下文描述 0.4.1 新安装与更新契约；实际可下载版本及正式资产以发布页为准。0.3.0 已发布版本及 0.4.0 内测包使用旧安装链路，下述新安装包不沿用旧安装身份。
 
 新 Windows x64 安装包文件名为 `LoginFerry_0.4.1_x64-setup.exe`，安装向导和 Windows 的“已安装的应用”显示 LoginFerry。安装范围为当前 Windows 用户，程序位于 `%LOCALAPPDATA%\Programs\LoginFerry\app`，桌面程序文件名仍为 `account-switcher-desktop.exe`。安装器为新产品建立用户级卸载入口；卸载只管理新安装目录，不删除账号数据。
 
@@ -74,7 +74,7 @@ Windows 桌面安装目录下的 `licenses` 文件夹包含本项目许可、依
 
 ## 构建与发布
 
-[Forgejo CI](../.forgejo/workflows/ci.yml) 仅对受控主分支的推送或手动触发执行检查；GitHub 只保留公开源码镜像及发布下载，不运行 GitHub Actions。工作流配置 Linux、Windows 完整测试和严格检查，Linux 构建 x86_64 与 ARM64 静态 CLI（ARM64 交叉构建后用 QEMU 检查版本），Windows 校验离线归档并使用固定官方 NSIS 3.13 直接构建 LoginFerry x64 测试安装包。部署者应核对 Forgejo 服务与 Runner 的安全及隔离状态，并实际验证两种架构与制品传输。普通 CI 只构建未签名候选包，不接收签名私钥或发布令牌，也不执行发布。工作流不接受外部 PR 执行。
+[Forgejo CI](../.forgejo/workflows/ci.yml) 仅对受控主分支的推送或手动触发执行检查；GitHub 只保留公开源码镜像及发布下载，不运行 GitHub Actions。工作流配置 Linux、Windows 完整测试和严格检查，Linux 构建 x86_64 与 ARM64 静态 CLI（ARM64 交叉构建后用 QEMU 检查版本），Windows 校验离线归档并使用固定官方 NSIS 3.13 直接构建 LoginFerry x64 测试安装包。部署者应核对 Forgejo 服务与 Runner 的安全及隔离状态，并实际验证两种架构与制品传输。普通 CI 只构建未签名候选包，不接收签名私钥或发布令牌，也不执行发布。工作流不接受外部 PR 执行。 Linux 作业的预置工具链和离线依赖由[项目专用 CI 镜像](ci-linux-image.md)提供；更新根锁文件时须先重建镜像及更新工作流引用。
 
 本地构建前先准备 Rust、Windows MSVC/SDK 以及许可收集脚本使用的 Node.js 24。桌面程序使用原生 Rust/CPUI 0.4.3，构建脚本下载并核对官方 NSIS 3.13 的固定 SHA-256 后直接生成安装包。CI 的常规 Rust 检查及 Windows 构建固定 1.100.1；Linux 静态发布包继续使用 Rust 1.95.0 和相应的 musl 目标。该版本的[静态运行库](https://github.com/rust-lang/rust/blob/1.95.0/src/ci/docker/scripts/musl.sh#L28-L90)以 musl 1.2.5 为基础并包含补丁。使用 musl 编译器和 `readelf` 检查无 `INTERP` 与 `NEEDED`，归档包含实际构建工具链的 Rust 标准库版权。更换工具链时同时核对静态链接与随包许可。每次打包 CLI 时，脚本都会调用 Node.js 收集目标架构的依赖声明。
 

@@ -2,11 +2,11 @@
 
 用 Windows 桌面端或单文件命令 `acct` 管理本机、WSL 和 SSH 设备上的 Codex 与 AGY 登录。先在设备列表核对当前账号，按需查询额度，再确认切换。可以把桌面和普通命令行共用的登录与自动化任务的隔离槽分开管理。
 
-以下内容描述 0.4.1 候选实现；正式发布以发布页为准。
+以下内容描述 0.4.1 的实现；实际可下载版本和资产以发布页为准。
 
 ## 安装与使用
 
-从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载已发布的安装包，按[安装与更新](docs/install-and-update.md)核对摘要。0.4.1 候选采用新的 Windows x64 LoginFerry 安装包，按用户独立安装，不沿用旧 AccountSwitcher 安装身份或更新链路。原账号数据与偏好目录保留；旧桌面程序须自行退出。桌面安装包附带同版 `acct.exe` 和 Windows 静默计划任务辅助程序 `acct-scheduled.exe`；手动指定的 CLI 及远端程序须分别核对版本。Linux x86_64 与 ARM64 仍提供静态 musl 命令行包。
+从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载已发布的安装包，按[安装与更新](docs/install-and-update.md)核对摘要。0.4.1 采用新的 Windows x64 LoginFerry 安装包，按用户独立安装，不沿用旧 AccountSwitcher 安装身份或更新链路。原账号数据与偏好目录保留；旧桌面程序须自行退出。桌面安装包附带同版 `acct.exe` 和 Windows 静默计划任务辅助程序 `acct-scheduled.exe`；手动指定的 CLI 及远端程序须分别核对版本。Linux x86_64 与 ARM64 仍提供静态 musl 命令行包。
 
 | 想做的事 | 从这里开始 |
 | --- | --- |
@@ -28,7 +28,7 @@ acct --json accounts list codex
 acct --json quota codex --direct --scope desktop --account personal
 ```
 
-[0.3.0 发布说明](docs/release-0.3.0.md)记录已发布版本。本工作树准备 [0.4.1 候选版](docs/release-0.4.1.md)，尚未发布。此前的 0.4.0 是内部候选，未正式发布。[命令与 JSON 契约](docs/cli-contract.md)、[架构设计](docs/architecture.md)和[验证范围与待验收项](docs/implementation-ledger.md)说明实现细节及现场验证边界。
+[0.3.0 发布说明](docs/release-0.3.0.md)记录旧版本。[0.4.1 版本说明](docs/release-0.4.1.md)记录本版功能与验证边界，实际发布状态以发布页为准。此前的 0.4.0 是内部候选，未正式发布。[命令与 JSON 契约](docs/cli-contract.md)、[架构设计](docs/architecture.md)和[验证范围与待验收项](docs/implementation-ledger.md)说明实现细节及现场验证边界。
 
 ## 开发与验证
 
