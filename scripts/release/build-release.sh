@@ -217,6 +217,8 @@ for target in "${targets[@]}"; do
     dynamic_entries=$(LC_ALL=C readelf -W -d "$staging/acct")
     if grep -q INTERP <<<"$program_headers" || grep -q NEEDED <<<"$dynamic_entries"; then
         printf 'unexpected dynamic dependency in %s\n' "$target" >&2
+        grep -E 'INTERP|Requesting program interpreter' <<<"$program_headers" >&2 || true
+        grep -F '(NEEDED)' <<<"$dynamic_entries" >&2 || true
         exit 1
     fi
     if [ "$target" = "$(detect_target)" ] && [ "$("$staging/acct" --version)" != "acct $version" ]; then

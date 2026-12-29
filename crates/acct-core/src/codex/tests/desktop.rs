@@ -1,5 +1,8 @@
 use super::*;
-use crate::{codex::service::service_codex, paths::Paths};
+use crate::{
+    codex::service::{service_codex, service_codex_status_with},
+    paths::Paths,
+};
 use acct_protocol::ServiceAction;
 
 #[test]
@@ -372,18 +375,30 @@ fn codex_service_status_reports_pid_health_and_handles_missing_or_corrupt_source
     let service = Service::from_paths(&paths).unwrap();
     service.save_current_desktop(Some("Native Alpha")).unwrap();
     let status = || {
-        let data = service_codex(&paths, ServiceAction::Status).unwrap();
+        let data = service_codex_status_with(
+            &paths,
+            || Ok(vec![11, 22]),
+            || Some("fixture-version".into()),
+        )
+        .unwrap();
         assert_eq!(data.action, ServiceAction::Status);
         assert_eq!(data.service.name, "codex");
+        assert_eq!(data.version.as_deref(), Some("fixture-version"));
         assert!(data.logs.is_empty());
         let details = data.details.unwrap();
-        assert_eq!(
-            data.service.running,
-            !details["pids"].as_array().unwrap().is_empty()
-        );
+        assert!(data.service.running);
+        assert_eq!(details["pids"], json!([11, 22]));
         details
     };
 
+    assert!(matches!(
+        service_codex_status_with(&paths, || Err(CoreError::blocked("synthetic unreadable inventory")),
+            || panic!("unreadable inventory must stop status before version probing")),
+        Err(CoreError::PreflightBlocked { message, details: None }) if message == "synthetic unreadable inventory"
+    ));
+    let idle = service_codex_status_with(&paths, || Ok(vec![]), || None).unwrap();
+    assert!(!idle.service.running && idle.version.is_none());
+    assert_eq!(idle.details.unwrap()["pids"], json!([]));
     let details = status();
     assert_eq!(
         details["sources"],

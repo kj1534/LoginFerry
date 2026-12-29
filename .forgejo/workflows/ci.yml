@@ -56,7 +56,7 @@ jobs:
           test -f /etc/machine-id && test ! -L /etc/machine-id
           grep -Eq '^[0-9a-f]{32}$' /etc/machine-id
           apt-get update
-          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config
+          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config tini
           mkdir -p "$RUNNER_TEMP/loginferry-rustup"
           cd "$RUNNER_TEMP/loginferry-rustup"
           base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
@@ -96,8 +96,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          # Preserve full coverage; serialize the process-heavy Linux tests.
-          cargo test --workspace --locked -- --test-threads=1
+          # Keep the full suite serial, but do not rely on the job container's
+          # non-reaping PID 1 to reap orphans from bounded process-tree tests.
+          # A dedicated subreaper remains the parent of cargo for the entire
+          # suite, and passes through the real test exit code.
+          tini -s -- cargo test --workspace --locked -- --test-threads=1
 
   validate-windows:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
@@ -226,7 +229,10 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.95.0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C link-self-contained=yes"
+      # Debian's native x64 musl-gcc emits a loader-bearing static PIE with
+      # this Rust toolchain. The verified non-PIE static relocation avoids it;
+      # the release script still independently verifies INTERP/NEEDED.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C link-self-contained=yes -C target-feature=+crt-static -C relocation-model=static"
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C link-self-contained=yes"
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc

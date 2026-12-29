@@ -200,7 +200,7 @@ fn pi_without_magpie_is_optional_but_partial_configuration_is_invalid() {
 
 #[test]
 fn magpie_quota_queries_each_gateway_and_omits_auth_for_keyless_entries() {
-    use crate::app::{quota, quota_for_gateways, status, QuotaScope, QuotaTarget};
+    use crate::app::{quota, quota_for_gateways, status_fixture, QuotaScope, QuotaTarget};
     use acct_protocol::ExitCode;
 
     let dir = tempfile::TempDir::new_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
@@ -231,7 +231,7 @@ api_key = ""
     )
     .unwrap();
 
-    let status = status(&paths).unwrap().providers.magpie;
+    let status = status_fixture(&paths).unwrap().providers.magpie;
     assert_eq!(status.configured, Some(true));
     assert_eq!(status.gateways.len(), 3);
     assert_eq!(status.gateway.as_ref(), Some(&status.gateways[0].url));

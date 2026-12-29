@@ -32,27 +32,43 @@ const AGY_SUMMARIES_DB: &str = "antigravity-cli/conversation_summaries.db";
 const SESSION_LIMIT: usize = 5;
 
 pub fn status(paths: &Paths) -> Result<StatusData, CoreError> {
-    status_with(paths, None, agy::slots::active_alias)
+    status_with(
+        paths,
+        None,
+        agy::slots::active_alias,
+        native_status_observations,
+    )
 }
 
 /// Resolve the current login and saved accounts together, with one native identity
 /// check at most. The desktop never needs a copy of the conversation database.
 pub fn overview(paths: &Paths) -> Result<StatusData, CoreError> {
     let accounts = super::accounts_list(paths, None)?.accounts;
-    status_with(paths, Some(accounts), agy::slots::active_alias)
+    status_with(
+        paths,
+        Some(accounts),
+        agy::slots::active_alias,
+        native_status_observations,
+    )
 }
 
 /// Opt-in partial overview for callers that understand provider-specific
 /// state errors. Unlike a missing login, an unreadable AGY roster is unknown.
 pub fn overview_with_provider_errors(paths: &Paths) -> Result<StatusData, CoreError> {
     let accounts = super::accounts_list(paths, Some(AccountProvider::Codex))?.accounts;
-    overview_with_agy_result(paths, accounts, agy::list(paths))
+    overview_with_agy_result(
+        paths,
+        accounts,
+        agy::list(paths),
+        native_status_observations,
+    )
 }
 
 fn overview_with_agy_result(
     paths: &Paths,
     mut accounts: Vec<AccountEntry>,
     agy_accounts: Result<Vec<AccountEntry>, CoreError>,
+    observe: impl FnOnce(&Paths) -> Result<StatusObservations, CoreError>,
 ) -> Result<StatusData, CoreError> {
     let agy_error = match agy_accounts {
         Ok(rows) => {
@@ -77,7 +93,7 @@ fn overview_with_agy_result(
             Some(safe.ok_or(error)?)
         }
     };
-    let mut result = status_with(paths, Some(accounts), agy::slots::active_alias)?;
+    let mut result = status_with(paths, Some(accounts), agy::slots::active_alias, observe)?;
     result.providers.agy.error = agy_error;
     Ok(result)
 }
@@ -417,10 +433,61 @@ fn assemble_independent(reads: IndependentReads) -> StatusData {
     }
 }
 
+// Legacy status remains fail-closed when native process identity cannot be
+// inspected. Disk/status assembly tests supply explicit local observations
+// rather than depend on another Windows user's desktop or a real login.
+struct StatusObservations {
+    processes: Vec<ProcessHealth>,
+    agy_service: Option<acct_protocol::ServiceHealth>,
+    activity: Option<acct_protocol::maintenance_cli::CliActivitySnapshot>,
+    linger_enabled: Option<bool>,
+}
+
+fn native_status_observations(paths: &Paths) -> Result<StatusObservations, CoreError> {
+    let pids = codex_processes()?;
+    let mut processes = vec![ProcessHealth {
+        name: "codex".into(),
+        running: !pids.is_empty(),
+        pids,
+    }];
+    let (agy_processes, agy_service) = agy::health();
+    processes.extend(agy_processes);
+    Ok(StatusObservations {
+        processes,
+        agy_service,
+        activity: Some(crate::maintenance_cli::activity_snapshot(paths)),
+        #[cfg(unix)]
+        linger_enabled: agy::linux::linger_enabled(),
+        #[cfg(windows)]
+        linger_enabled: None,
+    })
+}
+
+#[cfg(test)]
+fn fixture_status_observations(_: &Paths) -> Result<StatusObservations, CoreError> {
+    Ok(StatusObservations {
+        processes: vec![ProcessHealth {
+            name: "codex".into(),
+            running: true,
+            pids: vec![11, 22],
+        }],
+        agy_service: None,
+        activity: None,
+        linger_enabled: None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn status_fixture(paths: &Paths) -> Result<StatusData, CoreError> {
+    // In particular a redirected synthetic home does not redirect WCM.
+    status_with(paths, None, |_| Ok(None), fixture_status_observations)
+}
+
 fn status_with(
     paths: &Paths,
     accounts: Option<Vec<AccountEntry>>,
     agy_active_alias: impl FnOnce(&Paths) -> Result<Option<String>, CoreError>,
+    observe: impl FnOnce(&Paths) -> Result<StatusObservations, CoreError>,
 ) -> Result<StatusData, CoreError> {
     let (active, agy_active) = if let Some(entries) = &accounts {
         let current = |provider, scope| {
@@ -472,14 +539,12 @@ fn status_with(
             ..MagpieStatus::default()
         },
     };
-    let pids = codex_processes()?;
-    let mut processes = vec![ProcessHealth {
-        name: "codex".into(),
-        running: !pids.is_empty(),
-        pids,
-    }];
-    let (agy_processes, agy_service) = agy::health();
-    processes.extend(agy_processes);
+    let StatusObservations {
+        processes,
+        agy_service,
+        activity,
+        linger_enabled,
+    } = observe(paths)?;
     let active_sessions = if accounts.is_some() {
         Vec::new()
     } else {
@@ -496,10 +561,7 @@ fn status_with(
             agy: AgyStatus {
                 active: agy_active,
                 error: None,
-                #[cfg(unix)]
-                linger_enabled: agy::linux::linger_enabled(),
-                #[cfg(windows)]
-                linger_enabled: None,
+                linger_enabled,
             },
             magpie,
         },
@@ -508,7 +570,7 @@ fn status_with(
         pending_transactions,
         services: agy_service.into_iter().collect(),
         processes,
-        activity: Some(crate::maintenance_cli::activity_snapshot(paths)),
+        activity,
         active_sessions,
     })
 }
@@ -1288,7 +1350,13 @@ mod tests {
                 "PREFLIGHT_BLOCKED",
             ),
         ] {
-            let report = overview_with_agy_result(&paths, vec![codex.clone()], Err(error)).unwrap();
+            let report = overview_with_agy_result(
+                &paths,
+                vec![codex.clone()],
+                Err(error),
+                fixture_status_observations,
+            )
+            .unwrap();
             assert_eq!(report.accounts, Some(vec![codex.clone()]));
             assert_eq!(
                 report.providers.codex.active.as_deref(),
@@ -1304,13 +1372,25 @@ mod tests {
             CoreError::blocked("Unrelated synthetic AGY preflight"),
             CoreError::Internal("Unknown synthetic failure".into()),
         ] {
-            assert!(overview_with_agy_result(&paths, vec![codex.clone()], Err(unknown)).is_err());
+            assert!(overview_with_agy_result(
+                &paths,
+                vec![codex.clone()],
+                Err(unknown),
+                fixture_status_observations
+            )
+            .is_err());
         }
         let mut agy = codex.clone();
         agy.provider = AccountProvider::Agy;
         agy.scope = None;
         agy.alias = "fixture-agy".into();
-        let report = overview_with_agy_result(&paths, vec![codex], Ok(vec![agy])).unwrap();
+        let report = overview_with_agy_result(
+            &paths,
+            vec![codex],
+            Ok(vec![agy]),
+            fixture_status_observations,
+        )
+        .unwrap();
         assert_eq!(report.accounts.unwrap().len(), 2);
         assert_eq!(report.providers.agy.active.as_deref(), Some("fixture-agy"));
         assert!(report.providers.agy.error.is_none());
@@ -1327,14 +1407,24 @@ mod tests {
         // Test paths alone cannot isolate Windows Credential Manager. Inject
         // the absent synthetic AGY state instead of resolving the actual login.
         assert!(matches!(
-            status_with(&paths, None, |_| Err(
-                CoreError::AgyCredentialSessionUnavailable
-            )),
+            status_with(
+                &paths,
+                None,
+                |_| Err(CoreError::AgyCredentialSessionUnavailable),
+                fixture_status_observations
+            ),
             Err(CoreError::AgyCredentialSessionUnavailable)
         ));
-        let status = |paths: &Paths| status_with(paths, None, |_| Ok(None));
+        let status = status_fixture;
         let report = status(&paths).unwrap();
         assert!(report.active_sessions.is_empty());
+        assert_eq!(report.processes[0].pids, vec![11, 22]);
+        assert!(report.processes[0].running);
+        let denied = "synthetic unreadable Codex inventory";
+        assert!(matches!(
+            status_with(&paths, None, |_| Ok(None), |_| Err(CoreError::blocked(denied))),
+            Err(CoreError::PreflightBlocked { message, details: None }) if message == denied
+        ));
 
         let db_path = paths.gemini_dir().join(AGY_SUMMARIES_DB);
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();

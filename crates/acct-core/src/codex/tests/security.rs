@@ -419,10 +419,68 @@ fn dpapi_round_trip_and_bad_ciphertext() {
     assert!(DpapiCrypto.decrypt(b"unreadable ciphertext").is_err());
 }
 
+#[cfg(windows)]
+fn access_denied_inventory_failure(error: &CoreError) -> bool {
+    let CoreError::PreflightBlocked {
+        message,
+        details: None,
+    } = error
+    else {
+        return false;
+    };
+    let Some((pid, reason)) = message
+        .strip_prefix("Could not inspect Codex process PID ")
+        .and_then(|message| message.split_once(": "))
+    else {
+        return false;
+    };
+    // Compare the native error's full localized representation, not a generic
+    // permission string or an arbitrary preflight failure.
+    let denied = std::io::Error::from_raw_os_error(
+        windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+    )
+    .to_string();
+    pid.parse::<u32>().is_ok_and(|pid| pid != 0) && reason == denied
+}
+
 #[test]
 fn process_inventory_runs_read_only() {
-    let pids = super::super::platform::codex_processes().unwrap();
-    assert!(pids.windows(2).all(|pids| pids[0] < pids[1]));
+    match super::super::platform::codex_processes() {
+        Ok(pids) => assert!(pids.windows(2).all(|pids| pids[0] < pids[1])),
+        Err(error) => {
+            // A non-admin runner may share a host with a same-name process
+            // owned by another principal. Failing closed is the correct
+            // result when the image/owner cannot be queried, not an empty list.
+            #[cfg(windows)]
+            assert!(access_denied_inventory_failure(&error), "{error}");
+            #[cfg(not(windows))]
+            panic!("{error}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn inventory_smoke_only_accepts_exact_access_denied_refusal() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    let invalid = std::io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32);
+    assert!(access_denied_inventory_failure(&CoreError::blocked(
+        format!("Could not inspect Codex process PID 123: {denied}")
+    )));
+    for error in [
+        CoreError::blocked(format!(
+            "Could not inspect Codex process PID 123: {invalid}"
+        )),
+        CoreError::blocked(format!("Could not inspect Codex process PID 0: {denied}")),
+        CoreError::blocked(format!(
+            "Could not inspect Codex process PID 123: {denied} (unexpected)"
+        )),
+        CoreError::blocked(format!("Unrelated preflight: {denied}")),
+        CoreError::CommandFailed(format!("Could not inspect Codex process PID 123: {denied}")),
+    ] {
+        assert!(!access_denied_inventory_failure(&error));
+    }
 }
 
 #[cfg(unix)]

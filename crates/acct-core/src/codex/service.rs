@@ -1359,28 +1359,46 @@ fn default_lifecycle_service(paths: &Paths) -> Result<Service, CoreError> {
     )
 }
 
+pub(super) fn service_codex_status_with(
+    paths: &Paths,
+    inventory: impl FnOnce() -> Result<Vec<u32>, CoreError>,
+    version: impl FnOnce() -> Option<String>,
+) -> Result<ServiceData, CoreError> {
+    let pids = inventory()?;
+    let sources = |backend| match Service::with_native_backend(
+        &paths.codex_desktop_home,
+        &paths.data_dir,
+        backend,
+    )
+    .and_then(|service| service.source_candidates())
+    {
+        Ok(sources) => json!({ "sources": sources }),
+        Err(error) => json!({ "sources": [], "warnings": [error.to_string()] }),
+    };
+    // Keep the default status fields available to existing CLI consumers.
+    let mut details = sources(StateBackend::Sqlite);
+    details["pids"] = json!(pids);
+    details["json_state"] = sources(StateBackend::Json);
+    Ok(ServiceData {
+        action: ServiceAction::Status,
+        service: ServiceHealth {
+            name: "codex".into(),
+            running: !pids.is_empty(),
+        },
+        version: version(),
+        logs: Vec::new(),
+        details: Some(details),
+    })
+}
+
 pub fn service_codex(paths: &Paths, action: ServiceAction) -> Result<ServiceData, CoreError> {
     let (pids, version, details) = match action {
         ServiceAction::Status => {
-            let pids = codex_processes()?;
-            let sources = |backend| match Service::with_native_backend(
-                &paths.codex_desktop_home,
-                &paths.data_dir,
-                backend,
-            )
-            .and_then(|service| service.source_candidates())
-            {
-                Ok(sources) => json!({ "sources": sources }),
-                Err(error) => json!({ "sources": [], "warnings": [error.to_string()] }),
-            };
-            // Keep the default status fields available to existing CLI consumers.
-            let mut details = sources(StateBackend::Sqlite);
-            details["pids"] = json!(pids);
-            details["json_state"] = sources(StateBackend::Json);
-            let version = resolve_codex(None)
-                .and_then(|binary| codex_version(&binary))
-                .ok();
-            (pids, version, details)
+            return service_codex_status_with(paths, codex_processes, || {
+                resolve_codex(None)
+                    .and_then(|binary| codex_version(&binary))
+                    .ok()
+            })
         }
         ServiceAction::Stop => {
             let service = default_lifecycle_service(paths)?;

@@ -88,6 +88,8 @@ pub use accounts::{
     agy_project_note, recover, service_agy, service_codex, switch_agy, switch_codex,
     AccountRequest,
 };
+#[cfg(test)]
+pub(crate) use diagnostics::status_fixture;
 pub use diagnostics::{
     doctor, overview, overview_independent, overview_with_provider_errors, status,
 };
