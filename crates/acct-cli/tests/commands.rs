@@ -1570,18 +1570,53 @@ fn service_agy_enable_linger_reports_and_prints_linger_state() {
         .contains("Linger: enabled"));
 }
 
+// Windows can expose a running Codex process whose handle the test principal
+// may not inspect. The production inventory must fail closed for that exact
+// permission error, never pretend the inaccessible process is absent.
+fn codex_process_access_denied(message: &str) -> bool {
+    cfg!(windows)
+        && message
+            .strip_prefix("Could not inspect Codex process PID ")
+            .and_then(|rest| rest.split_once(": "))
+            .is_some_and(|(pid, error)| {
+                pid.parse::<u32>().is_ok_and(|pid| pid > 0) && error.ends_with(" (os error 5)")
+            })
+}
+
 #[test]
 fn service_codex_status_reports_processes_and_source_owners() {
     let fixture = Fixture::new();
-    let data = envelope(fixture.invoke(&["service", "codex", "status", "--json"]), 0)
-        .data
-        .unwrap();
-    assert_eq!(data["action"], "status");
-    assert_eq!(data["service"]["name"], "codex");
-    assert!(data["details"]["pids"].is_array());
-    assert!(data["details"]["sources"].is_array());
+    let output = fixture.invoke(&["service", "codex", "status", "--json"]);
+    if output.status.code() == Some(3) {
+        let response = envelope(output, 3);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "PREFLIGHT_BLOCKED");
+        assert!(codex_process_access_denied(&error.message), "{error:?}");
+        assert!(error.details.is_none());
+        assert!(response.data.is_none());
+    } else {
+        let data = envelope(output, 0).data.unwrap();
+        assert_eq!(data["action"], "status");
+        assert_eq!(data["service"]["name"], "codex");
+        assert!(data["details"]["pids"].is_array());
+        assert!(data["details"]["sources"].is_array());
+    }
+    // The process may exit between calls. Validate either exact outcome of
+    // this second observation independently; other failures remain failures.
     let output = fixture.invoke(&["service", "codex", "status"]);
-    assert!(output.status.success());
+    if output.status.code() == Some(3) {
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .trim()
+                .strip_prefix("PREFLIGHT_BLOCKED: ")
+                .is_some_and(codex_process_access_denied),
+            "{stderr}"
+        );
+    } else {
+        assert!(output.status.success());
+    }
 }
 
 #[test]
@@ -1795,6 +1830,84 @@ fn agy_account_action_urls_are_kept_intact_or_omitted() {
         }
         assert_eq!(top_level["reason"], "action_required");
         assert_eq!(nested["reason"], "action_required");
+    }
+}
+
+// Exercise the installed CLI path, not just clap parsing or the core API.
+// The plain command takes the OS-principal maintenance gate before rejecting
+// non-terminal streams. Run this integration test on the dedicated CI/test
+// principal; a temporary HOME alone does not isolate that coordination gate.
+fn rejected_device_auth(scope: &str, json: bool) {
+    let fixture = Fixture::new();
+    let sentinel = fixture._root.path().join("device-auth-provider-invoked");
+    let code = "fixture-device-code-DO-NOT-EMIT";
+    fixture.script(
+        "codex",
+        "@echo off\necho unexpected>\"%ACCT_FIXTURE_SENTINEL%\"\necho fixture-device-code-DO-NOT-EMIT\nexit /b 91\n",
+        "printf unexpected > \"$ACCT_FIXTURE_SENTINEL\"\nprintf 'fixture-device-code-DO-NOT-EMIT\\n'\nexit 91\n",
+    );
+    let mut command = fixture.executable();
+    command
+        .env("CODEX_HOME", &fixture.desktop)
+        .env("XDG_CONFIG_HOME", fixture.home.join(".config"))
+        .env("XDG_DATA_HOME", fixture.home.join(".local/share"))
+        .env("ACCT_FIXTURE_SENTINEL", &sentinel)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .args([
+            "accounts",
+            "login",
+            "codex",
+            "fixture",
+            "--scope",
+            scope,
+            "--codex-device-auth",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(code));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(code));
+    assert!(!sentinel.exists(), "native provider was invoked");
+    assert!(!fixture.desktop.exists(), "created a shared login home");
+    assert!(!fixture.data.exists(), "created account data");
+    assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 0);
+    // Includes temporary shared/headless login stages even if outside HOME.
+    let mut entries: Vec<_> = fs::read_dir(fixture._root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["bin", "user"]);
+    if json {
+        assert!(output.stderr.is_empty());
+        let response = envelope(output, 2);
+        assert_eq!(response.error.unwrap().code, "INVALID_ARGS");
+        assert!(response.data.is_none());
+    } else {
+        assert_eq!(output.status.code(), Some(3));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("PREFLIGHT_BLOCKED"), "{stderr}");
+        assert!(stderr.contains("visible interactive terminal"), "{stderr}");
+    }
+}
+
+#[test]
+fn codex_device_auth_rejects_non_terminal_streams_before_native_login() {
+    for scope in ["desktop", "headless"] {
+        rejected_device_auth(scope, false);
+    }
+}
+
+#[test]
+fn codex_device_auth_rejects_json_before_native_login() {
+    for scope in ["desktop", "headless"] {
+        rejected_device_auth(scope, true);
     }
 }
 
@@ -2134,7 +2247,7 @@ fn run_preserves_child_streams_and_exit_and_records_job_binding() {
 
     let failure = fixture.script(
         "failed-child",
-        "@echo off\necho failure-out\necho failure-err 1>&2\nexit /b 19\n",
+        "@echo off\necho failure-out\n1>&2 echo failure-err\nexit /b 19\n",
         "printf 'failure-out\\n'\nprintf 'failure-err\\n' >&2\nexit 19\n",
     );
     let launch_failure = || {

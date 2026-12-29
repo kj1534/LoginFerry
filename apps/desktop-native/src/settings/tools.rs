@@ -210,6 +210,7 @@ struct Readback {
 #[derive(Default)]
 pub(super) struct ToolsView {
     selected: String,
+    section: usize,
     task: Task<Reply>,
     inspected: Option<Readback>,
     layout: Option<(CheckedDevice, AgyCredentialLayoutData)>,
@@ -268,8 +269,14 @@ impl ToolsView {
         }
     }
     pub(super) fn render(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
-        ui.heading("CLI 更新与活动检测");
-        ui.text("本设备的 Codex、AGY、Pi CLI。不会更新桌面客户端/扩展，不会强制停止进程，也不猜测安装来源。").muted().w_fill();
+        ui.column()
+            .w_fill()
+            .gap(6)
+            .children(|ui| self.render_content(ui, model));
+    }
+
+    fn render_content(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
+        ui.heading("CLI 与凭据维护");
         let Some(node) = select_node(ui, model, &mut self.selected) else {
             return;
         };
@@ -288,160 +295,178 @@ impl ToolsView {
         if self.confirming.as_ref().is_some_and(|(d, _)| !same(d)) {
             self.confirming = None;
         }
-        if button(ui, "检查版本、安装来源及运行状态", busy) {
-            self.confirming = None;
-            self.inspected = None;
-            let target = expected.clone();
-            self.task
-                .start(model, Some(&node.id), "检查三种 CLI", move || {
-                    commands::inspect_cli_tools(&target).map(|v| Reply::Inspection(target, v))
-                });
-        }
-        if let Some((_, message)) = &self.completed {
-            ui.text(message).w_fill();
-        }
         self.task.status(ui);
-        if let Some(readback) = &self.inspected {
-            let fresh = readback.at.elapsed() < Duration::from_secs(60);
-            if !fresh {
-                ui.text("检查已超过 60 秒，请重新检查后再更新。")
+        ui.tabs(&mut self.section, &[(0, "CLI 更新"), (1, "AGY 凭据检测")])
+            .line()
+            .disabled(self.confirming.is_some());
+        if self.section == 0 {
+            ui.text(
+                "管理所选设备的 Codex、AGY、Pi CLI；不会更新桌面客户端或扩展，也不会强制停止进程。",
+            )
+            .muted()
+            .w_fill();
+            if button(ui, "检查版本、安装来源及运行状态", busy) {
+                self.confirming = None;
+                self.inspected = None;
+                let target = expected.clone();
+                self.task
+                    .start(model, Some(&node.id), "检查三种 CLI", move || {
+                        commands::inspect_cli_tools(&target).map(|v| Reply::Inspection(target, v))
+                    });
+            }
+            if let Some((_, message)) = &self.completed {
+                ui.text(message).w_fill();
+            }
+            if let Some(readback) = &self.inspected {
+                let fresh = readback.at.elapsed() < Duration::from_secs(60);
+                if !fresh {
+                    ui.text("检查已超过 60 秒，请重新检查后再更新。")
+                        .muted()
+                        .w_fill();
+                }
+                for row in &readback.tools {
+                    ui.separator();
+                    if !row.result.ok {
+                        ui.text(tool_name(row.tool)).font_semibold();
+                        let error = row
+                            .result
+                            .error
+                            .as_deref()
+                            .unwrap_or("检查失败，未取得有效设备回执。");
+                        let next = failed_inspection_next(error);
+                        ui.text(safe_diagnostic(error)).w_fill();
+                        ui.text(next).muted().w_fill();
+                        if button(ui, &format!("复制 {} 检查诊断", tool_name(row.tool)), false)
+                        {
+                            ui.copy_text(format!(
+                                "{} 检查失败（退出码：{}）\n{}\n{}",
+                                tool_name(row.tool),
+                                row.result
+                                    .exit_code
+                                    .map_or_else(|| "未核实".into(), |n| n.to_string()),
+                                safe_diagnostic(error),
+                                next
+                            ));
+                        }
+                        continue;
+                    }
+                    let Some(data) = row.result.data.as_ref() else {
+                        ui.text(tool_name(row.tool)).font_semibold();
+                        ui.text("设备回执缺失，无法判断。").w_fill();
+                        ui.text(failed_inspection_next("")).muted().w_fill();
+                        continue;
+                    };
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.text(tool_name(row.tool)).font_semibold();
+                            ui.text(format!(
+                                "{} · {}",
+                                inspection_value(
+                                    data,
+                                    data.version.as_deref().unwrap_or("版本未核实")
+                                ),
+                                install_name(data.install_source)
+                            ))
+                            .muted()
+                            .w_fill();
+                        });
+                        if button(
+                            ui,
+                            &format!("更新 {}", tool_name(row.tool)),
+                            busy || !fresh || !update_ready(data),
+                        ) {
+                            self.confirming = Some((expected.clone(), data.clone()));
+                        }
+                    });
+                    if let Some(path) = data.executable.as_deref() {
+                        ui.text(format!("安装位置：{}", inspection_value(data, path)))
+                            .muted()
+                            .w_fill()
+                            .selectable();
+                    }
+                    let count = data
+                        .activity
+                        .process_count
+                        .map_or_else(|| "进程数未核实".into(), |n| format!("匹配进程 {n}"));
+                    ui.text(format!(
+                        "{} · {} · {}",
+                        activity_name(data.activity.state),
+                        count,
+                        method_name(data.update_method)
+                    ))
+                    .w_fill();
+                    if let Some(reason) = data.reason.as_deref() {
+                        ui.text(inspection_value(data, reason)).muted().w_fill();
+                    }
+                    if let Some(next) = inspection_next(data) {
+                        ui.text(next).w_fill();
+                    }
+                    if button(ui, &format!("复制 {} 检查诊断", tool_name(row.tool)), false) {
+                        ui.copy_text(inspection_diagnostic(data));
+                    }
+                }
+            } else {
+                ui.text("尚未核对所选设备的 CLI 安装与运行状态。")
                     .muted()
                     .w_fill();
             }
-            for row in &readback.tools {
+            if let Some((d, plan)) = self.confirming.clone() {
+                let valid =
+                    self.inspected.as_ref().is_some_and(|r| {
+                        same(&r.device) && r.at.elapsed() < Duration::from_secs(60)
+                    }) && same(&d)
+                        && update_ready(&plan);
                 ui.separator();
-                if !row.result.ok {
-                    ui.heading(tool_name(row.tool));
-                    let error = row
-                        .result
-                        .error
-                        .as_deref()
-                        .unwrap_or("检查失败，未取得有效设备回执。");
-                    let next = failed_inspection_next(error);
-                    ui.text(safe_diagnostic(error)).w_fill();
-                    ui.text(next).muted().w_fill();
-                    if button(ui, &format!("复制 {} 检查诊断", tool_name(row.tool)), false) {
-                        ui.copy_text(format!(
-                            "{} 检查失败（退出码：{}）\n{}\n{}",
-                            tool_name(row.tool),
-                            row.result
-                                .exit_code
-                                .map_or_else(|| "未核实".into(), |n| n.to_string()),
-                            safe_diagnostic(error),
-                            next
-                        ));
-                    }
-                    continue;
-                }
-                let Some(data) = row.result.data.as_ref() else {
-                    ui.heading(tool_name(row.tool));
-                    ui.text("设备回执缺失，无法判断。").w_fill();
-                    ui.text(failed_inspection_next("")).muted().w_fill();
-                    continue;
-                };
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.column().w_fill().gap(3).children(|ui| {
-                        ui.heading(tool_name(row.tool));
-                        ui.text(format!(
-                            "{} · {}",
-                            inspection_value(data, data.version.as_deref().unwrap_or("版本未核实")),
-                            install_name(data.install_source)
-                        ))
-                        .muted()
-                        .w_fill();
-                    });
-                    if button(
-                        ui,
-                        &format!("更新 {}", tool_name(row.tool)),
-                        busy || !fresh || !update_ready(data),
-                    ) {
-                        self.confirming = Some((expected.clone(), data.clone()));
-                    }
-                });
-                if let Some(path) = data.executable.as_deref() {
-                    ui.text(format!("安装位置：{}", inspection_value(data, path)))
-                        .muted()
-                        .w_fill();
-                }
-                let count = data
-                    .activity
-                    .process_count
-                    .map_or_else(|| "进程数未核实".into(), |n| format!("匹配进程 {n}"));
+                ui.heading("确认 CLI 更新");
                 ui.text(format!(
-                    "{} · {} · {}",
-                    activity_name(data.activity.state),
-                    count,
-                    method_name(data.update_method)
+                    "设备：{} · {} 当前版本 {}",
+                    node.name,
+                    tool_name(plan.tool),
+                    plan.version.as_deref().unwrap_or("未核实")
                 ))
                 .w_fill();
-                if let Some(reason) = data.reason.as_deref() {
-                    ui.text(inspection_value(data, reason)).muted().w_fill();
-                }
-                if let Some(next) = inspection_next(data) {
-                    ui.text(next).w_fill();
-                }
-                if button(ui, &format!("复制 {} 检查诊断", tool_name(row.tool)), false) {
-                    ui.copy_text(inspection_diagnostic(data));
-                }
+                ui.text(format!(
+                    "执行：{}。可能下载并安装新版；不会自动关闭活动会话或切换登录。",
+                    method_name(plan.update_method)
+                ))
+                .w_fill();
+                ui.row().gap(8).children(|ui| {
+                    if button(ui, "确认更新", busy || !valid) {
+                        self.confirming = None;
+                        self.inspected = None;
+                        self.completed = None;
+                        self.task.start(
+                            model,
+                            Some(&node.id),
+                            "执行并核对 CLI 更新",
+                            move || {
+                                commands::upgrade_cli_tool(&d, &plan).map(|r| Reply::Update(d, r))
+                            },
+                        );
+                    }
+                    if button(ui, "取消更新", false) {
+                        self.confirming = None;
+                    }
+                });
             }
         } else {
-            ui.text("尚未核对所选设备的 CLI 安装与运行状态。")
-                .muted()
-                .w_fill();
-        }
-        if let Some((d, plan)) = self.confirming.clone() {
-            let valid = self
-                .inspected
-                .as_ref()
-                .is_some_and(|r| same(&r.device) && r.at.elapsed() < Duration::from_secs(60))
-                && same(&d)
-                && update_ready(&plan);
-            ui.separator();
-            ui.heading("确认 CLI 更新");
-            ui.text(format!(
-                "设备：{} · {} 当前版本 {}",
-                node.name,
-                tool_name(plan.tool),
-                plan.version.as_deref().unwrap_or("未核实")
-            ))
-            .w_fill();
-            ui.text(format!(
-                "执行：{}。可能下载并安装新版；不会自动关闭活动会话或切换登录。",
-                method_name(plan.update_method)
-            ))
-            .w_fill();
-            ui.row().gap(8).children(|ui| {
-                if button(ui, "确认更新", busy || !valid) {
-                    self.confirming = None;
-                    self.inspected = None;
-                    self.completed = None;
-                    self.task.start(
-                        model,
-                        Some(&node.id),
-                        "执行并核对 CLI 更新",
-                        move || commands::upgrade_cli_tool(&d, &plan).map(|r| Reply::Update(d, r)),
-                    );
-                }
-                if button(ui, "取消更新", false) {
-                    self.confirming = None;
-                }
-            });
-        }
-        ui.separator();
-        ui.heading("AGY 凭据布局检测");
-        ui.text("检测旧版或统一存储，不启动授权、不刷新、不移动原厂凭据。若旧 grant 缺乏新版兼容证明，使用原厂重新授权。").muted().w_fill();
-        if button(ui, "检查 AGY 凭据布局", busy) {
-            self.layout = None;
-            let target = expected;
-            self.task.start(
-                model,
-                Some(&node.id),
-                "检查 AGY 凭据布局",
-                move || commands::agy_credential_layout(&target).map(|d| Reply::Layout(target, d)),
-            );
-        }
-        if let Some((_, layout)) = &self.layout {
-            render_layout(ui, layout);
+            ui.heading("AGY 凭据布局检测");
+            ui.text("检测旧版或统一存储，不启动授权、不刷新、不移动原厂凭据。若旧 grant 缺乏新版兼容证明，使用原厂重新授权。").muted().w_fill();
+            if button(ui, "检查 AGY 凭据布局", busy) {
+                self.layout = None;
+                let target = expected;
+                self.task.start(
+                    model,
+                    Some(&node.id),
+                    "检查 AGY 凭据布局",
+                    move || {
+                        commands::agy_credential_layout(&target).map(|d| Reply::Layout(target, d))
+                    },
+                );
+            }
+            if let Some((_, layout)) = &self.layout {
+                render_layout(ui, layout);
+            }
         }
     }
 }
@@ -696,6 +721,7 @@ mod tests {
         let h = Harness::with(Setup::new().size(900, 600), Demo { tools, model });
         assert!(h.get(Role::Button, "更新 Codex").node.is_disabled());
         assert!(h.get(Role::Button, "更新 AGY").node.is_disabled());
+        assert!(h.find(Role::Button, "检查 AGY 凭据布局").is_none());
         if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
             let snap = h.snapshot();
             let rgba = snap
@@ -709,6 +735,43 @@ mod tests {
             )
             .unwrap();
         }
+        let mut h = h;
+        for (width, height) in [(510, 390), (1280, 800)] {
+            h.resize(width, height);
+            if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
+                let snap = h.snapshot();
+                let rgba = snap
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                    .collect::<Vec<_>>();
+                std::fs::write(
+                    std::path::PathBuf::from(dir)
+                        .join(format!("maintenance-tools-{width}x{height}.png")),
+                    cpui_render::png::encode(snap.width, snap.height, &rgba),
+                )
+                .unwrap();
+            }
+        }
+        h.resize(510, 390);
+        h.click(Role::Tab, "AGY 凭据检测");
+        assert!(h.get(Role::Button, "检查 AGY 凭据布局").node.is_disabled());
+        assert!(h.find(Role::Button, "更新 Codex").is_none());
+        if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
+            let snap = h.snapshot();
+            let rgba = snap
+                .pixels
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                .collect::<Vec<_>>();
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("maintenance-agy-510x390.png"),
+                cpui_render::png::encode(snap.width, snap.height, &rgba),
+            )
+            .unwrap();
+        }
+        h.click(Role::Tab, "CLI 更新");
+        assert!(h.get(Role::Button, "更新 Codex").node.is_disabled());
     }
     #[test]
     fn legacy_layout_never_promises_conversion() {

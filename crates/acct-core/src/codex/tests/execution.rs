@@ -99,9 +99,31 @@ fn main() {
         "probe-helper-fail" => { thread::sleep(Duration::from_millis(180)); std::process::exit(17); }
         "descendant" => thread::sleep(Duration::from_secs(60)),
         "login" => {
-            assert_eq!(&args[1..], ["-c", r#"cli_auth_credentials_store="file""#]);
-            let config = fs::read_to_string(home.join("config.toml")).unwrap();
-            assert!(config.contains(r#"cli_auth_credentials_store = "file""#));
+            let executable = env::current_exe().unwrap();
+            let fixtures = executable.parent().unwrap();
+            if args[1..] == ["--help"] {
+                assert_eq!(env::current_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
+                if let Ok(help) = fs::read_to_string(fixtures.join("device-auth-help")) {
+                    println!("{help}");
+                }
+                return;
+            }
+            if args[1..] == ["-c", r#"cli_auth_credentials_store="file""#, "--device-auth"] {
+                assert_eq!(env::current_dir().unwrap().canonicalize().unwrap(), home.canonicalize().unwrap());
+                fs::write(fixtures.join("device-auth-called"), b"synthetic").unwrap();
+                if fixtures.join("device-auth-refused").exists() { std::process::exit(17); }
+            } else {
+                assert_eq!(&args[1..], ["-c", r#"cli_auth_credentials_store="file""#]);
+                fs::write(fixtures.join("browser-login-called"), b"synthetic").unwrap();
+            }
+            // Headless staging has a file-storage config; shared staging is
+            // a fresh .login-* directory and relies on the exact -c flag above.
+            if !home.file_name().unwrap().to_string_lossy().starts_with(".login-") {
+                let config = fs::read_to_string(home.join("config.toml")).unwrap();
+                assert!(config.contains(r#"cli_auth_credentials_store = "file""#));
+            } else {
+                assert!(!home.join("config.toml").exists());
+            }
             fs::write(home.join("auth.json"), include_bytes!("auth-fixture.json")).unwrap();
         }
         "stream" => {
@@ -581,6 +603,74 @@ fn headless_reauthorization_rejects_wrong_identity_and_shared_grant_without_repl
 }
 
 #[test]
+fn device_auth_native_support_is_explicit_and_never_falls_back() {
+    let tmp = tempdir();
+    let binary = mock_binary(&tmp);
+    let h = headless(&tmp);
+    let help = tmp.path().join("device-auth-help");
+    let device = tmp.path().join("device-auth-called");
+    let browser = tmp.path().join("browser-login-called");
+    // A non-exact option must not authorize dispatch of any login.
+    fs::write(&help, "  --device-auth-extra\n").unwrap();
+    let error = h
+        .login("unsupported", Some(&binary), false, true)
+        .unwrap_err();
+    assert!(matches!(error, CoreError::PreflightBlocked { .. }));
+    assert!(error.to_string().contains("--device-auth"));
+    assert!(!device.exists() && !browser.exists());
+    assert!(h.verify("unsupported").is_err());
+
+    fs::write(&help, "Options:\n      --device-auth\n").unwrap();
+    // Native denial is not a reason to launch a second, browser-based flow.
+    fs::write(tmp.path().join("device-auth-refused"), b"fixture").unwrap();
+    assert!(matches!(
+        h.login("refused", Some(&binary), false, true),
+        Err(CoreError::LoginProviderExit)
+    ));
+    assert!(device.exists() && !browser.exists());
+    assert!(h.verify("refused").is_err());
+    fs::remove_file(tmp.path().join("device-auth-refused")).unwrap();
+
+    let identity = h.login("remote", Some(&binary), false, true).unwrap();
+    assert_eq!(identity.account_id, "login");
+    assert_eq!(h.verify("remote").unwrap().owner(), identity.owner());
+    assert!(!browser.exists());
+}
+
+#[test]
+fn shared_device_auth_adds_only_the_selected_account_in_private_staging() {
+    let fixture = Fixture::new(StateBackend::Json);
+    let binary = mock_binary(&fixture.tmp);
+    fs::write(
+        fixture.tmp.path().join("device-auth-help"),
+        "      --device-auth\n",
+    )
+    .unwrap();
+    let current = fs::read(fixture.service.home.join("auth.json")).unwrap();
+    let owner = fixture
+        .service
+        .login_desktop_checked("Remote", true, None, |stage| {
+            crate::codex::headless::native_login(&binary, false, stage, true)
+        })
+        .unwrap();
+    assert_eq!(owner, parse_auth(&auth("login", 1)).unwrap().owner());
+    assert_eq!(
+        fs::read(fixture.service.home.join("auth.json")).unwrap(),
+        current
+    );
+    assert!(fixture.tmp.path().join("device-auth-called").exists());
+    assert!(!fixture.tmp.path().join("browser-login-called").exists());
+    assert!(matches!(
+        fixture
+            .service
+            .login_desktop_checked("Remote", true, None, |_| panic!(
+                "changed selection must not launch"
+            )),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+}
+
+#[test]
 fn headless_login_save_import_verify_and_remove_stay_isolated() {
     let tmp = tempdir();
     let binary = mock_binary(&tmp);
@@ -618,6 +708,8 @@ fn headless_login_save_import_verify_and_remove_stay_isolated() {
         "login"
     );
     assert_eq!(headless.verify("slot").unwrap().email, "login@example.test");
+    assert!(tmp.path().join("browser-login-called").is_file());
+    assert!(!tmp.path().join("device-auth-called").exists());
     let config: toml::Table = fs::read_to_string(home.join("config.toml"))
         .unwrap()
         .parse()

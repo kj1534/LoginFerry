@@ -500,7 +500,7 @@ fn repair_failure(raw: &str) -> String {
     } else if raw.contains("Previous AGY credential layout")
         || raw.contains("exact required AGY credential source is missing")
     {
-        "本机旧版和新版凭据布局混用，或必需的统一来源缺失。请保留所有文件，在设置 → 维护 → 检查 AGY 凭据布局，使用原厂正确登录，完成后再次体检。"
+        "本机旧版和新版凭据布局混用，或必需的统一来源缺失。请保留所有文件，在设置 → 维护 → CLI 与凭据 → AGY 凭据检测，使用原厂正确登录，完成后再次体检。"
     } else if raw.contains("contradictory identity or billing metadata") {
         "同一刷新授权的身份或计费路线字段互相矛盾，无法安全分离为两个账号。请用原厂客户端核实正确计费路线，不要盲目覆盖其他已保存授权。"
     } else if raw.contains("Both conflicting sources must have a known") {

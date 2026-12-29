@@ -18,7 +18,8 @@ use crate::{
     posix_acct_command,
     process::{self, powershell_encode},
     remote_acct_bin, ssh_interactive_arguments, windows_remote_launch, wsl_distribution_arguments,
-    LocalTransport, ManagedNode, NodeTarget, TransportError,
+    ExecRequest, LocalTransport, ManagedNode, MultiTransport, NodeTarget, Transport,
+    TransportError,
 };
 
 /// What the new terminal should run once it is open.
@@ -74,12 +75,15 @@ impl TerminalAction {
         }
     }
 
-    /// The SSH terminal uses the documented AGY device-code/manual browser
-    /// route only for subscription or unbound AGY login. Local and explicitly
-    /// selected WSL terminals keep their existing browser behavior; GCP billing
-    /// and region transitions have distinct interactive login semantics.
+    /// Remote Codex login uses the provider's native device-code route rather
+    /// than a callback bound to the target's localhost. SSH AGY subscription
+    /// login retains its separate native manual-browser route; GCP and local
+    /// login semantics are unchanged.
     fn acct_args_for_target(&self, target: &NodeTarget) -> Result<Vec<String>, TransportError> {
         let mut args = self.acct_args()?;
+        if self.remote_codex_device_auth(target) {
+            args.push("--codex-device-auth".into());
+        }
         if matches!(target, NodeTarget::Ssh { .. })
             && matches!(
                 self,
@@ -97,6 +101,17 @@ impl TerminalAction {
             args.push("--no-browser".into());
         }
         Ok(args)
+    }
+
+    fn remote_codex_device_auth(&self, target: &NodeTarget) -> bool {
+        matches!(target, NodeTarget::Ssh { .. } | NodeTarget::Wsl { .. })
+            && matches!(
+                self,
+                Self::LoginAccount {
+                    provider: AccountProvider::Codex,
+                    ..
+                }
+            )
     }
 
     fn acct_args(&self) -> Result<Vec<String>, TransportError> {
@@ -417,6 +432,45 @@ pub fn terminal_command(
     }
 }
 
+// Version numbers alone do not establish a peer's capability (an older
+// peer can have the same package version). Probe exactly the selected
+// acct executable before opening a login terminal. Clap --help does not
+// start a provider, read a device code or alter its login state.
+fn require_remote_codex_login_capability(
+    node: &ManagedNode,
+    action: Option<&TerminalAction>,
+    transport: &dyn Transport,
+) -> Result<(), TransportError> {
+    if !action.is_some_and(|action| action.remote_codex_device_auth(&node.target)) {
+        return Ok(());
+    }
+    let request = ExecRequest::new(["accounts", "login", "--help"])
+        .with_acct_bin(node.acct_bin_path())
+        .with_timeout(Some(10));
+    let unavailable = || {
+        TransportError::invalid_target(
+        "Could not check the selected device's acct login capability. Check that device's connection and CLI path; no login terminal was opened",
+    )
+    };
+    let reply = transport
+        .exec_on(node, &request)
+        .map_err(|_| unavailable())?;
+    if !reply.success() {
+        return Err(unavailable());
+    }
+    let advertises = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .any(|line| line.split_ascii_whitespace().next() == Some("--codex-device-auth"))
+    };
+    if !advertises(&reply.stdout) && !advertises(&reply.stderr) {
+        return Err(TransportError::invalid_target(
+            "The selected device's acct does not support native Codex device-code login. Update acct on that device, refresh its status, then try again; no login terminal was opened",
+        ));
+    }
+    Ok(())
+}
+
 /// Open a terminal window for `node`.
 pub fn open_node_terminal(
     node: &ManagedNode,
@@ -424,6 +478,7 @@ pub fn open_node_terminal(
     local_acct_bin: Option<&Path>,
 ) -> Result<TerminalSession, TransportError> {
     let (program, args) = terminal_command(node, action, local_acct_bin)?;
+    require_remote_codex_login_capability(node, action, &MultiTransport::default())?;
     open_process(&program, &args)
 }
 
@@ -899,13 +954,11 @@ mod tests {
                 source_identity: id.into(),
             }),
         );
-        let codex = TerminalAction::login(AccountProvider::Codex, "fixture", None);
         for (action, manual) in [
             (&subscription, true),
             (&unbound, true),
             (&gcp, false),
             (&region, false),
-            (&codex, false),
         ] {
             let original = action.acct_args().unwrap();
             let mut expected = original.clone();
@@ -965,6 +1018,115 @@ mod tests {
                 "--no-browser"
             ]
         );
+    }
+
+    #[test]
+    fn remote_codex_capability_checks_exact_peer_before_terminal_launch() {
+        use crate::test_support::MockTransport;
+        let action = TerminalAction::login(
+            AccountProvider::Codex,
+            "fixture",
+            Some(AccountScope::Headless),
+        );
+        for target in [ssh_target(), wsl_target()] {
+            let remote = node(target.clone());
+            for (code, help, allowed, expected) in [
+                (0, "Options:\n      --codex-device-auth", true, ""),
+                (
+                    0,
+                    "Options:\n      --codex-device-auth-other",
+                    false,
+                    "Update acct on that device",
+                ),
+                (1, "fixture nonzero help", false, "Could not check"),
+            ] {
+                let transport = MockTransport::static_output(code, help, "");
+                let result =
+                    require_remote_codex_login_capability(&remote, Some(&action), &transport);
+                assert_eq!(result.is_ok(), allowed);
+                if !allowed {
+                    assert!(result.unwrap_err().to_string().contains(expected));
+                }
+                let calls = transport.calls();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].0, target);
+                assert_eq!(strings(&calls[0].1.args), ["accounts", "login", "--help"]);
+                assert_eq!(calls[0].1.acct_bin, remote.acct_bin_path());
+            }
+        }
+        let never =
+            MockTransport::new(|_, _| panic!("unrelated terminal must not probe Codex login"));
+        require_remote_codex_login_capability(&node(NodeTarget::Local), Some(&action), &never)
+            .unwrap();
+        require_remote_codex_login_capability(&node(ssh_target()), None, &never).unwrap();
+        let agy = TerminalAction::login(AccountProvider::Agy, "fixture", None);
+        require_remote_codex_login_capability(&node(ssh_target()), Some(&agy), &never).unwrap();
+        assert!(never.calls().is_empty());
+    }
+
+    #[test]
+    fn remote_codex_login_uses_one_native_device_auth_attempt_only() {
+        let actions = [
+            TerminalAction::login_bound(
+                AccountProvider::Codex,
+                "fixture",
+                Some(AccountScope::Desktop),
+                Some(SharedLoginIntent::New),
+            ),
+            TerminalAction::login_bound(
+                AccountProvider::Codex,
+                "fixture",
+                Some(AccountScope::Desktop),
+                Some(SharedLoginIntent::Reauthorize("a".repeat(64))),
+            ),
+            TerminalAction::login(
+                AccountProvider::Codex,
+                "fixture",
+                Some(AccountScope::Headless),
+            ),
+        ];
+        for action in actions {
+            let local = action.acct_args().unwrap();
+            assert_eq!(
+                action.acct_args_for_target(&NodeTarget::Local).unwrap(),
+                local
+            );
+            let mut expected = local.clone();
+            expected.push("--codex-device-auth".into());
+            assert_eq!(
+                action.acct_args_for_target(&ssh_target()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                action.acct_args_for_target(&wsl_target()).unwrap(),
+                expected
+            );
+            let (_, wsl) = terminal_command(&node(wsl_target()), Some(&action), None).unwrap();
+            assert_eq!(
+                wsl.last().unwrap().to_string_lossy(),
+                login_script("acct", &expected)
+            );
+            let script = login_script("acct", &expected);
+            assert_eq!(script.matches("'accounts' 'login'").count(), 1);
+            let mut remote = node(ssh_target());
+            let (_, args) = terminal_command(&remote, Some(&action), None).unwrap();
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                process::posix_remote_script(&script)
+            );
+            remote.os_hint = Some("windows".into());
+            let (_, args) = terminal_command(&remote, Some(&action), None).unwrap();
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                windows_remote_launch("acct.exe", &expected, true)
+            );
+            remote.os_hint = Some("wsl-windows".into());
+            let (_, args) = terminal_command(&remote, Some(&action), None).unwrap();
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                crate::windows_via_wsl(&windows_remote_launch("acct.exe", &expected, true))
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Native bottom operations bar. Explicit confirmation for all service/recovery writes.
+//! Native operations summary and bounded detail page. Explicit confirmation for service/recovery writes.
 use crate::{
     commands::{self, CheckedDevice},
     model::{Model, Pending},
@@ -592,7 +592,7 @@ fn run(node: ManagedNode, action: Action, expected: &CheckedDevice) -> Result<Re
 }
 #[derive(Default)]
 struct View {
-    expected: Option<ManagedNode>,
+    expected: Option<CheckedDevice>,
     doctor: Option<DoctorData>,
     logs: Vec<String>,
     credential_health: Option<String>,
@@ -613,10 +613,14 @@ struct View {
 pub struct Ops {
     tab: Tab,
     expanded: bool,
+    // An explicit recovery request may come from a background banner owned by
+    // a different device than the current workbench route.
+    explicit_target: Option<CheckedDevice>,
+    explicit_invalidated: bool,
     seen: BTreeSet<String>,
     selected: String,
     views: BTreeMap<String, View>,
-    pending: Option<(ManagedNode, Action, Pending<Reply>)>,
+    pending: Option<(CheckedDevice, Action, Pending<Reply>)>,
     confirm: Option<(ManagedNode, Action, CheckedDevice)>,
     offline: bool,
 }
@@ -625,6 +629,8 @@ impl Default for Ops {
         Self {
             tab: Tab::Issues,
             expanded: false,
+            explicit_target: None,
+            explicit_invalidated: false,
             seen: BTreeSet::new(),
             selected: String::new(),
             views: BTreeMap::new(),
@@ -641,11 +647,11 @@ fn agy_service(name: &str) -> bool {
     )
 }
 impl Ops {
-    pub fn open_issues(&mut self, node_id: String) {
-        if self.selected != node_id {
-            self.confirm = None;
-        }
-        self.selected = node_id;
+    pub(crate) fn open_issues(&mut self, target: CheckedDevice) {
+        self.confirm = None;
+        self.selected = target.node.id.clone();
+        self.explicit_target = Some(target);
+        self.explicit_invalidated = false;
         self.tab = Tab::Issues;
         self.expanded = true;
     }
@@ -660,9 +666,15 @@ impl Ops {
     }
     // An explicit one-shot request from the AGY conflict page. Reuse the
     // existing checked-device read path, never select or prepare a grant here.
-    pub fn open_agy_saved_targets(&mut self, model: &mut Model, node_id: String) {
-        self.open_issues(node_id.clone());
-        let Some(node) = model.nodes.iter().find(|n| n.id == node_id).cloned() else {
+    pub(crate) fn open_agy_saved_targets(&mut self, model: &mut Model, target: CheckedDevice) {
+        self.open_issues(target);
+        self.verify_explicit(model);
+        let Some(node) = model
+            .nodes
+            .iter()
+            .find(|n| self.in_scope(model, n))
+            .cloned()
+        else {
             model.report("原设备已变化，请重新选择并核对。");
             return;
         };
@@ -676,11 +688,47 @@ impl Ops {
         self.expanded
     }
 
+    pub fn has_explicit_target(&self) -> bool {
+        self.explicit_target.is_some()
+    }
+
+    fn in_scope(&self, model: &Model, node: &ManagedNode) -> bool {
+        if let Some(target) = &self.explicit_target {
+            !self.explicit_invalidated && target.matches_current(node, &model.preferences)
+        } else {
+            model.selected.as_ref().is_none_or(|id| id == &node.id)
+        }
+    }
+
+    fn verify_explicit(&mut self, model: &Model) {
+        if self.explicit_target.as_ref().is_some_and(|target| {
+            !model
+                .nodes
+                .iter()
+                .any(|node| target.matches_current(node, &model.preferences))
+        }) {
+            // Do not revive an old review if an ID is later reused or its
+            // previous configuration is restored. The user must reopen it.
+            self.explicit_invalidated = true;
+            self.confirm = None;
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.expanded = false;
+        self.explicit_target = None;
+        self.explicit_invalidated = false;
+        // A confirmation not yet submitted is dismissed, as before. The
+        // pending worker and its exact original target remain owned by Ops.
+        self.confirm = None;
+    }
+
     pub fn update(&mut self, model: &mut Model) {
+        self.verify_explicit(model);
         let scoped: Vec<_> = model
             .nodes
             .iter()
-            .filter(|n| model.selected.as_ref().is_none_or(|id| id == &n.id))
+            .filter(|n| self.in_scope(model, n))
             .collect();
         let mut issues = BTreeSet::new();
         for node in scoped {
@@ -710,13 +758,20 @@ impl Ops {
                 }
             }
         }
-        if issues.difference(&self.seen).next().is_some() {
-            self.expanded = true;
+        if issues.difference(&self.seen).next().is_some() && !self.expanded {
+            // Discover and surface new issues without hijacking the user's
+            // current page. The summary badge remains visible until reviewed.
             self.tab = Tab::Issues;
         }
         self.seen = issues;
-        self.views
-            .retain(|_, v| v.expected.as_ref().is_some_and(|n| model.node_matches(n)));
+        self.views.retain(|_, v| {
+            v.expected.as_ref().is_some_and(|target| {
+                model
+                    .nodes
+                    .iter()
+                    .any(|node| target.matches_current(node, &model.preferences))
+            })
+        });
         for view in self.views.values_mut() {
             if view.repair_expected.as_ref().is_some_and(|expected| {
                 !model
@@ -733,8 +788,13 @@ impl Ops {
         let Some(outcome) = outcome else {
             return;
         };
-        let (node, action, _) = self.pending.take().expect("polled pending");
-        if !model.node_matches(&node) {
+        let (target, action, _) = self.pending.take().expect("polled pending");
+        let node = target.node.clone();
+        if !model
+            .nodes
+            .iter()
+            .any(|current| target.matches_current(current, &model.preferences))
+        {
             model.report(format!(
                 "{} 的{}已返回，但连接已变化，请重新读取。",
                 node.name,
@@ -743,7 +803,7 @@ impl Ops {
             return;
         }
         let view = self.views.entry(node.id.clone()).or_default();
-        view.expected = Some(node.clone());
+        view.expected = Some(target);
         match outcome {
             Err(error) => {
                 if let Action::ReleaseResumeLease(review, stopped) = &action {
@@ -911,7 +971,12 @@ impl Ops {
         expected: CheckedDevice,
     ) {
         if self.pending.is_some()
+            || !self.in_scope(model, &node)
             || !allowed(model, &node, &action)
+            || !model
+                .nodes
+                .iter()
+                .any(|current| expected.matches_current(current, &model.preferences))
             || !expected.matches_current(&node, &model.preferences)
         {
             return;
@@ -919,7 +984,7 @@ impl Ops {
         let n = node.clone();
         let act = action.clone();
         let view = self.views.entry(node.id.clone()).or_default();
-        view.expected = Some(node.clone());
+        view.expected = Some(expected.clone());
         view.message = None;
         view.recovery_interruption_diagnostic = None;
         if matches!(
@@ -960,13 +1025,15 @@ impl Ops {
         if matches!(action, Action::Service(_, ServiceAction::Logs)) {
             view.logs.clear();
         }
+        let target = expected.clone();
         match model.spawn(Some(&node.id), move || run(n, act, &expected)) {
-            Ok(pending) => self.pending = Some((node, action, pending)),
+            Ok(pending) => self.pending = Some((target, action, pending)),
             Err(error) => view.message = Some(error),
         }
     }
     fn request(&mut self, model: &mut Model, node: ManagedNode, action: Action) {
-        if !allowed(model, &node, &action) || self.pending.is_some() {
+        if !self.in_scope(model, &node) || !allowed(model, &node, &action) || self.pending.is_some()
+        {
             return;
         }
         // The repair preview already presents the exact target, conflict,
@@ -1155,11 +1222,12 @@ impl Ops {
             self.request(model, node.clone(), action);
         }
     }
-    pub fn render(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
+    pub fn render_summary(&mut self, ui: &mut Ui<'_>, model: &Model) {
+        self.verify_explicit(model);
         let scope: Vec<_> = model
             .nodes
             .iter()
-            .filter(|n| model.selected.as_ref().is_none_or(|id| id == &n.id))
+            .filter(|n| self.in_scope(model, n))
             .cloned()
             .collect();
         let enabled = scope.iter().filter(|n| n.enabled).count();
@@ -1207,50 +1275,94 @@ impl Ops {
             "未知".into()
         };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(format!(
-                "已连接 {connected}/{enabled} · Codex 进程 {codex_count} · AGY 服务 {agy_count}"
-            ))
-            .muted();
-            if !self.seen.is_empty() {
-                ui.text(format!("{} 项待处理", self.seen.len()));
+            let summary = if self.explicit_target.is_some() && scope.is_empty() {
+                "原请求设备已移除或连接配置已变化".to_owned()
+            } else {
+                format!("已连接 {connected}/{enabled} · Codex 进程 {codex_count} · AGY 服务 {agy_count}")
+            };
+            ui.text(summary)
+            .muted()
+            .text_sm()
+            .truncate()
+            .w_fill();
+            if self.pending.is_some() {
+                ui.badge("运维处理中");
             }
-            if ui
-                .button(if self.expanded {
-                    "收起"
-                } else {
-                    "运维详情"
-                })
-                .small()
-                .ghost()
+            if !self.seen.is_empty() {
+                ui.badge(format!("{} 项待处理", self.seen.len())).warning();
+            }
+            if !self.expanded && ui.button("运维详情").small().ghost()
+                .aria_description("查看设备恢复与体检、进程服务和作业接续。")
                 .clicked()
             {
-                self.expanded = !self.expanded;
-                if !self.expanded {
-                    self.confirm = None;
-                }
+                self.expanded = true;
+            }
+        });
+    }
+
+    pub fn render_detail(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.heading("设备运维");
+            ui.spacer();
+            if ui
+                .button("返回上一页")
+                .small()
+                .outline()
+                .tooltip("返回原页面；已提交的操作仍会继续。")
+                .aria_description("返回原页面；已提交的操作仍会继续。")
+                .clicked()
+            {
+                self.close();
             }
         });
         if !self.expanded {
             return;
         }
+        self.verify_explicit(model);
+        let scope: Vec<_> = model
+            .nodes
+            .iter()
+            .filter(|n| self.in_scope(model, n))
+            .cloned()
+            .collect();
         let choices: Vec<_> = scope
             .iter()
             .map(|n| (n.id.clone(), n.name.clone()))
             .collect();
-        if choices.is_empty() {
-            ui.text("暂无设备。").muted();
-            return;
-        }
-        if !choices.iter().any(|(id, _)| id == &self.selected) {
-            self.selected = choices[0].0.clone();
-            self.confirm = None;
-        }
-        if ui
-            .select(&mut self.selected, &choices)
-            .aria_label("运维设备")
-            .changed()
-        {
-            self.confirm = None;
+        if let Some(target) = self.explicit_target.as_ref() {
+            // No fallback to the current page or a replacement with the same ID.
+            let id = &target.node.id;
+            let Some((_, name)) = choices.iter().find(|(candidate, _)| candidate == id) else {
+                self.confirm = None;
+                let message = if model.nodes.iter().any(|node| &node.id == id) {
+                    "原请求设备的连接配置已变化。请返回后核对原设备；不会改用其他设备。"
+                } else {
+                    "原请求设备已不存在。请返回后核对原设备；不会改用其他设备。"
+                };
+                ui.text(message).w_fill();
+                return;
+            };
+            if self.selected != *id {
+                self.selected = id.clone();
+                self.confirm = None;
+            }
+            ui.text(format!("原请求设备：{name}")).font_bold().w_fill();
+        } else {
+            if choices.is_empty() {
+                ui.text("暂无设备。").muted();
+                return;
+            }
+            if !choices.iter().any(|(id, _)| id == &self.selected) {
+                self.selected = choices[0].0.clone();
+                self.confirm = None;
+            }
+            if ui
+                .select(&mut self.selected, &choices)
+                .aria_label("运维设备")
+                .changed()
+            {
+                self.confirm = None;
+            }
         }
         let Some(node) = scope.iter().find(|n| n.id == self.selected).cloned() else {
             return;
@@ -1320,7 +1432,7 @@ impl Ops {
                 }
             }
             if let Some((target, action, _)) = &self.pending {
-                ui.text(format!("{} · {}…", target.name, action.title()))
+                ui.text(format!("{} · {}…", target.node.name, action.title()))
                     .muted();
             }
             if let Some(message) = self.views.get(&node.id).and_then(|v| v.message.as_ref()) {
@@ -1453,7 +1565,7 @@ impl Ops {
                                 false,
                             );
                         } else if review.inspection.shared_state() == RecoveryState::Pending {
-                            ui.text("原事务世代未核验，不能应用恢复。请使用原设备、原用户和登录目录，核对权限、更新 acct 后重新检查。").text_sm().w_fill();
+                            ui.text("原事务世代未核验，不能应用恢复。请使用原设备、原用户和登录目录，核对权限；若需更新 acct，请前往设置 → 维护 → 设备安装 → 批量更新 acct，再重新检查。").text_sm().w_fill();
                         }
                     }
                 }
@@ -1666,7 +1778,7 @@ impl Ops {
                     .muted()
                     .w_fill();
             } else {
-                ui.text("CLI 活动状态未核实（可能需要更新此设备的 acct）。")
+                ui.text("CLI 活动状态未核实；若需更新此设备的 acct，请前往设置 → 维护 → 设备安装 → 批量更新 acct。")
                     .muted()
                     .w_fill();
             }
@@ -1709,7 +1821,7 @@ impl Ops {
             pids.is_none_or(|n| n == 0),
         );
         ui.heading("AGY 服务");
-        ui.text("更新 Codex、AGY 或 Pi CLI 请前往设置 → 维护，先检查安装来源与运行状态。")
+        ui.text("更新 Codex、AGY 或 Pi CLI 请前往设置 → 维护 → CLI 与凭据 → CLI 更新，先检查安装来源与运行状态。")
             .muted()
             .w_fill();
         if windows(node, snapshot.as_ref()) {
@@ -2728,13 +2840,115 @@ mod tests {
         assert!(!diagnosis.contains("SYNTHETIC_SECRET"));
     }
     #[test]
+    fn returning_from_operations_preserves_the_exact_pending_worker() {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let mut model = Model::new(true);
+        let node = model.nodes[0].clone();
+        model.selected = Some(node.id.clone());
+        let mut ops = Ops::default();
+        ops.open_issues(CheckedDevice::new(&node, &model.preferences));
+
+        // Only the channel fixture is started. With no node argument there is
+        // no DesktopStore read; the demo bit is restored before any UI/update.
+        let (release, wait) = mpsc::channel();
+        model.demo = false;
+        let pending = model
+            .spawn(None, move || -> Result<Reply, String> {
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                Err("synthetic operation result".into())
+            })
+            .unwrap();
+        model.demo = true;
+        ops.pending = Some((
+            CheckedDevice::new(&node, &model.preferences),
+            Action::Doctor,
+            pending,
+        ));
+
+        ops.close();
+        assert!(!ops.expanded());
+        assert_eq!(ops.pending.as_ref().unwrap().0.node, node);
+        assert!(
+            !model.can_exit(),
+            "closing the page must not release the operation gate"
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ops.pending.is_some() && Instant::now() < deadline {
+            ops.update(&mut model);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ops.pending.is_none());
+        assert!(
+            !ops.expanded(),
+            "a completed hidden worker must not hijack navigation"
+        );
+        assert_eq!(
+            ops.views[&node.id].message.as_deref(),
+            Some("synthetic operation result")
+        );
+    }
+
+    #[test]
+    fn changed_local_program_never_rebinds_a_pending_original_reply() {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let mut model = Model::new(true);
+        let node = model
+            .nodes
+            .iter()
+            .find(|node| matches!(node.target, acct_transport::NodeTarget::Local))
+            .unwrap()
+            .clone();
+        let target = CheckedDevice::new(&node, &model.preferences);
+        let mut ops = Ops::default();
+        ops.open_issues(target.clone());
+        let (release, wait) = mpsc::channel();
+        model.demo = false;
+        let pending = model
+            .spawn(None, move || -> Result<Reply, String> {
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                Err("synthetic old program reply".into())
+            })
+            .unwrap();
+        model.demo = true;
+        ops.pending = Some((target.clone(), Action::Doctor, pending));
+        model.preferences.local_acct_bin = Some("/synthetic/new-acct".into());
+        ops.update(&mut model);
+        assert!(ops.explicit_invalidated);
+        assert!(!ops.in_scope(&model, &node));
+        ops.close();
+        assert!(ops
+            .pending
+            .as_ref()
+            .is_some_and(|(original, _, _)| original == &target));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ops.pending.is_some() && Instant::now() < deadline {
+            ops.update(&mut model);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ops.pending.is_none());
+        assert!(!ops.expanded());
+        assert!(!ops.views.contains_key(&node.id));
+    }
+
+    #[test]
     fn synthetic_repair_preview_shows_exact_route_and_can_cancel_without_writes() {
         use cpui_test::{Harness, Role, Setup};
         let mut model = Model::new(true);
         let node = model.nodes[0].clone();
         model.selected = Some(node.id.clone());
         let mut ops = Ops::default();
-        ops.open_issues(node.id.clone());
+        ops.open_issues(CheckedDevice::new(&node, &model.preferences));
         let target = AgyRepairTarget {
             credential_id: "fixture-slot".into(),
             alias: "fixture-gcp-eu".into(),
@@ -2763,7 +2977,7 @@ mod tests {
         ops.views.insert(
             node.id.clone(),
             View {
-                expected: Some(node.clone()),
+                expected: Some(expected.clone()),
                 repair_expected: Some(expected),
                 repair_targets: Some(AgyRepairTargetsData {
                     targets: vec![target],
@@ -2778,7 +2992,7 @@ mod tests {
         }
         impl cpui::App for PreviewFixture {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                self.ops.render(ui, &mut self.model);
+                self.ops.render_detail(ui, &mut self.model);
             }
         }
         let mut h = Harness::with(Setup::new().size(1000, 780), PreviewFixture { ops, model });
@@ -2796,9 +3010,8 @@ mod tests {
         assert!(h.find(Role::Button, "确认恢复选定账号").is_none());
         assert!(h.app.ops.pending.is_none());
         // Demo mode cannot dispatch the direct read action, let alone a repair.
-        h.app
-            .ops
-            .open_agy_saved_targets(&mut h.app.model, node.id.clone());
+        let target = CheckedDevice::new(&node, &h.app.model.preferences);
+        h.app.ops.open_agy_saved_targets(&mut h.app.model, target);
         assert!(h.app.ops.pending.is_none());
         assert!(h.app.ops.views[&node.id].repair_plan.is_none());
     }

@@ -11,6 +11,7 @@ use self::{
     guards::*,
     quotas::{percentage, Queries, QuotaCapability, ReadStatus, Target},
 };
+use crate::commands::CheckedDevice;
 use crate::model::{
     project_billing, shared_login_quota_unsafe, Model, AGY_QUOTA_PREFLIGHT, AGY_SHARED_UNSAFE,
 };
@@ -35,15 +36,18 @@ pub struct Workbench {
     actions: Actions,
     batch: batch::BatchSwitch,
     last_route: Option<String>,
-    repair_request: Option<String>,
-    agy_saved_targets_request: Option<String>,
+    repair_request: Option<CheckedDevice>,
+    agy_saved_targets_request: Option<CheckedDevice>,
+    collapsed_devices: BTreeSet<String>,
+    filtered_collapsed: BTreeSet<String>,
+    expanded_diagnostics: BTreeSet<String>,
 }
 impl Workbench {
-    pub fn take_agy_saved_targets_request(&mut self) -> Option<String> {
+    pub(crate) fn take_agy_saved_targets_request(&mut self) -> Option<CheckedDevice> {
         self.agy_saved_targets_request.take()
     }
 
-    pub fn take_repair_request(&mut self) -> Option<String> {
+    pub(crate) fn take_repair_request(&mut self) -> Option<CheckedDevice> {
         self.repair_request
             .take()
             .or_else(|| self.actions.take_repair_request())
@@ -91,38 +95,70 @@ impl Workbench {
             .map(|n| n.name.as_str())
             .unwrap_or("账号总览")
             .to_owned();
-        ui.column().fill().gap(8).children(|ui|{
-            ui.row().w_fill().items_center().gap(8).children(|ui|{
-                ui.heading(&title).truncate();
+        let selected = model.selected.is_some();
+        ui.column().fill().gap(8).children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.heading(&title).truncate().tooltip(&title);
+                if !selected {
+                    ui.text(format!("{} 台设备", nodes.len())).text_sm().muted();
+                }
                 ui.spacer();
-                if model.selected.is_none() && ui.button(if self.batch.busy() {"批量切号预检（进行中）"} else {"批量切号预检"}).small().outline()
+                if selected && self.filter != 3 {
+                    if let Some(node) = nodes.first() {
+                        self.add_account_button(ui, model, node, true);
+                    }
+                }
+                if !selected && self.filter != 3 && ui.button(if self.batch.busy() {
+                    "批量切号预检（进行中）"
+                } else {
+                    "批量切号预检"
+                }).small().outline()
                     .tooltip("逐台选择已有账号，先预检，再明确确认支持的设备。")
                     .aria_description("逐台选择已有账号，先预检，再明确确认支持的设备。")
                     .clicked()
                 {
                     self.batch.visible = true;
                 }
-                let provider_filter=match self.filter {1=>Some(AccountProvider::Codex),2=>Some(AccountProvider::Agy),_=>None};
-                let state_hint = if provider_filter.is_some() {
-                    "只重新读取当前筛选供应商的账号与登录状态；不刷新其他供应商或直接查额度。"
-                } else if model.selected.is_some() {
-                    "刷新所选设备的连接、当前登录和账号名单；不直接查额度。"
+            });
+            let old_filter = self.filter;
+            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                ui.tabs(&mut self.filter, &[(0,"全部账号"),(1,"Codex"),(2,"AGY"),(3,"Magpie")]).line();
+            });
+            if self.filter != old_filter {
+                self.search.clear();
+                self.filtered_collapsed.clear();
+            }
+            let old_search = self.search.clone();
+            ui.row().w_fill().gap(6).items_center().flex_wrap().children(|ui| {
+                if self.filter != 3 {
+                    ui.text_input(&mut self.search).placeholder("搜索账号、邮箱或项目…").w_fill().clearable();
                 } else {
-                    "刷新所有启用设备的连接、当前登录和账号名单；不直接查额度。"
-                };
-                let state_label=match provider_filter {
-                    Some(AccountProvider::Codex)=>"刷新 Codex 状态",
-                    Some(AccountProvider::Agy)=>"刷新 AGY 状态",
-                    None=>if model.selected.is_some(){"刷新状态"}else{"刷新设备"},
-                };
-                if ui.button(state_label).outline().small()
-                    .tooltip(state_hint).aria_description(state_hint).disabled(model.demo).clicked(){
-                    if let Some(provider)=provider_filter {
-                        for node in &nodes { if node.enabled { model.refresh_provider(&node.id,provider); } }
-                    } else if let Some(id)=model.selected.clone(){model.refresh_node(&id);}else{model.refresh();}
+                    ui.text("共享网关额度按网关去重").text_sm().muted();
+                    ui.spacer();
+                }
+                let provider_filter=match self.filter {1=>Some(AccountProvider::Codex),2=>Some(AccountProvider::Agy),_=>None};
+                // The app toolbar is the single all-device connectivity refresh.
+                // This toolbar only owns the selected device or provider scope.
+                if selected || provider_filter.is_some() {
+                    let state_hint = if provider_filter.is_some() {
+                        "只重新读取当前筛选供应商的账号与登录状态；不刷新其他供应商或直接查额度。"
+                    } else {
+                        "刷新所选设备的连接、当前登录和账号名单；不直接查额度。"
+                    };
+                    let state_label=match provider_filter {
+                        Some(AccountProvider::Codex)=>if selected {"刷新 Codex 状态"} else {"刷新全部 Codex"},
+                        Some(AccountProvider::Agy)=>if selected {"刷新 AGY 状态"} else {"刷新全部 AGY"},
+                        None=>"刷新状态",
+                    };
+                    if ui.button(state_label).outline().small()
+                        .tooltip(state_hint).aria_description(state_hint).disabled(model.demo).clicked(){
+                        if let Some(provider)=provider_filter {
+                            for node in &nodes { if node.enabled { model.refresh_provider(&node.id,provider); } }
+                        } else if let Some(id)=model.selected.clone() { model.refresh_node(&id); }
+                    }
                 }
                 let requests=self.targets(model,&nodes);
-                let label=if self.filter==3{"刷新网关额度"}else if self.search.trim().is_empty(){"刷新额度"}else{"刷新筛选结果"};
+                let label=if self.filter==3{"刷新网关额度"}else if self.search.trim().is_empty(){"刷新额度"}else{"刷新筛选额度"};
                 let pending=requests.iter().any(|t|self.queries.pending(t,model));
                 let quota_hint = if self.filter == 3 {
                     "查询当前设备范围内的已配置网关；同一共享网关每批只查一次。"
@@ -132,34 +168,94 @@ impl Workbench {
                 if ui.button(label).small().primary().tooltip(quota_hint).aria_description(quota_hint)
                     .disabled(model.demo||requests.is_empty()||pending).clicked(){self.queries.submit(model,requests,true);}
             });
-            ui.row().w_fill().gap(8).items_center().children(|ui|{
-                let old=self.filter;
-                ui.tabs(&mut self.filter,&[(0,"全部账号"),(1,"Codex"),(2,"AGY"),(3,"Magpie")]).line();
-                if self.filter!=old{self.search.clear();}
-                if self.filter!=3{ui.text_input(&mut self.search).placeholder("搜索账号、邮箱或项目…").w_fill().clearable();}
-            });
+            if self.search != old_search {
+                self.filtered_collapsed.clear();
+            }
+            if !selected && self.filter != 3 && !nodes.is_empty() {
+                let collapsed = if self.filter == 0 && self.search.trim().is_empty() {
+                    &mut self.collapsed_devices
+                } else {
+                    &mut self.filtered_collapsed
+                };
+                // Open/closed is purely a presentation preference, not a quota
+                // query filter. An active search gets its own expansion state.
+                let all_closed = nodes.iter().all(|node| collapsed.contains(&node.id));
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("按设备查看账号与额度").text_sm().muted();
+                    ui.spacer();
+                    if ui.button(if all_closed {"展开全部"} else {"收起全部"})
+                        .small().ghost().clicked() {
+                        if all_closed {
+                            for node in &nodes { collapsed.remove(&node.id); }
+                        } else {
+                            collapsed.extend(nodes.iter().map(|node| node.id.clone()));
+                        }
+                    }
+                });
+            }
             if !self.queries.summary.is_empty(){
                 let(pending,ok,cached,failed,na,stale)=self.queries.counts();
-                ui.row().w_fill().gap(8).items_center().children(|ui|{
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui|{
                     ui.text(format_args!("已刷新 {ok} · 仅缓存 {cached} · 失败 {failed} · 不适用 {na} · 待处理 {pending} · 已作废 {stale}")).text_sm();
                     ui.spacer();
                     if pending==0&&(failed+cached)>0&&ui.button("重试未更新项").small().outline().clicked(){self.queries.retry(model);}
                     if ui.button("收起").small().ghost().clicked(){self.queries.summary.clear();}
                 });
             }
-            let theme = ui.theme();
-            let list_surface = if self.filter == 3 { theme.background.mix(theme.muted, 0.65) } else { theme.background };
-            ui.scroll().fill().gap(24).p(4).bg(list_surface).children(|ui|{
+            let surface = ui.theme().background;
+            ui.scroll().fill().gap(if selected {16} else {12}).p(4).bg(surface).children(|ui|{
                 self.actions.banners(ui,model);
-                if nodes.is_empty(){ui.text("请先在设备与设置中添加或启用设备。").muted();return}
+                if nodes.is_empty(){ui.text("请先在设备管理中添加或启用设备。").muted();return}
                 if self.filter==3{self.render_magpie(ui,model,&nodes);return}
-                for node in &nodes{
+                for (index, node) in nodes.iter().enumerate(){
+                    if index > 0 { ui.separator(); }
                     ui.key(&node.id,|ui|{
                         self.render_device(ui,model,node);
                     });
                 }
             });
         });
+    }
+    fn add_account_button(
+        &mut self,
+        ui: &mut Ui<'_>,
+        model: &Model,
+        node: &ManagedNode,
+        primary: bool,
+    ) {
+        let add_provider = if self.filter == 2 {
+            AccountProvider::Agy
+        } else {
+            AccountProvider::Codex
+        };
+        let disabled = model.demo
+            || model.busy(Some(&node.id))
+            || [AccountProvider::Codex, AccountProvider::Agy]
+                .iter()
+                .all(|p| provider_reason(model.snapshot(&node.id), Some(*p)).is_some());
+        let hint = format!(
+            "向 {} 添加账号；在弹窗选择 Codex 共用/独立 CLI 或 AGY 订阅/GCP 项目。",
+            node.name
+        );
+        let button = ui
+            .button("添加账号")
+            .small()
+            .tooltip(&hint)
+            .aria_description(&hint)
+            .disabled(disabled);
+        let clicked = if primary {
+            button.primary().clicked()
+        } else {
+            button.outline().clicked()
+        };
+        if clicked {
+            self.actions.open(Flow::add(
+                node,
+                add_provider,
+                (add_provider == AccountProvider::Codex).then_some(AccountScope::Desktop),
+                0,
+            ));
+        }
     }
     fn included(&self, row: &AccountEntry) -> bool {
         if self.filter == 1 && row.provider != AccountProvider::Codex
@@ -245,59 +341,101 @@ impl Workbench {
     }
     fn render_device(&mut self, ui: &mut Ui<'_>, model: &mut Model, node: &ManagedNode) {
         let snapshot = model.snapshot(&node.id).cloned();
-        let online = snapshot
-            .as_ref()
-            .is_some_and(|s| s.connectivity.state == DeviceState::Ready && s.status.ok);
-        ui.column().w_fill().gap(15).children(|ui| {
-            ui.row().w_fill().items_center().gap(7).children(|ui| {
-                // A selected device already owns the page title above the toolbar.
-                if model.selected.is_none() {
-                    ui.heading(&node.name).text_size(20).truncate().tooltip(&node.name);
+        let overview = model.selected.is_none();
+        let collapsed = overview
+            && if self.filter == 0 && self.search.trim().is_empty() {
+                self.collapsed_devices.contains(&node.id)
+            } else {
+                self.filtered_collapsed.contains(&node.id)
+            };
+        ui.column().w_fill().gap(if overview {8} else {12}).children(|ui| {
+            ui.row().w_fill().items_center().gap(7).flex_wrap().children(|ui| {
+                if overview {
+                    ui.heading(&node.name).text_size(17).truncate().tooltip(&node.name);
                 }
-                if online && node.enabled {
+                let state = snapshot.as_ref().map(|s| s.connectivity.state);
+                if node.enabled && state == Some(DeviceState::Ready) && snapshot.as_ref().is_some_and(|s| s.status.ok) {
                     ui.badge("在线").success();
                 } else {
-                    ui.badge(if node.enabled { "状态未确认" } else { "已停用" });
+                    ui.badge(if !node.enabled { "已停用" } else {
+                        match state {
+                            Some(DeviceState::MissingAcct) => "待安装 acct",
+                            Some(DeviceState::Unreachable) => "离线",
+                            Some(DeviceState::AcctError) => "acct 异常",
+                            _ => "状态未确认",
+                        }
+                    });
                 }
                 ui.spacer();
-                if model.selected.is_none()
-                    && ui
-                        .button("刷新状态")
-                        .small()
-                        .outline()
-                        .tooltip("刷新此设备的连接、当前登录和账号名单；不直接查额度。")
-                        .aria_description("刷新此设备的连接、当前登录和账号名单；不直接查额度。")
-                        .disabled(model.demo || !node.enabled)
-                        .clicked()
-                {
-                    model.refresh_node(&node.id);
-                }
-                let add_provider = if self.filter == 2 {
-                    AccountProvider::Agy
-                } else {
-                    AccountProvider::Codex
-                };
-                if ui
-                    .button("添加账号")
-                    .small()
-                    .outline()
-                    .tooltip("在同一弹窗选择 Codex 共用/独立 CLI、AGY 订阅/GCP 项目。")
-                    .aria_description("在同一弹窗选择 Codex 共用/独立 CLI、AGY 订阅/GCP 项目。")
-                    .disabled(
-                        model.demo
-                            || model.busy(Some(&node.id))
-                            || [AccountProvider::Codex, AccountProvider::Agy].iter().all(|p| provider_reason(snapshot.as_ref(), Some(*p)).is_some()),
-                    )
-                    .clicked()
-                {
-                    self.actions.open(Flow::add(
-                        node,
-                        add_provider,
-                        (add_provider == AccountProvider::Codex).then_some(AccountScope::Desktop),
-                        0,
-                    ));
+                if overview {
+                    if ui.button(if collapsed {"展开账号"} else {"收起账号"}).small().ghost()
+                        .tooltip("只改变显示，不影响账号、设备或额度刷新范围。")
+                        .aria_description(format!("{}：只改变账号显示。", node.name)).clicked() {
+                        let preference = if self.filter == 0 && self.search.trim().is_empty() {
+                            &mut self.collapsed_devices
+                        } else {
+                            &mut self.filtered_collapsed
+                        };
+                        if collapsed { preference.remove(&node.id); }
+                        else { preference.insert(node.id.clone()); }
+                    }
+                    let provider_filter = match self.filter {
+                        1 => Some(AccountProvider::Codex),
+                        2 => Some(AccountProvider::Agy),
+                        _ => None,
+                    };
+                    let refresh_label = match provider_filter {
+                        Some(AccountProvider::Codex) => "刷新 Codex",
+                        Some(AccountProvider::Agy) => "刷新 AGY",
+                        None => "刷新状态",
+                    };
+                    let refresh_hint = if let Some(provider) = provider_filter {
+                        format!("只读取 {} 的 {} 登录和名单，不刷新其他供应商或查额度。", node.name, provider_name(provider))
+                    } else {
+                        format!("刷新 {} 的连接、当前登录和账号名单；不直接查额度。", node.name)
+                    };
+                    if ui.button(refresh_label).small().outline()
+                        .tooltip(&refresh_hint).aria_description(&refresh_hint)
+                        .disabled(model.demo || !node.enabled).clicked() {
+                        if let Some(provider) = provider_filter { model.refresh_provider(&node.id, provider); }
+                        else { model.refresh_node(&node.id); }
+                    }
+                    self.add_account_button(ui, model, node, false);
                 }
             });
+            if collapsed {
+                if let Some(s) = snapshot.as_ref() {
+                    ui.row().w_fill().gap(10).items_center().flex_wrap().children(|ui| {
+                        for provider in [AccountProvider::Codex, AccountProvider::Agy] {
+                            if self.filter == 1 && provider != AccountProvider::Codex
+                                || self.filter == 2 && provider != AccountProvider::Agy {
+                                continue;
+                            }
+                            let name = provider_name(provider);
+                            if s.accounts.ok && crate::quota_history::provider_read_ready(s,provider) {
+                                let current = current_alias(s, provider, (provider == AccountProvider::Codex).then_some(AccountScope::Desktop));
+                                let count = accounts(s).iter().filter(|a| a.provider == provider && self.included(a)
+                                    && !(provider == AccountProvider::Agy && a.alias == "active" && current != Some("active"))).count();
+                                let label = if provider == AccountProvider::Codex {
+                                    let default = current_alias(s, provider, Some(AccountScope::Headless));
+                                    format!("Codex · {count} 项 · 共用当前 {} · 独立默认 {}", current.unwrap_or("未确认"), default.unwrap_or("未设置"))
+                                } else {
+                                    format!("AGY · {count} 项 · 当前 {}", current.unwrap_or("未确认"))
+                                };
+                                ui.text(&label).text_size(13).muted().truncate().tooltip(&label);
+                                if let Some(reason) = provider_reason(Some(s), Some(provider)) {
+                                    ui.text(format!("{name}：{reason}")).text_size(13).muted().tooltip(reason);
+                                }
+                            } else {
+                                ui.text(format!("{name} · 登录名单未确认")).text_size(13).muted();
+                            }
+                        }
+                    });
+                } else {
+                    ui.text("尚未读取状态").text_sm().muted();
+                }
+                return;
+            }
             let Some(snapshot) = snapshot.as_ref() else {
                 ui.text("尚未读取状态").muted();
                 return;
@@ -311,7 +449,7 @@ impl Workbench {
                     .warning();
             }
             if self.queries.needs_update(node,model,QuotaCapability::DirectAccounts) {
-                ui.alert("此设备的 acct 不支持直接查询额度。请在设备与设置的维护页更新。")
+                ui.alert("此设备的 acct 不支持直接查询额度。请在设置 → 维护 → 设备安装 → 批量更新 acct。")
                     .warning();
             }
             for provider in [AccountProvider::Codex, AccountProvider::Agy] {
@@ -353,7 +491,7 @@ impl Workbench {
                             if matches!(node.target, acct_transport::NodeTarget::Local) && model.preferences.auto_save_logins {
                                 let label = if provider == AccountProvider::Codex { "自动保存（共用登录）" } else { "自动保存" };
                                 ui.text(format_args!("{label}：{}", model.auto_save_status(provider)))
-                                    .text_sm().muted().tooltip("可在设置 → 自动化查看最近检查并再次检查。");
+                                    .text_sm().muted().tooltip("可在设置 → 自动化 → 自动保存查看最近检查并再次检查。");
                             }
                         });
                         if provider == AccountProvider::Agy && !agy_unknown
@@ -368,7 +506,7 @@ impl Workbench {
                         if let Some(reason) = provider_reason(Some(snapshot), Some(provider)) {
                             ui.alert(reason).warning();
                             if ui.button("打开恢复与诊断").small().outline().clicked() {
-                                self.repair_request=Some(node.id.clone());
+                                self.repair_request=Some(CheckedDevice::new(node, &model.preferences));
                             }
                         }
                     }
@@ -396,18 +534,27 @@ impl Workbench {
                             if crate::ops::Ops::agy_repair_target_platform(node, Some(snapshot)) {
                                 lines.push("可单独读取本机已保存的 AGY 恢复目标；名单不表示当前激活，也不会自动切换。强制停止不能决定应保留哪份授权。".into());
                             }
-                            for line in lines.iter().skip(1) {
-                                ui.text(line).text_sm().w_fill().selectable();
+                            let detail_open = !overview || self.expanded_diagnostics.contains(&node.id);
+                            if detail_open {
+                                for line in lines.iter().skip(1) {
+                                    ui.text(line).text_sm().w_fill().selectable();
+                                }
+                            } else {
+                                ui.text("名单未确认，已暂停账号修改；请打开恢复与体检。").text_sm().selectable();
                             }
-                            ui.row().gap(6).children(|ui|{
+                            ui.row().gap(6).w_fill().items_center().flex_wrap().children(|ui|{
+                                if overview && ui.button(if detail_open {"收起诊断"} else {"展开诊断"}).small().ghost().clicked() {
+                                    if detail_open { self.expanded_diagnostics.remove(&node.id); }
+                                    else { self.expanded_diagnostics.insert(node.id.clone()); }
+                                }
                                 if crate::ops::Ops::agy_repair_target_platform(node, Some(snapshot))
                                     && ui.button("读取 AGY 已保存恢复目标").small().primary()
                                         .disabled(!crate::ops::Ops::can_read_agy_saved_targets(model, node))
                                         .clicked() {
-                                    self.agy_saved_targets_request = Some(node.id.clone());
+                                    self.agy_saved_targets_request = Some(CheckedDevice::new(node, &model.preferences));
                                 }
                                 if ui.button("打开恢复与体检").small().outline().clicked() {
-                                    self.repair_request=Some(node.id.clone());
+                                    self.repair_request=Some(CheckedDevice::new(node, &model.preferences));
                                 }
                                 if ui.button("复制 AGY 诊断").small().outline().clicked() {
                                     let checked=model.provider_checked_at(&node.id,AccountProvider::Agy).unwrap_or("未确认");
@@ -580,6 +727,7 @@ impl Workbench {
         // narrow layout gives meters the entire second line rather than clipping
         // labels, reset times or action buttons.
         let wide = ui.available_width() >= 930.0;
+        let selected_device = model.selected.is_some();
         let text = if anonymous_agy && save.row() == Some(row) && save.allowed() {
             "未保存的登录"
         } else if anonymous_agy {
@@ -636,7 +784,7 @@ impl Workbench {
                             .tooltip(email);
                     }
                     if row.scope == Some(AccountScope::Headless) {
-                        if let Some(home) = &row.codex_home {
+                        if let Some(home) = row.codex_home.as_ref().filter(|_| selected_device) {
                             ui.text(home)
                                 .text_sm()
                                 .muted()
@@ -763,7 +911,7 @@ impl Workbench {
                             .disabled(!reauth)
                             .clicked()
                         {
-                            self.actions.open(Flow::switch(node, row, true));
+                            self.actions.open(Flow::switch(node, row, true, model));
                         }
                     } else if !current
                         && !placeholder
@@ -778,7 +926,7 @@ impl Workbench {
                             .disabled(!writable)
                             .clicked()
                     {
-                        self.actions.open(Flow::switch(node, row, false));
+                        self.actions.open(Flow::switch(node, row, false, model));
                     }
                     if placeholder {
                         if ui
@@ -892,7 +1040,7 @@ impl Workbench {
             .gap(3)
             .pl(9)
             .pr(2)
-            .py(5)
+            .py(if selected_device { 5 } else { 3 })
             .children(|ui| {
                 if wide {
                     ui.row().w_fill().items_start().gap(10).children(|ui| {
@@ -1362,16 +1510,66 @@ mod tests {
             },
         );
         h.frame();
-        let status = h.get(Role::Button, "刷新设备");
+        assert!(
+            h.find(Role::Button, "刷新设备").is_none(),
+            "global refresh belongs to app toolbar"
+        );
         let quota = h.get(Role::Button, "刷新额度");
-        assert!(status
-            .node
-            .description()
-            .is_some_and(|text| text.contains("不直接查额度")));
         assert!(quota
             .node
             .description()
             .is_some_and(|text| text.contains("搜索筛选")));
+    }
+    #[test]
+    fn overview_folds_each_device_without_removing_global_quota_scope() {
+        let model = Model::new(true);
+        let mut workbench = Workbench::default();
+        let nodes = model
+            .nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .cloned()
+            .collect::<Vec<_>>();
+        let expected = workbench.targets(&model, &nodes);
+        assert!(!expected.is_empty());
+        workbench
+            .collapsed_devices
+            .extend(nodes.iter().map(|n| n.id.clone()));
+        assert_eq!(workbench.targets(&model, &nodes).len(), expected.len());
+        let mut h = Harness::with(
+            Setup::new().size(900, 600),
+            CompactDemo(Demo { model, workbench }),
+        );
+        assert!(h.find(Role::Button, "展开全部").is_some());
+        assert!(h.find(Role::Button, "刷新额度").is_some());
+        assert!(h
+            .all(Role::Button)
+            .iter()
+            .any(|e| e.name() == Some("展开账号")));
+        h.click(Role::Button, "展开全部");
+        h.frame();
+        assert!(h.find(Role::Button, "收起全部").is_some());
+        assert!(h
+            .all(Role::Heading)
+            .iter()
+            .any(|e| e.name() == Some("Codex")));
+        h.click(Role::Button, "收起全部");
+        h.frame();
+        assert!(h.find(Role::Button, "展开全部").is_some());
+        assert!(!h
+            .all(Role::Heading)
+            .iter()
+            .any(|e| e.name() == Some("Codex")));
+        h.click(Role::Tab, "Codex");
+        h.frame();
+        assert!(h.find(Role::Button, "收起全部").is_some());
+        assert!(h
+            .all(Role::Heading)
+            .iter()
+            .any(|e| e.name() == Some("Codex")));
+        h.click(Role::Tab, "全部账号");
+        h.frame();
+        assert!(h.find(Role::Button, "展开全部").is_some());
     }
     #[test]
     fn batch_preview_entry_is_read_only_in_demo() {
@@ -1389,7 +1587,8 @@ mod tests {
         assert!(h.find(Role::Button, "确认切换所选设备").is_none());
         h.click(Role::Button, "返回账号总览");
         h.frame();
-        assert!(h.find(Role::Button, "刷新设备").is_some());
+        assert!(h.find(Role::Heading, "账号总览").is_some());
+        assert!(h.find(Role::Button, "刷新额度").is_some());
     }
     struct CompactDemo(Demo);
     impl App for CompactDemo {

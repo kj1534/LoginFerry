@@ -66,10 +66,17 @@ impl Cli {
         if let Command::Accounts(Accounts::Login {
             provider,
             scope,
+            codex_device_auth,
             agy,
             ..
         }) = &cli.command
         {
+            if *codex_device_auth && (!matches!(provider, Provider::Codex) || cli.json) {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--codex-device-auth requires an interactive Codex login; omit --json",
+                ));
+            }
             let billing = agy.billing().map_err(|message| {
                 clap::Error::raw(clap::error::ErrorKind::InvalidValue, message)
             })?;
@@ -1225,6 +1232,9 @@ pub enum Accounts {
         /// Fail if this new shared slot already exists, rather than reauthorizing it.
         #[arg(long, conflicts_with = "expected_owner")]
         expect_new: bool,
+        /// Use Codex's native device-code login in this terminal (no localhost callback).
+        #[arg(long)]
+        codex_device_auth: bool,
         /// Reauthorize only the selected shared Codex identity.
         #[arg(long)]
         expected_owner: Option<String>,
@@ -2037,6 +2047,70 @@ mod tests {
             "--clear"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn codex_device_auth_is_interactive_and_provider_specific() {
+        for scope in ["desktop", "headless"] {
+            let parsed = Cli::try_parse_checked_from([
+                "acct",
+                "accounts",
+                "login",
+                "codex",
+                "fixture",
+                "--scope",
+                scope,
+                "--codex-device-auth",
+            ])
+            .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Accounts(Accounts::Login {
+                    codex_device_auth: true,
+                    ..
+                })
+            ));
+        }
+        assert!(Cli::try_parse_checked_from([
+            "acct",
+            "accounts",
+            "login",
+            "codex",
+            "fixture",
+            "--expect-new",
+            "--codex-device-auth",
+        ])
+        .is_ok());
+        for args in [
+            vec![
+                "acct",
+                "--json",
+                "accounts",
+                "login",
+                "codex",
+                "fixture",
+                "--codex-device-auth",
+            ],
+            vec![
+                "acct",
+                "accounts",
+                "login",
+                "agy",
+                "fixture",
+                "--codex-device-auth",
+            ],
+        ] {
+            assert!(Cli::try_parse_checked_from(args).is_err());
+        }
+        let default =
+            Cli::try_parse_checked_from(["acct", "accounts", "login", "codex", "fixture"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Accounts(Accounts::Login {
+                codex_device_auth: false,
+                ..
+            })
+        ));
     }
 
     #[test]

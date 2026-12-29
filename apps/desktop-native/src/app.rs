@@ -1,5 +1,6 @@
 //! Native CPUI desktop composition; background work is owned by Model and services.
 use crate::{
+    commands::CheckedDevice,
     host::{self, Host},
     model::{Model, Pending},
     ops::Ops,
@@ -14,6 +15,7 @@ use cpui::{App, AppControl, IconName, Ui, Window};
 enum Page {
     Overview,
     Device(String),
+    ManageDevices,
     Settings,
 }
 pub struct DesktopApp {
@@ -77,31 +79,156 @@ impl DesktopApp {
             Err(e) => self.model.report(e),
         }
     }
-    fn sidebar(&mut self, ui: &mut Ui<'_>) {
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
+    /// Application-wide actions belong to a stable toolbar, independent of
+    /// the selected device and provider. These never query quota.
+    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(6)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
                 let theme = ui.theme();
-                ui.column()
-                    .w(32)
-                    .h(32)
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.accent)
-                    .rounded(8)
-                    .children(|ui| {
-                        ui.icon(IconName::ArrowLeftRight)
-                            .size(19)
-                            .text_color(theme.accent_foreground);
-                    });
-                ui.column().w_fill().children(|ui| {
-                    ui.text("LoginFerry").font_bold().text_size(19).truncate();
+                ui.row().w(176).gap(8).items_center().children(|ui| {
+                    ui.column()
+                        .w(28)
+                        .h(28)
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.accent)
+                        .rounded(7)
+                        .children(|ui| {
+                            ui.icon(IconName::ArrowLeftRight)
+                                .size(17)
+                                .text_color(theme.accent_foreground);
+                        });
+                    ui.text("LoginFerry").font_bold().text_size(18).truncate();
                 });
+                let context = if self.ops.expanded() {
+                    "设备运维"
+                } else {
+                    match &self.page {
+                        Page::Overview => "账号工作台 · 全部设备",
+                        Page::Device(_) => "账号工作台 · 单台设备",
+                        Page::ManageDevices => "连接与设备管理",
+                        Page::Settings => "应用与设备设置",
+                    }
+                };
+                ui.text(context).muted().text_sm().truncate().w_fill();
+                let refresh_label = if self.model.loading {
+                    "正在刷新全部设备…"
+                } else {
+                    "刷新全部设备"
+                };
+                let refresh_hint = "刷新所有启用设备的连接、当前登录和账号名单；不直接查额度。";
+                if ui
+                    .button(refresh_label)
+                    .small()
+                    .outline()
+                    .icon(IconName::Refresh)
+                    .tooltip(refresh_hint)
+                    .aria_description(refresh_hint)
+                    .disabled(self.model.loading || self.model.demo)
+                    .clicked()
+                {
+                    self.model.refresh();
+                }
+                let update_state = self.updater.state();
+                let update_label = match &update_state {
+                    UpdateState::Checking => "桌面更新 · 检查中",
+                    UpdateState::Available { .. } => "桌面更新 · 可用",
+                    UpdateState::Downloading { .. } => "桌面更新 · 下载中",
+                    UpdateState::Downloaded { .. } => "桌面更新 · 待安装",
+                    UpdateState::InstallBlocked { .. } => "桌面更新 · 需处理",
+                    UpdateState::Installing { .. } | UpdateState::Launched => "桌面更新 · 安装中",
+                    UpdateState::Error { .. } => "桌面更新 · 需检查",
+                    UpdateState::Idle => "桌面更新",
+                };
+                let mut update = ui
+                    .button(update_label)
+                    .small()
+                    .icon(IconName::Download)
+                    .tooltip("查看桌面应用版本、检查更新或处理已下载的更新；不更新远端设备。")
+                    .aria_description(
+                        "查看桌面应用版本、检查更新或处理已下载的更新；不更新远端设备。",
+                    );
+                update = if matches!(
+                    update_state,
+                    UpdateState::Available { .. }
+                        | UpdateState::Downloaded { .. }
+                        | UpdateState::InstallBlocked { .. }
+                ) {
+                    update.outline()
+                } else {
+                    update.ghost()
+                };
+                if update.clicked() {
+                    ui.open_dialog("desktop-update");
+                }
             });
-            ui.separator();
-            ui.sidebar_item(&mut self.page, Page::Overview, "设备总览")
-                .icon(IconName::Home);
-            ui.sidebar_label("设备");
+    }
+
+    fn nav_item(
+        ui: &mut Ui<'_>,
+        current: &mut Page,
+        page: Page,
+        label: &str,
+        icon: IconName,
+        badge: Option<&str>,
+    ) {
+        let selected = *current == page;
+        let theme = ui.theme();
+        ui.row().w_fill().gap(2).items_center().children(|ui| {
+            ui.column().w(3).h(22).rounded(2).bg(if selected {
+                theme.accent
+            } else {
+                theme.background.alpha(0.0)
+            });
+            ui.column().w_fill().children(|ui| {
+                let item = ui
+                    .sidebar_item(current, page, label)
+                    .icon(icon)
+                    .tooltip(label);
+                if let Some(badge) = badge {
+                    item.badge(badge);
+                }
+            });
         });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui<'_>) {
+        // Primary navigation is separate from the variable-length device list.
+        // The list alone scrolls; global actions and settings never scroll out.
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.sidebar_label("工作台");
+            Self::nav_item(
+                ui,
+                &mut self.page,
+                Page::Overview,
+                "账号总览",
+                IconName::Home,
+                None,
+            );
+            Self::nav_item(
+                ui,
+                &mut self.page,
+                Page::ManageDevices,
+                "设备管理",
+                IconName::Server,
+                None,
+            );
+            Self::nav_item(
+                ui,
+                &mut self.page,
+                Page::Settings,
+                "设置",
+                IconName::Settings,
+                None,
+            );
+        });
+        ui.separator();
+        ui.sidebar_label("设备");
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
                 for node in &self.model.nodes {
@@ -117,13 +244,21 @@ impl DesktopApp {
                             None => "待刷新",
                         }
                     };
-                    ui.sidebar_item(&mut self.page, Page::Device(node.id.clone()), &node.name)
-                        .icon(match &node.target {
-                            acct_transport::NodeTarget::Local => IconName::Monitor,
-                            acct_transport::NodeTarget::Wsl { .. } => IconName::Terminal,
-                            acct_transport::NodeTarget::Ssh { .. } => IconName::Server,
-                        })
-                        .badge(badge);
+                    let icon = match &node.target {
+                        acct_transport::NodeTarget::Local => IconName::Monitor,
+                        acct_transport::NodeTarget::Wsl { .. } => IconName::Terminal,
+                        acct_transport::NodeTarget::Ssh { .. } => IconName::Server,
+                    };
+                    ui.key(&node.id, |ui| {
+                        Self::nav_item(
+                            ui,
+                            &mut self.page,
+                            Page::Device(node.id.clone()),
+                            &node.name,
+                            icon,
+                            Some(badge),
+                        );
+                    });
                 }
                 if self.model.nodes.is_empty() {
                     ui.text("暂无设备").muted();
@@ -131,40 +266,24 @@ impl DesktopApp {
             });
         });
         ui.separator();
-        ui.sidebar_item(&mut self.page, Page::Settings, "设置")
-            .icon(IconName::Settings);
-        if self.model.history_needs_retry() && ui.button("重试清理旧额度记录").w_fill().clicked()
-        {
-            self.model.retry_history_write();
-        }
-        if ui
-            .button("刷新设备状态")
-            .w_fill()
-            .tooltip("刷新所有启用设备的连接、当前登录和账号名单；不直接查额度。")
-            .aria_description("刷新所有启用设备的连接、当前登录和账号名单；不直接查额度。")
-            .disabled(self.model.loading)
-            .clicked()
-        {
-            self.model.refresh();
-        }
-        let update_label = match self.updater.state() {
-            UpdateState::Available { .. } => "有可用更新",
-            UpdateState::Downloading { .. } => "正在下载更新",
-            UpdateState::Downloaded { .. } => "安装已下载的更新",
-            UpdateState::InstallBlocked { .. } => "更新待处理",
-            UpdateState::Installing { .. } => "正在安装更新",
-            _ => "桌面更新",
-        };
-        if ui.button(update_label).w_fill().clicked() {
-            ui.open_dialog("desktop-update");
-        }
-        ui.text(format_args!("v{}", env!("CARGO_PKG_VERSION")))
-            .muted()
-            .text_sm();
-        if self.model.demo {
-            ui.badge("隔离演示");
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            ui.text(format_args!("v{}", env!("CARGO_PKG_VERSION")))
+                .muted()
+                .text_sm();
+            ui.spacer();
+            if self.model.demo {
+                ui.badge("隔离演示");
+            }
+        });
+    }
+    fn open_recovery_request(&mut self, target: CheckedDevice, read_saved_targets: bool) {
+        if read_saved_targets {
+            self.ops.open_agy_saved_targets(&mut self.model, target);
+        } else {
+            self.ops.open_issues(target);
         }
     }
+
     fn update_dialog(&mut self, ui: &mut Ui<'_>) {
         let state = self.updater.state();
         ui.dialog("desktop-update")
@@ -280,34 +399,57 @@ impl App for DesktopApp {
         if let Page::Device(id) = &self.page {
             if !self.model.nodes.iter().any(|n| &n.id == id) {
                 self.page = Page::Overview;
+                // An explicit operation may belong to a different device;
+                // let its own exact-scope view report a missing target.
+                if !self.ops.has_explicit_target() {
+                    self.ops.close();
+                }
             }
         }
         ui.column().fill().gap(0).children(|ui| {
-            ui.row().w_fill().h_fill().gap(0).children(|ui| {
+            self.toolbar(ui);
+            ui.separator();
+            ui.row().fill().gap(0).children(|ui| {
+                let previous_page = self.page.clone();
+                let theme = ui.theme();
+                let sidebar_width = if ui.window_size().0 < 820.0 {
+                    196.0
+                } else {
+                    206.0
+                };
                 ui.column()
-                    .w(206)
+                    .w(sidebar_width)
                     .h_fill()
                     .p(12)
                     .gap(8)
-                    .bg_muted()
+                    .bg(theme.background.mix(theme.muted, 0.45))
                     .children(|ui| self.sidebar(ui));
+                ui.column().w(1).h_fill().bg(theme.border);
+                if self.page != previous_page {
+                    self.ops.close();
+                }
                 self.model.selected = match &self.page {
                     Page::Device(id) => Some(id.clone()),
                     _ => None,
                 };
-                ui.column()
-                    .fill()
-                    .p(12)
-                    .gap(8)
-                    .children(|ui| match self.page {
-                        Page::Settings => self.settings.render(ui, &mut self.model),
-                        _ => self.workbench.render(ui, &mut self.model),
-                    });
+                ui.column().fill().p(12).gap(8).children(|ui| {
+                    if self.ops.expanded() {
+                        self.ops.render_detail(ui, &mut self.model);
+                    } else {
+                        match self.page {
+                            Page::Settings => self.settings.render(ui, &mut self.model),
+                            Page::ManageDevices => {
+                                self.settings.render_devices(ui, &mut self.model)
+                            }
+                            _ => self.workbench.render(ui, &mut self.model),
+                        }
+                    }
+                });
             });
-            if let Some(id) = self.workbench.take_agy_saved_targets_request() {
-                self.ops.open_agy_saved_targets(&mut self.model, id);
-            } else if let Some(id) = self.workbench.take_repair_request() {
-                self.ops.open_issues(id);
+            if let Some(target) = self.workbench.take_agy_saved_targets_request() {
+                self.open_recovery_request(target, true);
+            } else if let Some(target) = self.workbench.take_repair_request() {
+                self.open_recovery_request(target, false);
             }
             ui.separator();
             ui.column()
@@ -317,20 +459,28 @@ impl App for DesktopApp {
                 .gap(4)
                 .bg_muted()
                 .children(|ui| {
-                    // Ops owns expansion and auto-expansion on new issues. Keep
-                    // its status strip visible even when details are collapsed.
-                    if self.model.loading || self.model.notice.is_some() {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            if self.model.loading {
-                                ui.text("正在刷新…").muted().text_sm();
+                    // Always show operation progress and newly discovered
+                    // issues, even while the detail page is not open.
+                    if self.model.history_needs_retry() {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("旧额度记录清理未完成")
+                                .text_sm()
+                                .w_fill()
+                                .truncate();
+                            if ui.button("重试清理旧额度记录").small().outline().clicked()
+                            {
+                                self.model.retry_history_write();
                             }
+                        });
+                    }
+                    if self.model.notice.is_some() {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
                             if let Some(notice) = self.model.notice.as_ref() {
-                                ui.text(notice).truncate().text_sm().selectable();
+                                ui.text(notice).w_fill().truncate().text_sm().selectable();
                                 if ui.button("复制提示").small().ghost().clicked() {
                                     ui.copy_text(acct_transport::redact::redact_text(notice, &[]));
                                 }
                             }
-                            ui.spacer();
                             if self.model.notice.is_some()
                                 && ui.button("清除提示").small().clicked()
                             {
@@ -338,10 +488,7 @@ impl App for DesktopApp {
                             }
                         });
                     }
-                    ui.column()
-                        .w_fill()
-                        .h(if self.ops.expanded() { 280.0 } else { 34.0 })
-                        .children(|ui| self.ops.render(ui, &mut self.model));
+                    self.ops.render_summary(ui, &self.model);
                 });
         });
         self.workbench.overlays(ui, &mut self.model);
@@ -352,8 +499,10 @@ impl App for DesktopApp {
         self.updater.set_waker(waker.clone());
         self.model.update(waker);
         self.workbench.update(&mut self.model);
-        self.settings
-            .update(&mut self.model, self.page == Page::Settings);
+        self.settings.update(
+            &mut self.model,
+            self.page == Page::Settings && !self.ops.expanded(),
+        );
         self.ops.update(&mut self.model);
         if let Some(result) = self.update_job.as_mut().and_then(Pending::poll) {
             self.update_job = None;
@@ -653,11 +802,12 @@ mod tests {
         ] {
             let mut a = harness(w, h, scale, dark);
             for name in [
-                "设备总览",
+                "账号总览",
                 "本机 · Windows",
                 "开发环境 · WSL",
                 "远端服务器",
                 "待配置设备",
+                "设备管理",
                 "设置",
             ] {
                 in_view(a.get(Role::Link, name), w, h);
@@ -706,9 +856,13 @@ mod tests {
             if w == 900. {
                 capture(&a, "codex-900x600-light");
             }
+            a.click(Role::Link, "设备管理");
+            assert_eq!(a.app.page, Page::ManageDevices);
+            in_view(a.get(Role::Button, "添加设备"), w, h);
             a.click(Role::Link, "设置");
             assert_eq!(a.app.page, Page::Settings);
-            in_view(a.get(Role::Button, "纳管设备"), w, h);
+            in_view(a.get(Role::Button, "桌面偏好"), w, h);
+            assert!(a.find(Role::Button, "纳管设备").is_none());
             if w == 900. {
                 capture(&a, "settings-900x600-light");
             }
@@ -752,10 +906,203 @@ mod tests {
                 capture(&a, "settings-automation-1200x780-enabled-demo-light");
             }
             a.app.model.preferences.auto_save_logins = false;
-            a.click(Role::Link, "设备总览");
+            a.click(Role::Link, "账号总览");
             assert_eq!(a.app.page, Page::Overview);
         }
     }
+    #[test]
+    fn global_shell_pins_primary_routes_and_actions_at_all_supported_sizes() {
+        for (w, h, dark) in [
+            (720., 480., false),
+            (900., 600., false),
+            (1280., 800., true),
+        ] {
+            let mut a = harness(w, h, 1., dark);
+            let route = a.get(Role::Link, "账号总览").rect();
+            let refresh = a.get(Role::Button, "刷新全部设备");
+            let refresh_rect = refresh.rect();
+            let update_rect = a.get(Role::Button, "桌面更新").rect();
+            assert!(
+                refresh.node.is_disabled(),
+                "demo must not refresh real devices"
+            );
+            assert!(refresh_rect.x > route.x + route.w && refresh_rect.y < route.y);
+            assert!(update_rect.x > refresh_rect.x);
+            in_view(refresh, w, h);
+            in_view(a.get(Role::Button, "桌面更新"), w, h);
+            for label in ["账号总览", "设备管理", "设置"] {
+                in_view(a.get(Role::Link, label), w, h);
+            }
+            capture(&a, &format!("global-shell-overview-{w:.0}x{h:.0}"));
+            a.click(Role::Link, "本机 · Windows");
+            assert_eq!(a.app.model.selected.as_deref(), Some("demo-local"));
+            assert_eq!(a.get(Role::Button, "刷新全部设备").rect(), refresh_rect);
+            capture(&a, &format!("global-shell-device-{w:.0}x{h:.0}"));
+            a.click(Role::Link, "设备管理");
+            assert_eq!(a.app.page, Page::ManageDevices);
+            assert!(a.app.model.selected.is_none());
+            in_view(a.get(Role::Button, "添加设备"), w, h);
+            capture(&a, &format!("global-shell-devices-{w:.0}x{h:.0}"));
+            a.click(Role::Link, "设置");
+            assert_eq!(a.app.page, Page::Settings);
+            for label in ["Host / Agent", "自动化", "维护", "桌面偏好", "操作记录"] {
+                in_view(a.get(Role::Button, label), w, h);
+            }
+            assert_eq!(a.get(Role::Button, "刷新全部设备").rect(), refresh_rect);
+            assert_eq!(a.get(Role::Button, "桌面更新").rect(), update_rect);
+            capture(&a, &format!("global-shell-settings-{w:.0}x{h:.0}"));
+            a.click(Role::Button, "运维详情");
+            assert!(a.app.ops.expanded());
+            in_view(a.get(Role::Button, "返回上一页"), w, h);
+            in_view(a.get(Role::Button, "恢复与体检"), w, h);
+            capture(&a, &format!("global-shell-ops-{w:.0}x{h:.0}"));
+            a.click(Role::Button, "返回上一页");
+            assert_eq!(a.app.page, Page::Settings);
+            assert!(!a.app.ops.expanded());
+            assert!(a.find(Role::Button, "自动化").is_some());
+        }
+    }
+
+    #[test]
+    fn long_device_list_only_scrolls_the_device_navigation() {
+        let (w, h) = (900., 600.);
+        let mut a = harness(w, h, 1., false);
+        let node = a.app.model.nodes[0].clone();
+        for i in 0..24 {
+            let mut clone = node.clone();
+            clone.id = format!("synthetic-extra-{i}");
+            clone.name = format!("演示节点 {i}");
+            a.app.model.nodes.push(clone);
+        }
+        a.frame();
+        let settings = a.get(Role::Link, "设置").rect();
+        let refresh = a.get(Role::Button, "刷新全部设备").rect();
+        let first = a.get(Role::Link, "本机 · Windows").rect();
+        a.scroll_at((90., 340.), 0., 580.);
+        a.frame();
+        assert_eq!(a.get(Role::Link, "设置").rect(), settings);
+        assert_eq!(a.get(Role::Button, "刷新全部设备").rect(), refresh);
+        // The first row is either outside the clipped list or no longer
+        // represented in the accessibility tree; the fixed links do not move.
+        if let Some(row) = a.find(Role::Link, "本机 · Windows") {
+            assert!(row.rect().y < first.y);
+        }
+        capture(&a, "global-shell-devices-scroll-900x600");
+        a.click(Role::Link, "设置");
+        assert_eq!(a.app.page, Page::Settings);
+    }
+
+    #[test]
+    fn background_recovery_request_keeps_the_original_device_and_returns_to_current_page() {
+        let mut a = harness(900., 600., 1., false);
+        let original = a
+            .app
+            .model
+            .nodes
+            .iter()
+            .find(|n| n.id == "demo-local")
+            .unwrap()
+            .clone();
+        a.click(Role::Link, "开发环境 · WSL");
+        let page_b = a.app.page.clone();
+        let selected_b = a.app.model.selected.clone();
+        assert_ne!(selected_b.as_deref(), Some(original.id.as_str()));
+
+        // A background banner carries the original checked device, not the
+        // selected workbench route. Dispatch through the real app handler.
+        let target = CheckedDevice::new(&original, &a.app.model.preferences);
+        for read_saved_targets in [false, true] {
+            a.app
+                .open_recovery_request(target.clone(), read_saved_targets);
+            a.frame();
+            assert!(a.app.ops.expanded());
+            assert_eq!(a.app.page, page_b);
+            assert_eq!(a.app.model.selected, selected_b);
+            let label = format!("原请求设备：{}", original.name);
+            in_view(a.get(Role::Label, &label), 900., 600.);
+            assert!(a.find(Role::Button, "Windows 凭据体检").is_some());
+            assert!(a.find(Role::ComboBox, "运维设备").is_none());
+            a.click(Role::Button, "返回上一页");
+            assert!(!a.app.ops.expanded());
+            assert_eq!(a.app.page, page_b);
+            assert_eq!(a.app.model.selected, selected_b);
+        }
+
+        // A replacement retaining the old logical ID is not the original target,
+        // whether the request arrived before or after the connection changed.
+        let replacement = acct_transport::NodeTarget::Ssh {
+            host: "fixture-replacement.invalid".into(),
+            user: Some("fixture".into()),
+        };
+        for changed_before_open in [true, false] {
+            if !changed_before_open {
+                a.app.open_recovery_request(target.clone(), false);
+                a.frame();
+                assert!(a.find(Role::Button, "Windows 凭据体检").is_some());
+            }
+            a.app
+                .model
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == original.id)
+                .unwrap()
+                .target = replacement.clone();
+            if changed_before_open {
+                // Also cover the direct saved-target read path; no read of the replacement.
+                a.app.open_recovery_request(target.clone(), true);
+            }
+            a.frame();
+            assert!(a.app.ops.expanded());
+            assert_eq!(a.app.model.selected, selected_b);
+            assert!(a
+                .find(
+                    Role::Label,
+                    "原请求设备的连接配置已变化。请返回后核对原设备；不会改用其他设备。"
+                )
+                .is_some());
+            assert!(a.find(Role::Button, "运行体检").is_none());
+            assert!(a.find(Role::Button, "Windows 凭据体检").is_none());
+            assert!(a.find(Role::ComboBox, "运维设备").is_none());
+            // Restoration of an invalidated view does not revive its old review.
+            *a.app
+                .model
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == original.id)
+                .unwrap() = original.clone();
+            a.frame();
+            assert!(a.find(Role::Button, "Windows 凭据体检").is_none());
+            a.click(Role::Button, "返回上一页");
+            assert_eq!(a.app.page, page_b);
+            assert_eq!(a.app.model.selected, selected_b);
+        }
+        // Changing the global local acct preference also invalidates a local target.
+        a.app.open_recovery_request(target.clone(), false);
+        let prior = a.app.model.preferences.local_acct_bin.clone();
+        a.app.model.preferences.local_acct_bin = Some("/synthetic/other-acct".into());
+        a.frame();
+        assert!(a.find(Role::Button, "Windows 凭据体检").is_none());
+        a.click(Role::Button, "返回上一页");
+        a.app.model.preferences.local_acct_bin = prior;
+
+        a.app.open_recovery_request(target.clone(), false);
+        a.app.model.nodes.retain(|n| n.id != original.id);
+        a.frame();
+        assert!(a.app.ops.expanded());
+        assert_eq!(a.app.model.selected, selected_b);
+        assert!(a
+            .find(
+                Role::Label,
+                "原请求设备已不存在。请返回后核对原设备；不会改用其他设备。"
+            )
+            .is_some());
+        assert!(a.find(Role::Button, "运行体检").is_none());
+        assert!(a.find(Role::ComboBox, "运维设备").is_none());
+        a.click(Role::Button, "返回上一页");
+        assert_eq!(a.app.page, page_b);
+        assert_eq!(a.app.model.selected, selected_b);
+    }
+
     #[test]
     fn native_update_and_ops_entries_are_reachable_in_demo() {
         let mut a = harness(1200., 780., 1., false);
@@ -770,7 +1117,7 @@ mod tests {
         a.click(Role::Button, "运维详情");
         assert!(a.app.ops.expanded());
         capture(&a, "ops-expanded-demo");
-        a.click(Role::Button, "收起");
+        a.click(Role::Button, "返回上一页");
         assert!(!a.app.ops.expanded());
     }
     #[test]
@@ -786,6 +1133,10 @@ mod tests {
         a.click(Role::Link, "本机 · Windows");
         a.click(Role::Tab, "AGY");
         a.frame();
+        assert!(
+            !a.app.ops.expanded(),
+            "new issue must not replace the account page"
+        );
         let open = a.get(Role::Button, "打开恢复与体检");
         in_view(open, 900., 600.);
         assert!(a.find(Role::Button, "复制 AGY 诊断").is_some());
@@ -864,7 +1215,7 @@ mod tests {
             "demo must not read real vault"
         );
         capture(&a, "agy-conflict-recovery-900x600");
-        a.click(Role::Button, "收起");
+        a.click(Role::Button, "返回上一页");
         assert_eq!(a.app.page, Page::Device("demo-local".into()));
         assert!(a.find(Role::Button, "打开恢复与体检").is_some());
         assert_eq!(

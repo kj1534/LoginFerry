@@ -2,7 +2,7 @@
 
 ## 选择 Windows 安装包
 
-从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载同一已发布版本的安装包和 `SHA256SUMS.txt`。下文的 0.4.0 构建与升级说明适用于候选版验收，尚未对外发布。为兼容 0.2.0，安装包文件名、安装向导和 Windows 的“已安装的应用”继续显示 `AccountSwitcher`。程序仍叫 `account-switcher-desktop.exe`，打开后窗口和托盘显示新名称。
+从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载同一已发布版本的安装包和 `SHA256SUMS.txt`。下文的 0.4.1 构建与升级说明适用于候选版验收，尚未对外发布。此前的 0.4.0 仅为内部候选。为兼容 0.2.0，安装包文件名、安装向导和 Windows 的“已安装的应用”继续显示 `AccountSwitcher`。程序仍叫 `account-switcher-desktop.exe`，打开后窗口和托盘显示新名称。
 
 在下载目录打开 PowerShell，核对安装包的 SHA-256 与清单中同名文件的摘要。核对无误后再运行安装包。
 
@@ -22,7 +22,7 @@ Select-String -Path .\SHA256SUMS.txt -SimpleMatch 'AccountSwitcher_0.3.0_x64-set
 
 ### 检查版本
 
-重新打开应用，到“设备与设置”检查桌面版本和本机 `acct` 路径。安装包附带同版 `acct.exe`。手动填入的路径、远端程序和命令行搜索路径中的另一份 CLI 都可能仍指向旧版。命令行用户可用下面两条命令核对。
+重新打开应用，查看窗口右上角的“桌面更新”确认应用版本，在“设置 → 桌面偏好”核对本机 `acct` 路径。安装包附带同版 `acct.exe`。手动填入的路径、远端程序和命令行搜索路径中的另一份 CLI 都可能仍指向旧版。命令行用户可用下面两条命令核对。
 
 ```powershell
 Get-Command acct -All
@@ -66,7 +66,7 @@ Windows 桌面安装目录下的 `licenses` 文件夹包含本项目许可、依
 
 ## 构建与发布
 
-[Forgejo CI](../.forgejo/workflows/ci.yml) 用受控主分支的手动触发进行检查；GitHub 只保留公开源码镜像及发布下载，不运行 GitHub Actions。工作流配置 Linux、Windows 完整测试和严格检查，Linux 构建 x86_64 与 ARM64 静态 CLI（ARM64 交叉构建后用 QEMU 检查版本），Windows 校验离线归档并构建 NSIS、MSI 测试包。首次启用前需完成 Forgejo 服务与 Runner 安全核对，并实际验证两种架构及制品传输。普通检查不接收签名私钥或发布令牌，也不发布。工作流不接受外部 PR 执行。
+[Forgejo CI](../.forgejo/workflows/ci.yml) 仅对受控主分支的推送或手动触发执行检查；GitHub 只保留公开源码镜像及发布下载，不运行 GitHub Actions。工作流配置 Linux、Windows 完整测试和严格检查，Linux 构建 x86_64 与 ARM64 静态 CLI（ARM64 交叉构建后用 QEMU 检查版本），Windows 校验离线归档并构建 NSIS、MSI 测试包。部署者应核对 Forgejo 服务与 Runner 的安全及隔离状态，并实际验证两种架构与制品传输。普通检查不接收签名私钥或发布令牌，也不发布。工作流不接受外部 PR 执行。
 
 准备正式版时，在经 CI 验收的同一提交核对版本号、原生桌面版本及 `docs/release-版本号.md`。在独立受信签名环境，准备两个 Linux 归档及相应 `.info`，设置非秘密的 `TAURI_UPDATER_ENDPOINT`（GitHub 公开发布的 `latest.json` 地址）和与已发布更新器配对的 `TAURI_SIGNING_PUBLIC_KEY`，通过 `build-release.ps1 -PrepareUpdates -OutDir dist/artifacts -Repo kj1534/LoginFerry` 构建签名就绪安装包。仅在该环境安全提供现有更新签名私钥与必要密码，使用 `scripts/release/sign-updates.mjs` 生成签名和更新清单；普通 CI Runner 不接收这些材料。生成的 Minisign 签名用于原生更新器验证，不等同于 Windows Authenticode 签名。
 
@@ -92,4 +92,4 @@ pwsh -File scripts/release/build-release.ps1 -OutDir dist/artifacts -DryRun
 
 发布前检查内网 CI 的冻结提交及 unsigned 测试制品、两个 Linux 架构的 CLI、两种 Windows 安装包，再在独立签名环境构建正式资产。GitHub 不执行 CI，仅承载已经签名、校验的草稿与最终发布。先核对精确提交、标签、签名清单及同包型升级验收后，再公开该草稿。不要把测试包改名上传或重复创建 tag。本地 PowerShell 的 `-Publish` 和 Linux 脚本的 `--publish` 会在上传后直接公开，不用于候选验收。
 
-从 0.3.0 升级时，继续使用原来的 NSIS 或 MSI 包型。若此前已手动安装相同版本号的测试包，内置更新不一定提示；先确认旧版已退出，用原包型的正式资产手动更新，并核对应用、acct 和 acct-scheduled 的实际版本及路径。若有尚未核对的 SSH 配对或本机 Host 正在运行，先用当前版本核对原目标，安排停止 Host 的维护窗口，再升级管理端和 Host。已写入新版配对状态后，不要仅替换为旧可执行文件来降级。
+从 0.3.0 升级时，继续使用原来的 NSIS 或 MSI 包型。此前安装 0.4.0 内测包的用户请在正式 0.4.1 发布后升级：未配置更新源或公钥的测试包不会自动提示，须退出旧版并手动运行原包型的正式安装包，核对应用、acct 和 acct-scheduled 的实际版本及路径。若有尚未核对的 SSH 配对或本机 Host 正在运行，先用当前版本核对原目标，安排停止 Host 的维护窗口，再升级管理端和 Host。已写入新版配对状态后，不要仅替换为旧可执行文件来降级。若存在定时预热未决操作，先在原设备按[恢复定时预热未决操作](maintenance.md#恢复定时预热未决操作)核对；未决期间不要降级或混用旧版应用、CLI 与计划任务助手。

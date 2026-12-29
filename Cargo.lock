@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acct-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "acct-core",
  "acct-peer",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "acct-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "acct-path-guard",
  "acct-protocol",
@@ -46,14 +46,14 @@ dependencies = [
 
 [[package]]
 name = "acct-path-guard"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "acct-peer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "acct-path-guard",
  "base64 0.22.1",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "acct-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "acct-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "acct-path-guard",
  "acct-peer",

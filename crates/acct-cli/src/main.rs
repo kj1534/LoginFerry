@@ -821,6 +821,7 @@ fn execute_accounts(
             scope,
             expect_new,
             expected_owner,
+            codex_device_auth,
             agy,
         } => {
             let billing = match agy.billing() {
@@ -835,6 +836,7 @@ fn execute_accounts(
                     json: output.json,
                     expect_new: *expect_new,
                     expected_owner: expected_owner.as_deref(),
+                    codex_device_auth: *codex_device_auth,
                     agy_billing: billing,
                     agy_expected_identity: agy.agy_expected_identity.as_deref(),
                     agy_region_from: agy.agy_region_from.as_deref(),

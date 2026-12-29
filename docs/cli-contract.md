@@ -415,6 +415,7 @@ acct wakeup plan [--offline] [--timeout-secs <N>] [--json]
 ```bash
 acct accounts list [codex|agy] [--json]
 acct accounts login <codex|agy> <ALIAS> [--scope desktop|headless] [--json]
+acct accounts login codex <ALIAS> --scope desktop|headless --codex-device-auth
 acct accounts login codex <新别名> --scope desktop --expect-new [--json]
 acct accounts login codex <原别名> --scope desktop --expected-owner <已核实的身份> [--json]
 acct accounts login agy <ALIAS> --agy-billing subscription [--agy-expected-identity <原凭据ID>] [--json]
@@ -435,6 +436,7 @@ acct accounts remove <codex|agy> <ALIAS> [--scope desktop|headless] [--json]
 - `accounts save-if-new` 在操作锁内复核当前登录。只为尚未纳管的身份新增，正常无新增或读取期间状态变化不记为保存失败，不将共用登录复制到隔离槽；已验证的新授权也不被旧活跃快照覆盖。
 - 浏览器回调成功后，原生工具还需完成本次凭据的收集和保存。`LOGIN_PROVIDER_START_FAILED` 表示程序未启动，`LOGIN_PROVIDER_EXIT` 表示原生程序未正常完成，`LOGIN_NO_CREDENTIAL` 表示未发现本次的新凭据，`LOGIN_SAVE_FAILED` 表示保存失败。Windows `AGY_CREDENTIAL_SESSION_UNAVAILABLE` 表示当前登录会话无法访问 Credential Manager（1312）；不是未登录。桌面区分本次登录回执与账号列表核对；已验证回执后仅列表失败时可重试刷新，旧同名账号不证明本次成功。
 - `accounts login codex <ALIAS> --scope desktop|headless` 先使用本次隔离的 file-only 原生授权，再验证目标账号身份并保存。已有别名仅允许同身份重授权，失败/取消保留旧槽。共用登录的新授权先保存在 vault，不自动替换另一活跃登录；如目标为当前同账号且有待应用授权，通过明确切换确认及进程/事务保护应用，不能让旧共用登录覆盖新授权。隔离槽重授直接更新对应独立目录，但禁止复用另一目录的同一轮换凭据。
+- `--codex-device-auth` 仅限真实交互终端中的 Codex 登录（不可与 `--json` 同用），使用目标设备原厂 `codex login --device-auth`。SSH / WSL 的桌面引导会在打开终端前核对所选 acct 是否支持该参数；不支持时先更新该设备的 acct、刷新状态再重试。账号或组织须明确允许设备码授权，旧 Codex 也须更新；验证码由原厂终端直接显示，不由 LoginFerry 保存、转发或记录。失败时不自动回退到浏览器或启动第二次授权。若设备码不可用，可在目标设备走原厂登录，或按 [Codex 官方远程登录说明](https://developers.openai.com/codex/auth#login-on-headless-devices) 使用已核实的单次 SSH loopback 转发；不要复制或重放之前的 localhost 回调。
 - `accounts save` / `import` 均检查 `last_refresh` 时间戳，拒绝用更旧的凭据快照覆盖同一 `owner` 的较新凭据；AGY 保存、导入、验证与切号过程完整往返保留 `StoredToken` 中的 `auth_method`、`project_id`、`location`、`user_tier`、`writer_id`、`wif_provider`、`license_type` 及未知扩展字段。
 - AGY `accounts import` 成功提交后返回可选的 `imported_aliases` 数组，包含各实际保存的精确别名；旧版本省略该字段。不能从兼容字段 `alias` 的拼接文本反推清单。多账号导入不能指定一个统一别名。
 - Codex 桌面槽与无头槽同别名并存时，`verify` / `rename` / `remove` 可显式传入 `--scope desktop|headless` 精确锁定目标（省略时默认优先匹配已登记的无头槽）。
@@ -539,7 +541,7 @@ api_key = "..."         # 可选；省略时不发送 Authorization 头
 这是主动发起的一次性只读诊断，不是常规账号列表。仅接受通过标准输入传入的 32 字节随机挑战（64 个十六进制字符），在同一次挑战内比较本设备当前桌面和已注册独立槽的刷新授权重合情况。返回逐槽临时证明或未确认原因；不输出原凭据，不创建账户或刷新授权。不同挑战的证明不可直接比较。使用 `scripts/codex/grant_audit.py` 在已获授权、SSH 主机密钥可信的节点间汇总结果，脚本只报告重合及未确认项。此机制不是跨设备锁；每个设备和独立槽仍应分别进行原生授权。
 
 
-### Windows AGY 凭据冲突修复（候选 0.4.0）
+### Windows AGY 凭据冲突修复（候选 0.4.1）
 
 ~~~text
 acct --json credentials agy-repair-targets

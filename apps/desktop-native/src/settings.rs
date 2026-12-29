@@ -14,11 +14,10 @@ use cpui::Ui;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    #[default]
-    Nodes,
     Host,
     Automation,
     Maintenance,
+    #[default]
     Preferences,
     History,
 }
@@ -30,6 +29,8 @@ pub struct Settings {
     host: host::HostSettingsView,
     agent: agent::AgentSettingsView,
     agent_role: bool,
+    automation_page: usize,
+    maintenance_page: usize,
     preferences: preferences::Preferences,
     automation: automation::Automation,
     backup: backup::Backup,
@@ -51,42 +52,60 @@ impl Settings {
         self.preferences.update(model);
         self.automation.update(model);
         self.backup.update(model);
-        self.tools
-            .update(model, visible && self.tab == Tab::Maintenance);
+        self.tools.update(
+            model,
+            visible && self.tab == Tab::Maintenance && self.maintenance_page == 0,
+        );
         self.history.update(model);
+    }
+
+    /// Reuse the existing Nodes instance on its own primary route. Nodes
+    /// owns its list/detail scroll regions, so this parent supplies bounded fill.
+    pub fn render_devices(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
+        ui.column()
+            .fill()
+            .children(|ui| self.nodes.render(ui, model));
     }
 
     pub fn render(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
         ui.column().fill().gap(10).children(|ui| {
-            ui.heading("设备与设置");
-            ui.row().w_fill().gap(6).children(|ui| {
-                for (tab, label) in [
-                    (Tab::Nodes, "纳管设备"),
-                    (Tab::Host, "Host / Agent"),
-                    (Tab::Automation, "自动化"),
-                    (Tab::Maintenance, "维护"),
-                    (Tab::Preferences, "桌面偏好"),
-                    (Tab::History, "操作记录"),
-                ] {
-                    if self.tab == tab {
-                        ui.button(label).small().primary();
-                    } else if ui.button(label).small().ghost().clicked() {
-                        if self.tab == Tab::Host {
-                            self.host.leave();
-                            self.agent.leave();
-                        }
-                        self.tab = tab;
-                        if tab == Tab::History {
-                            self.history.enter();
+            ui.heading("设置");
+            let tabs = [
+                (Tab::Preferences, "桌面偏好"),
+                (Tab::Host, "Host / Agent"),
+                (Tab::Automation, "自动化"),
+                (Tab::Maintenance, "维护"),
+                (Tab::History, "操作记录"),
+            ];
+            // CPUI 0.4.3 does not wrap a row. In a compact test viewport
+            // keep the same navigation order across two bounded rows.
+            let per_row = if ui.window_size().0 < 820.0 {
+                3
+            } else {
+                tabs.len()
+            };
+            for row in tabs.chunks(per_row) {
+                ui.row().w_fill().gap(6).children(|ui| {
+                    for &(tab, label) in row {
+                        if self.tab == tab {
+                            ui.button(label).small().primary();
+                        } else if ui.button(label).small().ghost().clicked() {
+                            if self.tab == Tab::Host {
+                                self.host.leave();
+                                self.agent.leave();
+                            }
+                            self.tab = tab;
+                            if tab == Tab::History {
+                                self.history.enter();
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             ui.separator();
-            ui.scroll().fill().gap(14).children(|ui| match self.tab {
-                Tab::Nodes => self.nodes.render(ui, model),
+            match self.tab {
                 Tab::Host => {
-                    ui.row().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
                         for (agent, label) in [(false, "本机作为 Host"), (true, "本机加入 Host")]
                         {
                             let mut button = ui.button(label).small();
@@ -100,29 +119,67 @@ impl Settings {
                             }
                         }
                     });
-                    if self.agent_role {
-                        self.agent.render(ui, model);
-                    } else {
-                        self.host.render(ui, model);
-                    }
+                    ui.key(("host-role", self.agent_role), |ui| {
+                        ui.scroll().fill().gap(12).children(|ui| {
+                            if self.agent_role {
+                                self.agent.render(ui, model);
+                            } else {
+                                self.host.render(ui, model);
+                            }
+                        });
+                    });
                 }
                 Tab::Automation => {
-                    self.preferences.render_automation(ui, model);
-                    ui.separator();
-                    self.automation.render(ui, model);
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.tabs(
+                            &mut self.automation_page,
+                            &[(0, "自动保存"), (1, "设备任务")],
+                        )
+                        .line();
+                    });
+                    ui.key(("automation-section", self.automation_page), |ui| {
+                        ui.scroll().fill().gap(12).children(|ui| {
+                            if self.automation_page == 0 {
+                                self.preferences.render_automation(ui, model);
+                            } else {
+                                self.automation.render(ui, model);
+                            }
+                        });
+                    });
                 }
                 Tab::Maintenance => {
-                    ui.heading("维护");
-                    ui.text("桌面应用更新请使用侧栏的更新入口。");
-                    self.tools.render(ui, model);
-                    ui.separator();
-                    self.nodes.render_batch(ui, model);
-                    ui.separator();
-                    self.backup.render(ui, model);
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.tabs(
+                            &mut self.maintenance_page,
+                            &[(0, "CLI 与凭据"), (1, "设备安装"), (2, "加密备份")],
+                        )
+                        .line();
+                    });
+                    ui.key(("maintenance-section", self.maintenance_page), |ui| {
+                        ui.scroll()
+                            .fill()
+                            .gap(12)
+                            .children(|ui| match self.maintenance_page {
+                                0 => {
+                                    ui.text("桌面应用更新请使用窗口右上角的“桌面更新”。")
+                                        .text_sm()
+                                        .muted();
+                                    self.tools.render(ui, model);
+                                }
+                                1 => self.nodes.render_batch(ui, model),
+                                _ => self.backup.render(ui, model),
+                            });
+                    });
                 }
-                Tab::Preferences => self.preferences.render(ui, model),
-                Tab::History => self.history.render(ui, model),
-            });
+                Tab::Preferences => ui
+                    .column()
+                    .fill()
+                    .children(|ui| self.preferences.render(ui, model)),
+                Tab::History => ui
+                    .column()
+                    .fill()
+                    .children(|ui| self.history.render(ui, model)),
+            }
         });
     }
 }
@@ -285,11 +342,16 @@ mod tests {
     struct SettingsDemo {
         settings: Settings,
         model: Model,
+        devices: bool,
     }
     impl cpui::App for SettingsDemo {
         fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.settings.update(&mut self.model, true);
-            self.settings.render(ui, &mut self.model);
+            self.settings.update(&mut self.model, !self.devices);
+            if self.devices {
+                self.settings.render_devices(ui, &mut self.model);
+            } else {
+                self.settings.render(ui, &mut self.model);
+            }
         }
     }
     #[test]
@@ -300,9 +362,13 @@ mod tests {
             SettingsDemo {
                 settings: Settings::default(),
                 model: Model::new(true),
+                devices: true,
             },
         );
         assert!(h.get(Role::Button, "添加设备").node.is_disabled());
+        h.app.devices = false;
+        h.frame();
+        assert!(h.app.settings.tab == Tab::Preferences);
         h.click(Role::Button, "Host / Agent");
         assert!(h.app.settings.tab == Tab::Host);
         assert!(h.get(Role::Button, "初始化 Host").node.is_disabled());
@@ -317,6 +383,8 @@ mod tests {
         assert!(h.get(Role::Button, "保存自动化设置").node.is_disabled());
         h.click(Role::Button, "维护");
         assert!(h.app.settings.tab == Tab::Maintenance);
+        h.click(Role::Tab, "加密备份");
+        h.frame();
         assert!(h
             .get(Role::Button, "创建 Codex 加密备份")
             .node

@@ -79,6 +79,7 @@ pub enum AccountRequest<'a> {
         json: bool,
         expect_new: bool,
         expected_owner: Option<&'a str>,
+        codex_device_auth: bool,
         agy_billing: Option<acct_protocol::AgyLoginBilling>,
         agy_expected_identity: Option<&'a str>,
         agy_region_from: Option<&'a str>,
@@ -129,9 +130,28 @@ pub fn account(
         agy_region_from,
         agy_attempt,
         agy_no_browser,
+        codex_device_auth,
         ..
     } = &request
     {
+        if *codex_device_auth {
+            use std::io::{self, IsTerminal};
+            if provider != AccountProvider::Codex || *json {
+                return Err(CoreError::InvalidArgs(
+                    "--codex-device-auth requires an interactive Codex login; omit --json".into(),
+                ));
+            }
+            // A device code belongs only in the user's original terminal.
+            // Never send it to structured output, app logs, or a captured call.
+            if !io::stdin().is_terminal()
+                || !io::stdout().is_terminal()
+                || !io::stderr().is_terminal()
+            {
+                return Err(CoreError::blocked(
+                    "Codex device-code login requires a visible interactive terminal. Open the terminal on the selected device; do not redirect or share its authorization code",
+                ));
+            }
+        }
         if *agy_no_browser
             && (provider != AccountProvider::Agy
                 || *scope != AccountScope::Desktop
@@ -271,14 +291,21 @@ pub fn account(
             json,
             expect_new,
             expected_owner,
+            codex_device_auth,
             ..
         } => {
             validate_name(alias)?;
             let owner = match scope {
-                AccountScope::Desktop => {
-                    service.login_desktop(alias, json, expect_new, expected_owner)?
-                }
-                AccountScope::Headless => headless.login(alias, None, json)?.owner(),
+                AccountScope::Desktop => service.login_desktop(
+                    alias,
+                    json,
+                    expect_new,
+                    expected_owner,
+                    codex_device_auth,
+                )?,
+                AccountScope::Headless => headless
+                    .login(alias, None, json, codex_device_auth)?
+                    .owner(),
             };
             let mut receipt = action_data(AccountAction::Login, alias, scope);
             receipt.login_identity = Some(owner);

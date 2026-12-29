@@ -1786,11 +1786,15 @@ mod tests {
         capture(&h, "host-no-ssh-1200x780");
         h.app.host.readback.as_mut().unwrap().verified = false;
         h.frame();
-        assert!(h
-            .find(Role::Button, "生成绑定邀请")
-            .unwrap()
-            .node
-            .is_disabled());
+        // With an unverified readback and no pending enrollment, production
+        // hides the form and explains how to re-establish Host readiness.
+        assert!(h.find(Role::Button, "生成绑定邀请").is_none());
+        assert!(h.all(Role::Label).iter().any(|label| label
+            .name()
+            .is_some_and(|text| text.contains("Host 就绪后，可直接输入 SSH 地址"))));
+        h.app.host.enroll_open = false;
+        h.frame();
+        assert!(h.get(Role::Button, "新增 Agent").node.is_disabled());
     }
 
     #[test]

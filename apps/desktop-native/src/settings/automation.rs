@@ -3,8 +3,8 @@ use crate::commands::{
     self, automation, CheckedDevice, ScheduleWarmupEnableRequest, WarmupRequest,
 };
 use acct_protocol::{
-    AccountProvider, AccountScope, AgyRetrySettings, ScheduleWarmupData, WarmupData,
-    WarmupTargetExpectation,
+    AccountProvider, AccountScope, AgyRetrySettings, ScheduleBackend, ScheduleWarmupData,
+    WarmupData, WarmupTargetExpectation,
 };
 use acct_transport::fleet::NodeSnapshot;
 use std::collections::BTreeSet;
@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Automation {
     selected: String,
+    section: usize,
     target: Option<CheckedDevice>,
     task: Task<(CheckedDevice, Reply)>,
     retry: Option<AgyRetrySettings>,
@@ -413,7 +414,17 @@ impl Automation {
             });
     }
     pub(super) fn render(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
-        ui.heading("设备上的任务");
+        ui.column()
+            .w_fill()
+            .gap(6)
+            .children(|ui| self.render_content(ui, model));
+    }
+
+    fn render_content(&mut self, ui: &mut Ui<'_>, model: &mut Model) {
+        ui.heading("设备任务");
+        ui.text("选择要配置的设备。任务与账号状态均以该设备回执为准。")
+            .muted()
+            .w_fill();
         let Some(node) = select_node(ui, model, &mut self.selected) else {
             return;
         };
@@ -455,57 +466,6 @@ impl Automation {
         if button(ui, "读取 / 刷新设备任务", busy) {
             self.load(model, &node);
         }
-        ui.heading("AGY 异常重试");
-        if let Some(error) = &self.retry_error {
-            show_diagnostic(ui, error);
-        }
-        if let Some(current) = self.retry {
-            ui.checkbox(&mut self.retry_enabled, "限制持续重试时间")
-                .disabled(busy);
-            field(ui, "重试上限（1–86400 秒）", &mut self.timeout, busy);
-            let seconds = self
-                .timeout
-                .parse::<u64>()
-                .ok()
-                .filter(|x| (1..=86400).contains(x));
-            if self.retry_enabled && seconds.is_none() {
-                ui.text("请输入 1 至 86400 的整数秒；在关闭重试限制时无需变更此值。")
-                    .muted()
-                    .w_fill();
-            }
-            if button(
-                ui,
-                "保存 AGY 设置",
-                busy || (self.retry_enabled && seconds.is_none()),
-            ) {
-                let next = AgyRetrySettings {
-                    enabled: self.retry_enabled,
-                    timeout_secs: seconds.unwrap_or(current.timeout_secs),
-                };
-                let expected = node.clone();
-                let target = command_target.clone();
-                self.invalidate_retry_write();
-                self.task
-                    .start(model, Some(&node.id), "保存 AGY 设置", move || {
-                        require_node(&expected)?;
-                        let reply = data(automation::agy_retry_settings(
-                            expected.clone(),
-                            Some(next),
-                        )?)?;
-                        if reply != next {
-                            return Err("设置回执不一致，请重新读取。".into());
-                        }
-                        Ok((target, Reply::Retry(reply)))
-                    });
-            }
-        } else {
-            ui.text("尚未确认 AGY 重试配置。").muted();
-        }
-        ui.separator();
-        ui.heading("Codex 独立 CLI 账号预热");
-        ui.text("预热会使用所选独立 CLI 账号发起请求，可能消耗额度。正常启用的设备系统计划不依赖桌面端运行。")
-            .muted()
-            .w_fill();
         let roster = warmup_slots(model.snapshot(&node.id));
         let roster_known = roster.is_some();
         let (slots, all_verified) = roster.unwrap_or_default();
@@ -531,141 +491,168 @@ impl Automation {
                 "Codex 独立账号名单已变化或未确认。请核对当前账号后重新选择预热目标。".into(),
             );
         }
-        for alias in &slots {
-            let mut selected = self.slots.contains(alias);
-            ui.key(("warmup", alias), |ui| {
-                if ui
-                    .checkbox(&mut selected, alias)
-                    .disabled(busy || self.all)
-                    .changed()
-                {
-                    if selected {
-                        self.slots.insert(alias.clone());
-                    } else {
-                        self.slots.remove(alias);
-                    }
-                }
-            });
+        self.task.status(ui);
+        ui.tabs(
+            &mut self.section,
+            &[(0, "预热计划"), (1, "跨设备协调"), (2, "AGY 重试")],
+        )
+        .line()
+        .disabled(self.confirm.is_some());
+        if self
+            .schedule
+            .as_ref()
+            .is_some_and(native_transition_pending)
+        {
+            ui.text("原定时预热计划尚待恢复；当前已禁止定时派发。请在预热计划或跨设备协调中查看恢复说明。")
+                .w_fill().selectable();
         }
-        ui.checkbox(&mut self.all, "全部独立 CLI 账号")
-            .disabled(busy);
+        if self.section == 2 {
+            ui.heading("AGY 异常重试");
+            ui.text("仅调整所选设备的 AGY 持续重试上限。")
+                .muted()
+                .w_fill();
+            if let Some(error) = &self.retry_error {
+                show_diagnostic(ui, error);
+            }
+            if let Some(current) = self.retry {
+                ui.checkbox(&mut self.retry_enabled, "限制持续重试时间")
+                    .disabled(busy);
+                field(ui, "重试上限（1–86400 秒）", &mut self.timeout, busy);
+                let seconds = self
+                    .timeout
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|x| (1..=86400).contains(x));
+                if self.retry_enabled && seconds.is_none() {
+                    ui.text("请输入 1 至 86400 的整数秒；在关闭重试限制时无需变更此值。")
+                        .muted()
+                        .w_fill();
+                }
+                if button(
+                    ui,
+                    "保存 AGY 设置",
+                    busy || (self.retry_enabled && seconds.is_none()),
+                ) {
+                    let next = AgyRetrySettings {
+                        enabled: self.retry_enabled,
+                        timeout_secs: seconds.unwrap_or(current.timeout_secs),
+                    };
+                    let expected = node.clone();
+                    let target = command_target.clone();
+                    self.invalidate_retry_write();
+                    self.task
+                        .start(model, Some(&node.id), "保存 AGY 设置", move || {
+                            require_node(&expected)?;
+                            let reply = data(automation::agy_retry_settings(
+                                expected.clone(),
+                                Some(next),
+                            )?)?;
+                            if reply != next {
+                                return Err("设置回执不一致，请重新读取。".into());
+                            }
+                            Ok((target, Reply::Retry(reply)))
+                        });
+                }
+            } else {
+                ui.text("尚未确认 AGY 重试配置。").muted();
+            }
+            return;
+        }
+        ui.heading(if self.section == 0 {
+            "Codex 独立 CLI 账号预热"
+        } else {
+            "主设备协调"
+        });
+        ui.text("预热可能消耗额度；正常启用的系统计划不依赖桌面端运行。")
+            .muted()
+            .w_fill();
+        if self.section == 0 {
+            ui.text("目标账号").font_semibold();
+            ui.checkbox(&mut self.all, "全部独立 CLI 账号")
+                .disabled(busy);
+            if self.all {
+                if !slots.is_empty() {
+                    ui.text(format!("已核实 {} 个：{}", slots.len(), slots.join("、")))
+                        .muted()
+                        .w_fill()
+                        .selectable();
+                }
+            } else {
+                for alias in &slots {
+                    let mut selected = self.slots.contains(alias);
+                    ui.key(("warmup", alias), |ui| {
+                        if ui
+                            .checkbox(&mut selected, alias)
+                            .disabled(busy || self.all)
+                            .changed()
+                        {
+                            if selected {
+                                self.slots.insert(alias.clone());
+                            } else {
+                                self.slots.remove(alias);
+                            }
+                        }
+                    });
+                }
+            }
+        }
         let selected: Vec<_> = slots
             .iter()
             .filter(|x| self.slots.contains(*x))
             .cloned()
             .collect();
-        if !roster_known {
-            ui.text("Codex 账号名单未确认；请先刷新 Codex 账号状态。")
+        if self.section == 0 {
+            if !roster_known {
+                ui.text("Codex 账号名单未确认；请先刷新 Codex 账号状态。")
+                    .muted()
+                    .w_fill();
+            } else if slots.is_empty() {
+                ui.text("当前未确认可用的 Codex 独立 CLI 账号；请先创建独立账号或刷新设备状态。")
+                    .muted()
+                    .w_fill();
+            }
+            if self.all && !all_verified && roster_known {
+                ui.text("有尚未核实的独立账号授权。请取消“全部”并只选择已核实的账号。")
+                    .muted()
+                    .w_fill();
+            }
+            if self.all && all_verified && !slots.is_empty() {
+                ui.text("定时预热的“全部”只绑定当前已核实的账号集合。未来新增、更名或换登录需要重新确认计划；即时预热仅执行本次所选。")
                 .muted()
                 .w_fill();
-        } else if slots.is_empty() {
-            ui.text("当前未确认可用的 Codex 独立 CLI 账号；请先创建独立账号或刷新设备状态。")
-                .muted()
-                .w_fill();
+            }
+            if !self.all && selected.is_empty() && !slots.is_empty() {
+                ui.text("请至少选择一个独立 CLI 账号。").muted().w_fill();
+            }
         }
-        if self.all && !all_verified && roster_known {
-            ui.text("有尚未核实的独立账号授权。请取消“全部”并只选择已核实的账号。")
-                .muted()
-                .w_fill();
-        }
-        if self.all && all_verified && !slots.is_empty() {
-            ui.text("定时预热的“全部”只绑定当前已核实的账号集合。未来新增、更名或换登录需要重新确认计划；即时预热仅执行本次所选。")
-                .muted()
-                .w_fill();
-        }
-        if !self.all && selected.is_empty() && !slots.is_empty() {
-            ui.text("请至少选择一个独立 CLI 账号。").muted().w_fill();
-        }
+        let manual_disabled = busy
+            || self.schedule.is_none()
+            || slots.is_empty()
+            || (self.all && !all_verified)
+            || (!self.all && selected.is_empty());
+        let mut manual_clicked = false;
         if let Some(error) = &self.schedule_error {
             show_diagnostic(ui, error);
         }
         if let Some(schedule) = &self.schedule {
+            ui.separator();
+            ui.text("当前计划").font_semibold();
             ui.text(format!(
                 "定时预热：{} · {}",
                 schedule_state_text(schedule),
                 schedule
                     .backend
-                    .as_ref()
-                    .map(|v| format!("{v:?}"))
-                    .unwrap_or_else(|| "调度器未知".into())
+                    .map(|v| match v {
+                        ScheduleBackend::Schtasks => "Windows 计划任务",
+                        ScheduleBackend::SystemdUser => "Linux 用户定时器",
+                        ScheduleBackend::Crontab => "Cron 定时任务",
+                    })
+                    .unwrap_or("调度器未核实")
             ));
             let follower = schedule
                 .fleet
                 .as_ref()
                 .is_some_and(|f| f.instance != f.authority);
-            ui.heading("跨设备定时预热");
-            if transition_pending {
-                ui.text("当前有未结的原计划操作；先处理恢复，再修改跨设备角色。")
-                    .muted()
-                    .w_fill();
-            } else {
-                ui.text("先在各设备停用旧计划并等待在途请求结束。只选一台主设备，把同一主设备编号填到每个参与节点，逐台核对后再开启主设备计划。").muted().w_fill();
-            }
-            ui.text("间隔、cron 和重置计划都只在主设备运行。目标账号须在主设备独立登录；同一用户和工作区只发一次。主设备离线不会转交；未加入设备、旧版程序和显式手动请求不受控。").muted().w_fill();
-            let instance = schedule.scheduler_id.as_deref().filter(|id| {
-                schedule
-                    .fleet
-                    .as_ref()
-                    .is_none_or(|fleet| fleet.instance == *id)
-            });
-            if instance.is_none() {
-                ui.text("此设备未返回调度编号。更新 acct 并刷新后才能修改跨设备角色。")
-                    .muted()
-                    .w_fill();
-            }
-            let fleet_change = |role: String| {
-                instance.map(|instance| Change::Fleet {
-                    role,
-                    instance: instance.to_owned(),
-                    authority: schedule.fleet.as_ref().map(|fleet| fleet.authority.clone()),
-                })
-            };
-            let locked = busy
-                || transition_pending
-                || schedule.enabled
-                || schedule.command.is_some()
-                || instance.is_none();
-            if !transition_pending && (schedule.enabled || schedule.command.is_some()) {
-                ui.text("已有调度计划：先停用定时预热，确认在途请求结束后，才能更改跨设备角色。")
-                    .muted()
-                    .w_fill();
-            }
-            if let Some(fleet) = &schedule.fleet {
-                ui.text(if follower {
-                    "本设备跟随主设备，不执行定时预热。"
-                } else {
-                    "本设备负责执行定时预热。"
-                })
-                .w_fill();
-                field(ui, "主设备编号（可选中复制）", &mut self.primary_id, busy);
-                if self.primary_id != fleet.authority {
-                    ui.text(format!("当前生效：{}", fleet.authority))
-                        .muted()
-                        .w_fill();
-                }
-                if button(ui, "退出跨设备定时预热", locked) {
-                    self.confirm = fleet_change("leave".into());
-                }
-            } else {
-                ui.text("本设备尚未加入。").muted();
-                if button(ui, "设为主设备", locked) {
-                    self.confirm = fleet_change("primary".into());
-                }
-                field(ui, "已有主设备编号", &mut self.primary_id, locked);
-                let id = self.primary_id.trim();
-                let valid_id = id.len() == 32
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                if !valid_id {
-                    ui.text("请输入主设备返回的 32 位小写十六进制调度编号。")
-                        .muted()
-                        .w_fill();
-                }
-                if button(ui, "跟随此主设备", locked || !valid_id) {
-                    self.confirm = fleet_change(id.to_owned());
-                }
-            }
             if schedule.enabled && !transition_pending {
                 ui.text(format!(
                     "目标：{} · 下次系统触发：{}",
@@ -690,95 +677,189 @@ impl Automation {
                     ui.copy_text(warning);
                 }
             }
-            ui.checkbox(&mut self.after_reset, "按已知 5 小时额度重置触发")
-                .disabled(busy || transition_pending);
-            let timing = if self.after_reset {
-                ui.text("开启后先读取目标账号的实时额度，记录已证实的重置时刻。到期后核对满额及可用性，最多预热一次；无可靠证据、已被使用或超时则跳过。")
-                    .muted().w_fill();
-                WarmupTiming::AfterReset
-            } else {
-                ui.checkbox(&mut self.custom, "自定义 cron")
-                    .disabled(busy || transition_pending);
-                if self.custom {
-                    field(
-                        ui,
-                        "五段 cron 表达式",
-                        &mut self.cron,
-                        busy || transition_pending,
-                    );
-                    WarmupTiming::Cron
+            if self.section == 1 {
+                ui.separator();
+                ui.text("跨设备角色").font_semibold();
+                if transition_pending {
+                    ui.text("当前有未结的原计划操作；先处理恢复，再修改跨设备角色。")
+                        .muted()
+                        .w_fill();
                 } else {
-                    field(
-                        ui,
-                        "预热间隔（分钟）",
-                        &mut self.interval,
-                        busy || transition_pending,
-                    );
-                    WarmupTiming::Interval
+                    ui.text("先在各设备停用旧计划并等待在途请求结束。只选一台主设备，把同一主设备编号填到每个参与节点，逐台核对后再开启主设备计划。").muted().w_fill();
                 }
-            };
-            field(
-                ui,
-                "最多随机延迟（分钟）",
-                &mut self.jitter,
-                busy || transition_pending,
-            );
-            let req = schedule_expectations(
-                model.snapshot(&node.id),
-                if self.all { &slots } else { &selected },
-            )
-            .and_then(|targets| {
-                schedule_request(
-                    &node.id,
-                    timing,
-                    &self.interval,
-                    &self.cron,
-                    &self.jitter,
-                    self.all,
-                    targets,
-                )
-            });
-            if let Err(e) = &req {
-                ui.text(e).muted();
-            }
-            if follower && !transition_pending {
-                ui.text("跟随设备不能启用或更新定时预热；请在主设备操作。")
+                ui.text("间隔、cron 和重置计划仅在主设备运行。目标账号须在主设备独立登录；同一用户和工作区只发一次。主设备离线不会转交，未加入设备、旧版程序和手动请求不参与去重。").muted().w_fill();
+                let instance = schedule.scheduler_id.as_deref().filter(|id| {
+                    schedule
+                        .fleet
+                        .as_ref()
+                        .is_none_or(|fleet| fleet.instance == *id)
+                });
+                if instance.is_none() {
+                    ui.text("此设备未返回调度编号。更新 acct 并刷新后才能修改跨设备角色。")
+                        .muted()
+                        .w_fill();
+                }
+                let fleet_change = |role: String| {
+                    instance.map(|instance| Change::Fleet {
+                        role,
+                        instance: instance.to_owned(),
+                        authority: schedule.fleet.as_ref().map(|fleet| fleet.authority.clone()),
+                    })
+                };
+                let locked = busy
+                    || transition_pending
+                    || schedule.enabled
+                    || schedule.command.is_some()
+                    || instance.is_none();
+                if !transition_pending && (schedule.enabled || schedule.command.is_some()) {
+                    ui.text(
+                        "已有调度计划：先停用定时预热，确认在途请求结束后，才能更改跨设备角色。",
+                    )
                     .muted()
                     .w_fill();
-            }
-            if button(
-                ui,
-                if schedule.enabled {
-                    "更新定时预热"
+                }
+                if let Some(fleet) = &schedule.fleet {
+                    ui.text(if follower {
+                        "本设备跟随主设备，不执行定时预热。"
+                    } else {
+                        "本设备负责执行定时预热。"
+                    })
+                    .w_fill();
+                    field(ui, "主设备编号（可选中复制）", &mut self.primary_id, busy);
+                    if self.primary_id != fleet.authority {
+                        ui.text(format!("当前生效：{}", fleet.authority))
+                            .muted()
+                            .w_fill();
+                    }
+                    if button(ui, "退出跨设备定时预热", locked) {
+                        self.confirm = fleet_change("leave".into());
+                    }
                 } else {
-                    "开启定时预热"
-                },
-                busy || transition_pending
-                    || follower
-                    || slots.is_empty()
-                    || (self.all && !all_verified)
-                    || req.is_err(),
-            ) {
-                self.confirm = req.ok().map(Change::Enable);
-                self.confirm_provider_revision = Some(provider_revision);
-            }
-            if (transition_pending || schedule.enabled || schedule.command.is_some())
-                && button(ui, "停用定时预热", busy || transition_pending)
-            {
-                self.confirm = Some(Change::Disable);
+                    ui.text("本设备尚未加入。").muted();
+                    if button(ui, "设为主设备", locked) {
+                        self.confirm = fleet_change("primary".into());
+                    }
+                    field(ui, "已有主设备编号", &mut self.primary_id, locked);
+                    let id = self.primary_id.trim();
+                    let valid_id = id.len() == 32
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                    if !valid_id {
+                        ui.text("请输入主设备返回的 32 位小写十六进制调度编号。")
+                            .muted()
+                            .w_fill();
+                    }
+                    if button(ui, "跟随此主设备", locked || !valid_id) {
+                        self.confirm = fleet_change(id.to_owned());
+                    }
+                }
+            } else {
+                ui.separator();
+                ui.text("设置定时触发").font_semibold();
+                ui.checkbox(&mut self.after_reset, "按已知 5 小时额度重置触发")
+                    .disabled(busy || transition_pending);
+                let timing = if self.after_reset {
+                    ui.text("先读取实时额度并记录已证实的重置时刻；到期核对满额和可用性，最多预热一次。证据不足、已使用或超时则跳过。")
+                        .muted().w_fill();
+                    WarmupTiming::AfterReset
+                } else {
+                    ui.checkbox(&mut self.custom, "自定义 cron")
+                        .disabled(busy || transition_pending);
+                    if self.custom {
+                        WarmupTiming::Cron
+                    } else {
+                        WarmupTiming::Interval
+                    }
+                };
+                let fields_disabled = busy || transition_pending;
+                let mut timing_field = |ui: &mut Ui<'_>| match timing {
+                    WarmupTiming::Cron => {
+                        field(ui, "五段 cron 表达式", &mut self.cron, fields_disabled)
+                    }
+                    WarmupTiming::Interval => {
+                        field(ui, "预热间隔（分钟）", &mut self.interval, fields_disabled)
+                    }
+                    WarmupTiming::AfterReset => {}
+                };
+                if timing != WarmupTiming::AfterReset && ui.available_width() >= 520.0 {
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.column().w_fill().gap(3).children(timing_field);
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            field(
+                                ui,
+                                "最多随机延迟（分钟）",
+                                &mut self.jitter,
+                                fields_disabled,
+                            );
+                        });
+                    });
+                } else {
+                    timing_field(ui);
+                    field(
+                        ui,
+                        "最多随机延迟（分钟）",
+                        &mut self.jitter,
+                        fields_disabled,
+                    );
+                }
+                let req = schedule_expectations(
+                    model.snapshot(&node.id),
+                    if self.all { &slots } else { &selected },
+                )
+                .and_then(|targets| {
+                    schedule_request(
+                        &node.id,
+                        timing,
+                        &self.interval,
+                        &self.cron,
+                        &self.jitter,
+                        self.all,
+                        targets,
+                    )
+                });
+                if let Err(e) = &req {
+                    ui.text(e).muted();
+                }
+                if follower && !transition_pending {
+                    ui.text("跟随设备不能启用或更新定时预热；请在主设备操作。")
+                        .muted()
+                        .w_fill();
+                }
+                ui.row().w_fill().gap(6).children(|ui| {
+                    if button(
+                        ui,
+                        if schedule.enabled {
+                            "更新定时预热"
+                        } else {
+                            "开启定时预热"
+                        },
+                        busy || transition_pending
+                            || follower
+                            || slots.is_empty()
+                            || (self.all && !all_verified)
+                            || req.is_err(),
+                    ) {
+                        self.confirm = req.ok().map(Change::Enable);
+                        self.confirm_provider_revision = Some(provider_revision);
+                    }
+                    if (transition_pending || schedule.enabled || schedule.command.is_some())
+                        && button(ui, "停用定时预热", busy || transition_pending)
+                    {
+                        self.confirm = Some(Change::Disable);
+                    }
+                    manual_clicked = button(ui, "立即预热", manual_disabled);
+                });
             }
         } else {
             ui.text("尚未确认设备调度状态。请重新读取设备任务，再修改计划或提交立即预热。")
-                .muted();
+                .muted()
+                .w_fill();
+            if self.section == 0 {
+                button(ui, "立即预热", manual_disabled);
+            }
         }
-        if button(
-            ui,
-            "立即预热",
-            busy || self.schedule.is_none()
-                || slots.is_empty()
-                || (self.all && !all_verified)
-                || (!self.all && selected.is_empty()),
-        ) {
+        if manual_clicked {
             self.confirm_provider_revision = Some(provider_revision);
             self.confirm = Some(Change::Warm(WarmupRequest {
                 explicit_manual: true,
@@ -833,6 +914,8 @@ impl Automation {
                     }
                 ),
             };
+            ui.separator();
+            ui.text("确认操作").font_semibold();
             ui.text(summary).w_fill();
             if ui
                 .button("确认执行")
@@ -924,7 +1007,6 @@ impl Automation {
                 .w_fill();
             }
         }
-        self.task.status(ui);
     }
 }
 
@@ -1237,6 +1319,77 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_device_task_views_fit_compact_and_regular_windows() {
+        use cpui_test::{Harness, Role, Setup};
+        struct FixtureView {
+            automation: Automation,
+            model: Model,
+        }
+        impl cpui::App for FixtureView {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.scroll()
+                    .fill()
+                    .gap(8)
+                    .children(|ui| self.automation.render(ui, &mut self.model));
+            }
+        }
+        for (width, height) in [(510, 390), (720, 480), (900, 600), (1280, 800)] {
+            let model = Model::new(true);
+            let node = model.nodes[0].clone();
+            let mut automation = Automation {
+                selected: node.id.clone(),
+                target: Some(CheckedDevice::new(&node, &model.preferences)),
+                retry: Some(AgyRetrySettings {
+                    enabled: true,
+                    timeout_secs: 180,
+                }),
+                retry_enabled: true,
+                timeout: "180".into(),
+                ..Default::default()
+            };
+            automation.read_schedule(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "backend": "schtasks", "task_name": "fixture",
+                    "interval_mins": 240, "cron": null, "all": true, "accounts": ["fixture"],
+                    "next_run_at": "2026-12-29T20:00:00", "last_run_at": null, "command": "fixture",
+                    "scheduler_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }))
+                .unwrap(),
+            );
+            let mut h = Harness::with(
+                Setup::new().size(width, height),
+                FixtureView { automation, model },
+            );
+            for (idx, tab) in ["预热计划", "跨设备协调", "AGY 重试"]
+                .into_iter()
+                .enumerate()
+            {
+                if idx > 0 {
+                    h.click(Role::Tab, tab);
+                }
+                assert!(h
+                    .get(Role::Button, "读取 / 刷新设备任务")
+                    .node
+                    .is_disabled());
+                if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
+                    let snap = h.snapshot();
+                    let rgba = snap
+                        .pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                        .collect::<Vec<_>>();
+                    std::fs::write(
+                        std::path::PathBuf::from(dir)
+                            .join(format!("automation-{idx}-{width}x{height}.png")),
+                        cpui_render::png::encode(snap.width, snap.height, &rgba),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unresolved_native_transition_blocks_schedule_controls_but_not_manual_read_or_warmup() {
         use cpui_test::{Harness, Role, Setup};
         let instance = "a".repeat(32);
@@ -1291,7 +1444,7 @@ mod tests {
         automation.read_schedule(state);
         automation.primary_id = "c".repeat(32);
         automation.confirm = Some(Change::Disable);
-        let h = Harness::with(
+        let mut h = Harness::with(
             Setup::new().size(1200, 1600),
             FixtureView { automation, model },
         );
@@ -1299,8 +1452,7 @@ mod tests {
             h.app.automation.confirm.is_none(),
             "stale schedule confirmation was retained"
         );
-        for label in ["设为主设备", "跟随此主设备", "开启定时预热", "停用定时预热"]
-        {
+        for label in ["开启定时预热", "停用定时预热"] {
             assert!(h.get(Role::Button, label).node.is_disabled(), "{label}");
         }
         assert!(!h
@@ -1309,5 +1461,16 @@ mod tests {
             .is_disabled());
         assert!(!h.get(Role::Button, "立即预热").node.is_disabled());
         assert!(!h.get(Role::Button, "复制 CLI 恢复原文").node.is_disabled());
+        h.click(Role::Tab, "跨设备协调");
+        for label in ["设为主设备", "跟随此主设备"] {
+            assert!(h.get(Role::Button, label).node.is_disabled(), "{label}");
+        }
+        assert!(!h.get(Role::Button, "复制 CLI 恢复原文").node.is_disabled());
+        h.click(Role::Tab, "AGY 重试");
+        assert!(h.find(Role::Button, "开启定时预热").is_none());
+        assert!(!h
+            .get(Role::Button, "读取 / 刷新设备任务")
+            .node
+            .is_disabled());
     }
 }

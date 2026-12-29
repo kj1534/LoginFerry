@@ -59,7 +59,7 @@ pub(super) fn provider_reason(
         if let Some(problem) = evidence.roster_problem {
             return Some(match problem {
                 Problem::InvalidCredential => "账号凭据无效。请在原设备核对登录。",
-                Problem::StorageConflict => "凭据来源或存储模式冲突。请检查维护面板。",
+                Problem::StorageConflict => "凭据来源或存储模式冲突。请打开设备运维 → 恢复与体检。",
                 Problem::SessionUnavailable => {
                     "AGY 登录会话无法访问凭据管理器（1312），请使用原交互式 Windows 会话。"
                 }
@@ -74,8 +74,12 @@ pub(super) fn provider_reason(
             return Some("此供应商账号列表未确认，请重新读取。");
         }
         match evidence.recovery.shared_state() {
-            RecoveryState::Pending => return Some("此供应商有待恢复事务，请在维护面板检查。"),
-            RecoveryState::Unknown => return Some("此供应商恢复状态未知，请在维护面板只读检查。"),
+            RecoveryState::Pending => {
+                return Some("此供应商有待恢复事务，请打开设备运维 → 恢复与体检。")
+            }
+            RecoveryState::Unknown => {
+                return Some("此供应商恢复状态未知，请打开设备运维 → 恢复与体检，先只读检查。")
+            }
             RecoveryState::Clear => {}
         }
         if evidence.processes != ReadKnowledge::Known || evidence.process_problem.is_some() {

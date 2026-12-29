@@ -1389,7 +1389,10 @@ mod tests {
         queries.settle(&mut model, &target, 1, rejected);
         assert!(queries.needs_update(&node, &model, QuotaCapability::DirectAccounts));
         // Simulate a newly observed version without changing the node, profile,
-        // account, host, the account's quota, or even the revision.
+        // account, host, the account's quota, or even the revision. The fixture
+        // version follows the package version and must not hardcode the next one.
+        let mut next = semver::Version::parse(target.cli_version.as_deref().unwrap()).unwrap();
+        next.patch += 1;
         model
             .snapshots
             .get_mut(&node.id)
@@ -1398,7 +1401,7 @@ mod tests {
             .data
             .as_mut()
             .unwrap()
-            .cli_version = Some("0.4.1".into());
+            .cli_version = Some(next.to_string());
         assert!(!queries.needs_update(&node, &model, QuotaCapability::DirectAccounts));
         assert!(!target.valid(&model));
         model

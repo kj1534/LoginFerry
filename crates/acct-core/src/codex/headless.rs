@@ -913,7 +913,7 @@ impl Headless {
         alias: &str,
         binary: Option<&Path>,
     ) -> Result<Identity, CoreError> {
-        self.login(alias, binary, false)
+        self.login(alias, binary, false, false)
     }
 
     pub(crate) fn login(
@@ -921,13 +921,11 @@ impl Headless {
         alias: &str,
         binary: Option<&Path>,
         json: bool,
+        device_auth: bool,
     ) -> Result<Identity, CoreError> {
         let binary = quota::resolve_codex(binary)?;
         self.login_with(alias, |stage| {
-            let mut command = command_for(binary.as_os_str());
-            command.args(["login", "-c", FILE_AUTH]);
-            isolated_env(&mut command, stage);
-            login_command(&mut command, json, stage)
+            native_login(&binary, json, stage, device_auth)
         })
     }
 
@@ -2003,6 +2001,53 @@ pub(crate) fn same_alias(left: &str, right: &str) -> bool {
     } else {
         left == right
     }
+}
+
+/// Use a native login in the same private staging profile as the later
+/// identity and grant checks. Only the explicit interactive route probes
+/// the provider's support for device-code authentication.
+pub(crate) fn native_login(
+    binary: &Path,
+    json: bool,
+    home: &Path,
+    device_auth: bool,
+) -> Result<(), CoreError> {
+    if device_auth {
+        if json {
+            return Err(CoreError::InvalidArgs(
+                "Codex device-code login cannot use JSON output".into(),
+            ));
+        }
+        let unsupported = || {
+            CoreError::blocked(
+            "The selected Codex CLI did not confirm native login --device-auth. Update the CLI on that device and use its interactive device-code login; no browser login was started",
+        )
+        };
+        let mut help = command_for(binary.as_os_str());
+        isolated_env(&mut help, home);
+        help.current_dir(home).args(["login", "--help"]);
+        let (ok, stdout, stderr, tree_ok) =
+            process::output_with_stderr_evidenced(&mut help, "Codex device login capability", 5)
+                .map_err(|_| unsupported())?;
+        let advertised = |raw: &[u8]| {
+            String::from_utf8_lossy(raw)
+                .lines()
+                .any(|line| line.split_ascii_whitespace().next() == Some("--device-auth"))
+        };
+        if !ok || !tree_ok || !(advertised(&stdout) || advertised(&stderr)) {
+            return Err(unsupported());
+        }
+        eprintln!("Use Codex's device-code instructions in this terminal. Device-code authentication must be enabled for the selected account or workspace. Never share the code; cancel this attempt if the native provider refuses it.");
+    }
+    let mut command = command_for(binary.as_os_str());
+    command.args(["login", "-c", FILE_AUTH]);
+    if device_auth {
+        command.current_dir(home).arg("--device-auth");
+    }
+    isolated_env(&mut command, home);
+    // Ordinary terminal streams are inherited, never captured or persisted.
+    // A failed or cancelled device login is not retried as a browser login.
+    login_command(&mut command, json, home)
 }
 
 pub(crate) fn login_command(

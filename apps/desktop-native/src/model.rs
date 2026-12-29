@@ -2070,7 +2070,7 @@ fn save_failure_text(name: &str, code: Option<&str>) -> String {
         Some("credential_session_unavailable")=>"当前 Windows 会话无法访问 AGY 凭据管理器（1312）。请使用已配置的纯文件模式或交互式桌面会话。".into(),
         Some("credential_invalid")=>format!("当前 {name} 凭据无效或格式无法识别，请核对登录状态。"),
         Some("recovery_required")=>format!("上次 {name} 切换尚未完成，请先核对待恢复事务。"),
-        Some("preflight_blocked")=>format!("当前 {name} 凭据状态未通过检查，请在运维栏体检并核对登录状态。"),
+        Some("preflight_blocked")=>format!("当前 {name} 凭据状态未通过检查，请打开设备运维 → 恢复与体检，核对登录状态。"),
         Some("unsupported")=>format!("本机 acct 不支持自动保存 {name} 登录，请更新 acct。"),
         Some("invalid_target"|"unavailable")=>format!("未能调用本机 acct 自动保存 {name} 登录，请检查设备设置与程序路径。"),
         Some("io_failed")=>format!("自动保存 {name} 登录时读写失败，请检查账号目录访问权限后再试。"),

@@ -14,14 +14,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    headless::{self, login_command, Headless},
+    headless::{self, native_login, Headless},
     identity::{known_refreshed_at, parse_auth, Identity},
-    isolated_env,
     platform::{
         codex_processes, codex_version, require_codex_closed, start_codex_desktop,
         stop_codex_processes,
     },
-    quota::{resolve_codex, FILE_AUTH},
+    quota::resolve_codex,
     state_db::{DesktopState, StateBackend},
     workspace::{self, config_version},
 };
@@ -29,7 +28,6 @@ use crate::{
     journal::{home_string, pending_files, Journal, Record, TargetFiles, Targets, COMMIT},
     native_lock::{NativeLockSet, NativeResource},
     paths::Paths,
-    process::command_for,
     vault::{
         read_bytes, resolved_root, within, AccountRecord, OperationLock, PlatformCrypto, Vault,
         VaultCrypto, VaultStore,
@@ -592,13 +590,11 @@ impl Service {
         json: bool,
         expect_new: bool,
         expected_owner: Option<&str>,
+        device_auth: bool,
     ) -> Result<String, CoreError> {
         let binary = resolve_codex(None)?;
         self.login_desktop_checked(alias, expect_new, expected_owner, |stage| {
-            let mut command = command_for(binary.as_os_str());
-            command.args(["login", "-c", FILE_AUTH]);
-            isolated_env(&mut command, stage);
-            login_command(&mut command, json, stage)
+            native_login(&binary, json, stage, device_auth)
         })
     }
 

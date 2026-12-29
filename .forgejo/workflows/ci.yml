@@ -2,9 +2,11 @@ name: LoginFerry checks (unsigned)
 # This pipeline is for a private, owner-controlled Forgejo repository. Grant
 # the Windows host runner only to trusted repositories; do not expose it to
 # untrusted forks or PRs. No repository secret is needed by any step.
-# First validate the trusted master by manual dispatch. Keep runners patched
-# and restricted to trusted workflows; publish signed assets independently.
+# Owner-controlled master only, no pull request or tag trigger. Keep runners
+# patched and restricted to trusted workflows; publish signed assets independently.
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 concurrency:
@@ -34,6 +36,25 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(id -u)" = 0
           node --version | grep -Eq '^v24\.'
+          # Intent/batch tests require a machine identity just as production does.
+          # The disposable Debian/Node runner image has no /etc/machine-id.
+          # Never synthesize identity on a host or overwrite a mounted identity.
+          test -f /.dockerenv
+          test -r /proc/sys/kernel/random/boot_id
+          if [[ ! -s /etc/machine-id ]]; then
+            test ! -L /etc/machine-id
+            if awk '$5 == "/etc/machine-id" {found=1} END {exit !found}' /proc/self/mountinfo; then
+              echo "Refusing to replace a mounted machine identity" >&2
+              exit 1
+            fi
+            id_file=$(mktemp "$RUNNER_TEMP/lf-machine-id.XXXXXX")
+            tr -d '-' < /proc/sys/kernel/random/uuid > "$id_file"
+            grep -Eq '^[0-9a-f]{32}$' "$id_file"
+            install -m 0444 "$id_file" /etc/machine-id
+            rm -f -- "$id_file"
+          fi
+          test -f /etc/machine-id && test ! -L /etc/machine-id
+          grep -Eq '^[0-9a-f]{32}$' /etc/machine-id
           apt-get update
           apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config
           mkdir -p "$RUNNER_TEMP/loginferry-rustup"
@@ -71,7 +92,7 @@ jobs:
       run:
         shell: pwsh
     env:
-      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -80,7 +101,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ((rustc --version) -notmatch '^rustc 1\.100\.1 ') { throw 'Provision Rust 1.100.1 in runner toolchain cache first.' }
+          if ((rustc --version) -notmatch '^rustc 1\.100\.1 ') { throw 'Provision the stable MSVC runner toolchain at exactly Rust 1.100.1 first.' }
           if ((node --version) -notmatch '^v24\.') { throw 'Provision Node.js 24 for the runner service account.' }
           $target = Join-Path $env:RUNNER_TEMP "lf-validate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
@@ -189,7 +210,7 @@ jobs:
       run:
         shell: pwsh
     env:
-      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

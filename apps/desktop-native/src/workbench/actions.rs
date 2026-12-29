@@ -195,6 +195,7 @@ pub(super) struct Flow {
     options: SwitchOptions,
     plan: Option<Plan>,
     intent_attempt: Option<Plan>,
+    recovery_target: Option<CheckedDevice>,
     intent_reconciled: bool,
     resume: Option<DesktopResumePlan>,
     save_source: Option<AccountEntry>,
@@ -252,6 +253,7 @@ impl Flow {
             options: SwitchOptions::default(),
             plan: None,
             intent_attempt: None,
+            recovery_target: None,
             intent_reconciled: false,
             resume: None,
             save_source: None,
@@ -286,10 +288,30 @@ impl Flow {
             agy_layout_hint: None,
         }
     }
-    pub fn switch(node: &ManagedNode, account: &AccountEntry, apply_saved: bool) -> Self {
+    pub fn switch(
+        node: &ManagedNode,
+        account: &AccountEntry,
+        apply_saved: bool,
+        model: &Model,
+    ) -> Self {
         let mut f = Self::new(node, Kind::Switch, Some(account));
         f.apply_saved = apply_saved;
+        f.recovery_target = Some(CheckedDevice::new(node, &model.preferences));
         f
+    }
+    fn checked_recovery_target(&self, model: &Model) -> Option<CheckedDevice> {
+        // If a switch was submitted, follow its exact captured device (including
+        // the local acct preference); otherwise use the original dialog binding.
+        let expected = self
+            .intent_attempt
+            .as_ref()
+            .map(|plan| &plan.device)
+            .or(self.recovery_target.as_ref())?;
+        model
+            .nodes
+            .iter()
+            .any(|node| expected.matches_current(node, &model.preferences))
+            .then(|| expected.clone())
     }
     pub fn add(
         node: &ManagedNode,
@@ -854,6 +876,12 @@ impl Flow {
                     .text_sm()
                     .muted()
                     .w_fill();
+                        if !matches!(self.node.target, NodeTarget::Local) {
+                            ui.text("远程 Codex 使用原厂设备码授权。请在目标终端按 Codex 提示，在可信浏览器完成登录；无需复制 localhost 回调。")
+                                .text_sm().w_fill();
+                            ui.text("若提示未启用设备码授权，请在 Codex 账号的安全设置启用该功能（团队账号可能需管理员允许），之后重新打开登录终端。不要把一次性验证码粘贴到 LoginFerry 或日志。")
+                                .text_sm().muted().w_fill();
+                        }
                     }
                     let mut agy_route = None;
                     if self.provider() == AccountProvider::Agy {
@@ -1570,7 +1598,7 @@ impl Flow {
                 ui.text(safe_plan_text(action)).text_sm();
             }
             if plan.data.rollback_available {
-                ui.text("存在恢复记录；实际恢复需在运维栏确认。")
+                ui.text("存在恢复记录；实际恢复需在设备运维 → 恢复与体检确认。")
                     .text_sm()
                     .muted();
             }
@@ -3657,10 +3685,25 @@ fn resume_once(node: ManagedNode, alias: String, candidate: DesktopResumeCandida
         _ => "无法确认接续结果，请查看原线程；应用不会自动重试。".into(),
     }
 }
+// These complete messages are produced locally by terminal.rs only after
+// the capability probe refused to launch; external stdout/stderr is never
+// interpolated into them. Match the full TransportError display value.
+fn remote_codex_capability_failure(error: &str) -> Option<(&'static str, &'static str)> {
+    match error {
+        "invalid target: The selected device's acct does not support native Codex device-code login. Update acct on that device, refresh its status, then try again; no login terminal was opened" =>
+            Some(("REMOTE_CODEX_DEVICE_AUTH_UNSUPPORTED", "所选设备的 acct 不支持 Codex 设备码授权，未打开登录终端。请在设置 → 维护 → 设备安装 → 批量更新 acct 更新该设备，刷新设备状态后重试。")),
+        "invalid target: Could not check the selected device's acct login capability. Check that device's connection and CLI path; no login terminal was opened" =>
+            Some(("REMOTE_CODEX_DEVICE_AUTH_UNCONFIRMED", "无法核对所选设备的 acct 登录能力，未打开登录终端。请检查设备连接和 acct 路径，刷新设备状态后重试。")),
+        _ => None,
+    }
+}
 // Clipboard can be synchronized by Windows. Never copy an arbitrary
 // upstream error body. Keep the allowlisted machine code and the recognized
 // local classification; exact provider details use separate typed fields.
 fn safe_diagnostic(raw: &str) -> String {
+    if let Some((code, message)) = remote_codex_capability_failure(raw) {
+        return format!("错误类别：{code}；{message}");
+    }
     let code = raw.split_once(':').map_or(raw, |(code, _)| code);
     let code = match code {
         "PREFLIGHT_BLOCKED"
@@ -3731,6 +3774,9 @@ fn action_failure_display(error: &str) -> String {
     )
 }
 fn local_failure(error: &str) -> &'static str {
+    if let Some((_, message)) = remote_codex_capability_failure(error) {
+        return message;
+    }
     // The centralized typed summary has fixed, safe advice. Preserve its
     // certainty without ever rendering the arbitrary source diagnostics.
     if error.contains("可能已执行") && error.contains("勿重复操作") {
@@ -3913,10 +3959,10 @@ pub(super) struct Actions {
     front: Option<Flow>,
     background: Vec<Flow>,
     watch: Vec<TerminalWatch>,
-    repair_request: Option<String>,
+    repair_request: Option<CheckedDevice>,
 }
 impl Actions {
-    pub fn take_repair_request(&mut self) -> Option<String> {
+    pub fn take_repair_request(&mut self) -> Option<CheckedDevice> {
         self.repair_request.take()
     }
     pub fn next_wake(&self) -> Option<Duration> {
@@ -4293,6 +4339,7 @@ impl Actions {
             }
             return;
         };
+        let newly_opened = flow.open;
         if flow.open {
             ui.open_dialog(KEY);
             flow.open = false;
@@ -4312,8 +4359,39 @@ impl Actions {
         let mut background = false;
         let mut reconciled = false;
         let mut requested = None;
+        let dialog_height = ui.window_size().1;
+        let recovery_context = flow.kind == Kind::Switch
+            && flow.provider() == AccountProvider::Agy
+            && !flow.switched
+            && flow.progress.is_none();
+        let recovery_target = recovery_context
+            .then(|| flow.checked_recovery_target(model))
+            .flatten();
         ui.dialog(KEY).title(title).children(|ui| {
-            requested = flow.draw(ui, model);
+            if flow.kind == Kind::Add {
+                // The form can grow when an authorization route or a receipt
+                // is shown. Keep its own scrollbar so the close/cancel and
+                // background actions are always within the dialog viewport.
+                let height = (dialog_height - 200.0).clamp(130.0, 420.0);
+                let (_, body) = ui
+                    .scroll()
+                    .w_fill()
+                    .max_h(height)
+                    .gap(8)
+                    .pr(5)
+                    .children_with_response(|ui| {
+                        requested = flow.draw(ui, model);
+                    });
+                if newly_opened {
+                    ui.set_scroll_offset(&body, 0);
+                }
+                ui.separator();
+            } else {
+                requested = flow.draw(ui, model);
+            }
+            if recovery_context && recovery_target.is_none() {
+                ui.text("原请求设备已移除或连接配置已变化，不能打开原操作的恢复入口。请重新核对原设备。").muted().w_fill();
+            }
             ui.row().gap(8).justify_end().children(|ui| {
                 if ui
                     .button(if flow.switched { "关闭" } else { "取消" })
@@ -4323,15 +4401,12 @@ impl Actions {
                 {
                     dismiss = true;
                 }
-                if flow.kind == Kind::Switch
-                    && flow.provider() == AccountProvider::Agy
-                    && !flow.switched
-                    && flow.progress.is_none()
-                    && ui.button("打开恢复与体检").outline().clicked()
-                {
-                    self.repair_request = Some(flow.node.id.clone());
-                    dismiss = true;
-                    ui.request_repaint_after(Duration::from_millis(20));
+                if recovery_context && ui.button("打开恢复与体检").outline().disabled(recovery_target.is_none()).clicked() {
+                    if let Some(target) = recovery_target.clone() {
+                        self.repair_request = Some(target);
+                        dismiss = true;
+                        ui.request_repaint_after(Duration::from_millis(20));
+                    }
                 }
                 if flow.intent_attempt.is_some() {
                     let can_reconcile = flow.intent_reconciled
@@ -4382,6 +4457,103 @@ impl Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn add_overlay_keeps_close_visible_even_for_long_remote_login() {
+        use cpui_test::{Harness, Role, Setup};
+        struct Fixture {
+            actions: Actions,
+            model: Model,
+            queries: Queries,
+        }
+        impl cpui::App for Fixture {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.heading("合成账号总览");
+                self.actions
+                    .overlays(ui, &mut self.model, &mut self.queries);
+            }
+        }
+        for (width, height) in [(900., 600.), (1200., 780.)] {
+            let model = Model::new(true);
+            let node = model
+                .nodes
+                .iter()
+                .find(|n| matches!(n.target, NodeTarget::Ssh { .. }))
+                .expect("synthetic SSH fixture");
+            let mut actions = Actions::default();
+            actions.open(Flow::add(
+                node,
+                AccountProvider::Codex,
+                Some(AccountScope::Headless),
+                0,
+            ));
+            let mut h = Harness::with(
+                Setup::new().size(width, height),
+                Fixture {
+                    actions,
+                    model,
+                    queries: Queries::default(),
+                },
+            );
+            h.frame();
+            assert!(h.find(Role::Label,"远程 Codex 使用原厂设备码授权。请在目标终端按 Codex 提示，在可信浏览器完成登录；无需复制 localhost 回调。").is_some());
+            let cancel = h.get(Role::Button, "取消").rect();
+            assert!(
+                cancel.w > 0.
+                    && cancel.h > 0.
+                    && cancel.x >= 0.
+                    && cancel.y >= 0.
+                    && cancel.x + cancel.w <= width + 1.
+                    && cancel.y + cancel.h <= height + 1.,
+                "cancel clipped {cancel:?}"
+            );
+            if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
+                let img = h.snapshot();
+                let rgba = img
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                    .collect::<Vec<_>>();
+                std::fs::write(
+                    std::path::PathBuf::from(dir)
+                        .join(format!("add-codex-remote-{width}x{height}.png")),
+                    cpui_render::png::encode(img.width, img.height, &rgba),
+                )
+                .unwrap();
+            }
+            h.click(Role::Button, "取消");
+            assert!(h.app.actions.front.is_none());
+            assert!(h.app.actions.background.is_empty());
+            let node = h.app.model.nodes[0].clone();
+            let mut flow = Flow::add(&node, AccountProvider::Agy, None, 0);
+            flow.agy_billing = 2;
+            flow.agy_project = "synthetic-project".into();
+            h.app.actions.open(flow);
+            h.frame();
+            let cancel = h.get(Role::Button, "取消").rect();
+            assert!(cancel.y >= 0. && cancel.y + cancel.h <= height + 1.);
+            let input = h.get(Role::Label, "账号别名").rect();
+            h.scroll_at((input.x + 12., input.y + 12.), 0., 1000.);
+            h.frame();
+            assert_eq!(h.get(Role::Button, "取消").rect().y, cancel.y);
+            if let Some(dir) = std::env::var_os("LOGIN_FERRY_DEMO_CAPTURE_DIR") {
+                let img = h.snapshot();
+                let rgba = img
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                    .collect::<Vec<_>>();
+                std::fs::write(
+                    std::path::PathBuf::from(dir)
+                        .join(format!("add-agy-gcp-scroll-{width}x{height}.png")),
+                    cpui_render::png::encode(img.width, img.height, &rgba),
+                )
+                .unwrap();
+            }
+            h.click(Role::Button, "取消");
+            assert!(h.app.actions.front.is_none());
+        }
+    }
+
     #[test]
     fn agy_terminal_receipt_matches_attempt_route_and_new_identity_never_old_roster_alone() {
         let model = Model::new(true);
@@ -5237,13 +5409,90 @@ mod tests {
     }
 
     #[test]
+    fn old_switch_recovery_button_refuses_same_id_changed_connection_or_local_program() {
+        use cpui_test::{Harness, Role, Setup};
+        struct Fixture {
+            actions: Actions,
+            model: Model,
+            queries: Queries,
+        }
+        impl cpui::App for Fixture {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.actions
+                    .overlays(ui, &mut self.model, &mut self.queries);
+            }
+        }
+        let model = Model::new(true);
+        let node = model
+            .nodes
+            .iter()
+            .find(|n| matches!(n.target, NodeTarget::Local))
+            .unwrap()
+            .clone();
+        let row: AccountEntry = serde_json::from_value(serde_json::json!({
+            "provider":"agy","alias":"fixture","active":false
+        }))
+        .unwrap();
+        let binding = CheckedDevice::new(&node, &model.preferences);
+        let flow = Flow::switch(&node, &row, false, &model);
+        assert!(flow.checked_recovery_target(&model).is_some());
+        let mut actions = Actions::default();
+        actions.open(flow);
+        let mut h = Harness::with(
+            Setup::new().size(1200., 780.),
+            Fixture {
+                actions,
+                model,
+                queries: Queries::default(),
+            },
+        );
+        assert!(!h.get(Role::Button, "打开恢复与体检").node.is_disabled());
+        // Change only the local CLI preference, not the node ID.
+        let prior = h.app.model.preferences.local_acct_bin.clone();
+        h.app.model.preferences.local_acct_bin = Some("/synthetic/other-acct".into());
+        h.frame();
+        assert!(h.get(Role::Button, "打开恢复与体检").node.is_disabled());
+        assert!(h.app.actions.take_repair_request().is_none());
+        h.app.model.preferences.local_acct_bin = prior;
+        // Rebind the same ID, then the same button remains unavailable.
+        let current = h
+            .app
+            .model
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node.id)
+            .unwrap();
+        current.target = NodeTarget::Ssh {
+            host: "fixture-replacement.invalid".into(),
+            user: None,
+        };
+        h.frame();
+        assert!(h.get(Role::Button, "打开恢复与体检").node.is_disabled());
+        assert!(h.app.actions.take_repair_request().is_none());
+        // A current original binding is allowed even with demo/no provider roster.
+        *h.app
+            .model
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node.id)
+            .unwrap() = node.clone();
+        h.frame();
+        h.click(Role::Button, "打开恢复与体检");
+        assert!(h
+            .app
+            .actions
+            .take_repair_request()
+            .is_some_and(|target| target == binding));
+    }
+
+    #[test]
     fn unique_resume_candidate_is_discovered_but_never_implicitly_selected() {
         let node = ManagedNode::new("test", "fixture", NodeTarget::Local);
         let account: AccountEntry = serde_json::from_value(serde_json::json!({
             "provider":"codex","scope":"desktop","alias":"target","active":false
         }))
         .unwrap();
-        let mut flow = Flow::switch(&node, &account, false);
+        let mut flow = Flow::switch(&node, &account, false, &Model::new(true));
         assert!(flow.resume_eligible());
         let plan: DesktopResumePlan = serde_json::from_value(serde_json::json!({
             "target_alias":"target",
@@ -5340,6 +5589,32 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn remote_codex_capability_errors_are_exact_pre_launch_guidance_not_arbitrary_diagnostics() {
+        use acct_transport::{redact::redact_text, TransportError};
+        for (text, expected_code, next_step) in [
+            ("The selected device's acct does not support native Codex device-code login. Update acct on that device, refresh its status, then try again; no login terminal was opened",
+             "REMOTE_CODEX_DEVICE_AUTH_UNSUPPORTED", "设备安装 → 批量更新 acct"),
+            ("Could not check the selected device's acct login capability. Check that device's connection and CLI path; no login terminal was opened",
+             "REMOTE_CODEX_DEVICE_AUTH_UNCONFIRMED", "检查设备连接和 acct 路径"),
+        ] {
+            // Match the actual locally generated transport value, including
+            // the redaction performed in commands::error_text.
+            let display = redact_text(&TransportError::invalid_target(text).to_string(), &[]);
+            let message = local_failure(&display);
+            assert!(message.contains("未打开登录终端") && message.contains(next_step));
+            assert!(message.contains("刷新设备状态后重试"));
+            let safe = safe_diagnostic(&display);
+            assert!(safe.contains(expected_code) && safe.contains(next_step));
+            let arbitrary = format!("{display} SYNTHETIC_SECRET_CANARY https://example.test/token");
+            assert!(remote_codex_capability_failure(&arbitrary).is_none());
+            let diagnostic = safe_diagnostic(&arbitrary);
+            assert!(!diagnostic.contains(expected_code));
+            assert!(!diagnostic.contains("SYNTHETIC_SECRET_CANARY"));
+            assert!(!diagnostic.contains("https://"));
+        }
+    }
+
     #[test]
     fn diagnostic_clipboard_classifies_without_upstream_secret_body() {
         let raw="PREFLIGHT_BLOCKED: The current Windows session and user AGY storage configuration do not agree or cannot be confirmed (session=credential_manager, user=enabled) SYNTHETIC_SECRET_CANARY https://example.test/token";
