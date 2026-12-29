@@ -60,14 +60,29 @@ jobs:
           mkdir -p "$RUNNER_TEMP/loginferry-rustup"
           cd "$RUNNER_TEMP/loginferry-rustup"
           base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
-          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
-          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
+          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
+          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
           hash=$(cut -d' ' -f1 rustup-init.sha256)
           [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
           printf '%s  rustup-init\n' "$hash" | sha256sum -c -
           chmod +x rustup-init
           export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
-          ./rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.1 --component clippy,rustfmt
+          # Bootstrap rustup without downloading a toolchain. Retry the exact
+          # requested toolchain once, using only the official Rust source.
+          timeout --kill-after=30s 2m ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          install_toolchain() {
+            local configured_dist="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}"
+            local configured_update="${RUSTUP_UPDATE_ROOT:-https://static.rust-lang.org/rustup}"
+            if timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER="$configured_dist" RUSTUP_UPDATE_ROOT="$configured_update" \
+              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update; then
+              return 0
+            fi
+            echo "Configured Rust distribution unavailable; retrying the same exact toolchain once from the official Rust source." >&2
+            timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup \
+              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update
+          }
+          install_toolchain 1.100.1 --component clippy --component rustfmt
+          printf 'RUSTUP_TOOLCHAIN=1.100.1\n' >> "$GITHUB_ENV"
           printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Check formatting and release scripts
@@ -110,7 +125,90 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+
+          # The Windows host runner has a dedicated non-admin synthetic user
+          # and capacity 1. Tests set their own process environment; the
+          # production file-only guard also checks this user's registry flag.
+          # Never run this temporary fixture setup under an interactive user.
+          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+          try {
+            $expectedName = "$([Environment]::MachineName)\forgejo-runner"
+            if ($identity.Name -ine $expectedName -or $null -eq $identity.User) {
+              throw 'The Windows integration-test fixture requires the dedicated local Forgejo runner account.'
+            }
+            $sid = $identity.User.Value
+          } finally {
+            $identity.Dispose()
+          }
+          $flag = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
+          $key = $null
+          $hkcu = $null
+          $restore = $false
+          $restoreProcess = $false
+          $oldProcessValue = [Environment]::GetEnvironmentVariable($flag, [EnvironmentVariableTarget]::Process)
+          try {
+            $key = [Microsoft.Win32.Registry]::Users.OpenSubKey("$sid\Environment", $true)
+            if ($null -eq $key) {
+              throw 'The dedicated runner user Environment registry key is unavailable or not writable.'
+            }
+            $hadValue = $key.GetValueNames() -icontains $flag
+            $oldValue = $null
+            if ($hadValue) {
+              if ($key.GetValueKind($flag) -ne [Microsoft.Win32.RegistryValueKind]::String) {
+                throw 'The dedicated test fixture registry value has an unsupported type.'
+              }
+              $oldValue = $key.GetValue($flag, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+              if ($oldValue -isnot [string] -or $oldValue -cnotmatch '^[01]$') {
+                throw 'The dedicated test fixture registry value has an unsupported value.'
+              }
+            }
+            $restore = $true
+            $key.SetValue($flag, '1', [Microsoft.Win32.RegistryValueKind]::String)
+            $hkcu = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+            if ($null -eq $hkcu -or
+                $hkcu.GetValueKind($flag) -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                $hkcu.GetValue($flag, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne '1') {
+              throw 'The dedicated runner current-user file-only fixture could not be verified.'
+            }
+            $restoreProcess = $true
+            [Environment]::SetEnvironmentVariable($flag, '1', [EnvironmentVariableTarget]::Process)
+            if ([Environment]::GetEnvironmentVariable($flag, [EnvironmentVariableTarget]::Process) -cne '1') {
+              throw 'The dedicated runner process file-only fixture could not be verified.'
+            }
+            cargo test --workspace --locked -- --test-threads=1
+          } finally {
+            # Restore this one non-secret value on both normal and failed runs.
+            # A hard runner/process cancellation can bypass finally; this is a
+            # dedicated synthetic test user with no real AGY credentials.
+            try {
+              if ($restore) {
+                if ($hadValue) {
+                  $key.SetValue($flag, $oldValue, [Microsoft.Win32.RegistryValueKind]::String)
+                  if ($key.GetValueKind($flag) -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                      $key.GetValue($flag, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $oldValue) {
+                    throw 'Failed to restore the dedicated runner fixture flag.'
+                  }
+                } else {
+                  $key.DeleteValue($flag, $false)
+                  if ($key.GetValueNames() -icontains $flag) {
+                    throw 'Failed to remove the dedicated runner fixture flag.'
+                  }
+                }
+              }
+            } finally {
+              try {
+                if ($restoreProcess) {
+                  [Environment]::SetEnvironmentVariable($flag, $oldProcessValue, [EnvironmentVariableTarget]::Process)
+                  if ([Environment]::GetEnvironmentVariable($flag, [EnvironmentVariableTarget]::Process) -cne $oldProcessValue) {
+                    throw 'Failed to restore the dedicated runner process fixture flag.'
+                  }
+                }
+              } finally {
+                if ($null -ne $hkcu) { $hkcu.Dispose() }
+                if ($null -ne $key) { $key.Dispose() }
+              }
+            }
+          }
 
   linux-cli:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
@@ -156,14 +254,28 @@ jobs:
           mkdir -p "$RUNNER_TEMP/loginferry-rustup"
           cd "$RUNNER_TEMP/loginferry-rustup"
           base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
-          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
-          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
+          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
+          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
           hash=$(cut -d' ' -f1 rustup-init.sha256)
           [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
           printf '%s  rustup-init\n' "$hash" | sha256sum -c -
           chmod +x rustup-init
           export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
-          ./rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --target "$TARGET"
+          # Bootstrap rustup without downloading a toolchain. Retry the exact
+          # requested toolchain once, using only the official Rust source.
+          timeout --kill-after=30s 2m ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          install_toolchain() {
+            local configured_dist="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}"
+            local configured_update="${RUSTUP_UPDATE_ROOT:-https://static.rust-lang.org/rustup}"
+            if timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER="$configured_dist" RUSTUP_UPDATE_ROOT="$configured_update" \
+              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update; then
+              return 0
+            fi
+            echo "Configured Rust distribution unavailable; retrying the same exact toolchain once from the official Rust source." >&2
+            timeout --kill-after=30s 15m env RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup \
+              "$CARGO_HOME/bin/rustup" toolchain install "$@" --profile minimal --no-self-update
+          }
+          install_toolchain "$RUSTUP_TOOLCHAIN" --target "$TARGET"
           printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build static CLI and verify its extracted binary
