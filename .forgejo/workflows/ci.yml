@@ -201,7 +201,13 @@ jobs:
             } finally {
               try {
                 if ($restoreProcess) {
-                  [Environment]::SetEnvironmentVariable($flag, $oldProcessValue, [EnvironmentVariableTarget]::Process)
+                  # PowerShell binds a plain $null string parameter to an empty
+                  # string; modern .NET treats empty and absent differently.
+                  if ($null -eq $oldProcessValue) {
+                    [Environment]::SetEnvironmentVariable($flag, [NullString]::Value, [EnvironmentVariableTarget]::Process)
+                  } else {
+                    [Environment]::SetEnvironmentVariable($flag, $oldProcessValue, [EnvironmentVariableTarget]::Process)
+                  }
                   if ([Environment]::GetEnvironmentVariable($flag, [EnvironmentVariableTarget]::Process) -cne $oldProcessValue) {
                     throw 'Failed to restore the dedicated runner process fixture flag.'
                   }
