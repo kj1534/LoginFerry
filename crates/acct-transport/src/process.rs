@@ -600,6 +600,31 @@ pub(crate) fn powershell_process(program: &str, args: &[String]) -> String {
 }
 
 pub(crate) fn powershell_launch(program: &str, args: &[String], interactive: bool) -> String {
+    if program.eq_ignore_ascii_case("acct.exe") {
+        powershell_acct_launch(None, args, interactive)
+    } else {
+        powershell_launch_binary(&powershell_single_quote(program), args, interactive)
+    }
+}
+
+/// Distinguish an unset remote acct from an explicitly configured bare
+/// executable name. Discovery and launch use the same literal/PATH resolver.
+pub(crate) fn powershell_acct_launch(
+    configured: Option<&str>,
+    args: &[String],
+    interactive: bool,
+) -> String {
+    let binary = match configured {
+        Some(program) if program.contains(['\\', '/', ':']) => powershell_single_quote(program),
+        _ => {
+            let acct_bin = configured.map_or_else(|| "$null".into(), powershell_single_quote);
+            format!("$($acctBin = {acct_bin}\n{}\nif (-not $acctPath) {{ throw 'acct.exe is unavailable' }}\n$acctPath)",crate::discovery::WINDOWS_RESOLVE)
+        }
+    };
+    powershell_launch_binary(&binary, args, interactive)
+}
+
+fn powershell_launch_binary(binary: &str, args: &[String], interactive: bool) -> String {
     // A hidden process may lose inherited console handles on Windows. Copy both pipes
     // concurrently, without letting PowerShell decode or reformat the CLI's JSON.
     let launch = if interactive {
@@ -615,11 +640,6 @@ pub(crate) fn powershell_launch(program: &str, args: &[String], interactive: boo
          $child.WaitForExit()\n\
          $stdout.Wait()\n\
          $stderr.Wait()"
-    };
-    let binary = if program.eq_ignore_ascii_case("acct.exe") {
-        format!("$($acctBin = $null\n{}\nif (-not $acctPath) {{ throw 'acct.exe is unavailable' }}\n$acctPath)",crate::discovery::WINDOWS_RESOLVE)
-    } else {
-        powershell_single_quote(program)
     };
     let arguments = args
         .iter()
@@ -769,6 +789,24 @@ pub fn executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_launch_uses_discovery_order_only_for_automatic_acct() {
+        let args = vec!["literal & argument".to_owned()];
+        for interactive in [false, true] {
+            let auto = powershell_acct_launch(None, &args, interactive);
+            assert!(auto.contains("$acctBin = $null"));
+            assert!(auto.contains(crate::discovery::WINDOWS_RESOLVE));
+            let bare = powershell_acct_launch(Some("acct.exe"), &args, interactive);
+            assert!(bare.contains("$acctBin = 'acct.exe'"));
+            assert!(bare.contains(crate::discovery::WINDOWS_RESOLVE));
+            assert!(auto.contains("Programs\\LoginFerry\\app\\acct.exe"));
+            let path = r"C:\fixture's [Local]\AccountSwitcher\bin\acct.exe";
+            let explicit = powershell_acct_launch(Some(path), &args, interactive);
+            assert!(explicit.contains(&powershell_single_quote(path)));
+            assert!(!explicit.contains(crate::discovery::WINDOWS_RESOLVE));
+        }
+    }
+
     #[test]
     fn private_local_trace_uses_verified_handle_and_exact_cleanup() {
         let trace = SshKeyTrace::new().unwrap();

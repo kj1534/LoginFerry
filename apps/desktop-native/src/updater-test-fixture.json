@@ -1,0 +1,11 @@
+{
+  "manifest": {
+    "schema_version": 1,
+    "version": "0.4.1",
+    "windows_x86_64": {
+      "signature": "untrusted comment: signature from rsign secret key\nRUQtzLYW3li2dgj6RTBieAfkcr232NmMjTPYJ+IBK0LbqVqezy9OJw6k4La3zPkiC8iZCA7ULIxVn0QGYoBvIxEkD5OlPmg0kgs=\ntrusted comment: version:0.4.1\tfile:LoginFerry_0.4.1_x64-setup.exe\nPX4KGb7aTJNXFunXijn9y9nLU77QueqjEdStSNbPmEZtp/NP4lXNGj4AeNbOZhzqBEWoYVOyLF7BDVh2tESuBg==\n",
+      "url": "https://github.com/example/project/releases/download/v0.4.1/LoginFerry_0.4.1_x64-setup.exe"
+    }
+  },
+  "public": "untrusted comment: minisign public key: 76B658DE16B6CC2D\nRWQtzLYW3li2dkH2V6G4ek1IIOtmRUaEkvN9xwCvmbMjRaBg6HQAsaNV\n"
+}

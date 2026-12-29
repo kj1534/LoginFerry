@@ -293,7 +293,7 @@ impl DesktopApp {
                     ui.text(format_args!("当前版本  {}", env!("CARGO_PKG_VERSION")))
                         .font_bold();
                     if !self.updater.enabled() {
-                        ui.text("此安装包未配置签名更新，或当前不是受支持的安装包类型。")
+                        ui.text("当前程序未启用签名更新。请从正式发布页安装 LoginFerry。")
                             .muted();
                     }
                     let working = self.update_job.is_some();
@@ -331,7 +331,7 @@ impl DesktopApp {
                             ui.text(format_args!("v{version} 下载完成，签名已校验。"))
                                 .font_bold();
                             ui.text(
-                                "安装将退出当前程序，安装器会尝试重新打开应用。请先完成设备操作。",
+                                "请先完成设备操作。安装时 LoginFerry 会退出；安装器将显示进度和结果，完成后请手动重新打开。",
                             )
                             .muted();
                             if ui
@@ -357,7 +357,7 @@ impl DesktopApp {
                             ui.progress(None);
                         }
                         UpdateState::Launched => {
-                            ui.text("已启动安装程序，正在退出 LoginFerry。");
+                            ui.text("已启动安装程序，正在退出 LoginFerry。请以安装器显示的结果为准。");
                         }
                         UpdateState::Error { message } => {
                             ui.text(message).muted();

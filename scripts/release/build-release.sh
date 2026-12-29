@@ -99,7 +99,7 @@ sha256_of() {
     fi
 }
 
-unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+unset LOGIN_FERRY_UPDATE_SECRET_KEY_FILE LOGIN_FERRY_UPDATE_SECRET_KEY_PASSWORD
 version=$(workspace_version)
 [ -n "$tag" ] || tag="v$version"
 tag=$(validate_tag "$tag")

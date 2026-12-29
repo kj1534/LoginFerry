@@ -513,25 +513,33 @@ fn sibling_acct() -> Option<PathBuf> {
     process::executable(&candidate).then(|| std::path::absolute(&candidate).unwrap_or(candidate))
 }
 
-/// Resolve the per-user `acct` installed by the desktop app or by the release installer:
-/// `%LOCALAPPDATA%\AccountSwitcher` on Windows and `~/.local/bin/acct` on Unix.
+/// The Windows standalone CLI installer still writes AccountSwitcher/bin.
+/// Fresh LoginFerry desktop installs carry their own companion CLI in app.
+#[cfg(windows)]
+fn installed_windows_acct(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("AccountSwitcher").join("bin").join("acct.exe"),
+        root.join("Programs")
+            .join("LoginFerry")
+            .join("app")
+            .join("acct.exe"),
+    ]
+    .into_iter()
+    .filter(|path| acct_path_guard::checked_metadata(path, None).is_ok())
+    .find(|candidate| process::executable(candidate))
+    .map(|candidate| std::path::absolute(&candidate).unwrap_or(candidate))
+}
+
+#[cfg(windows)]
 fn installed_acct() -> Option<PathBuf> {
-    // `bin` is where release installs land; the flat path is the older layout.
-    let windows_root = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let local_bin = env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/acct"));
-    windows_root
-        .into_iter()
-        .flat_map(|root| {
-            let root = root.join("AccountSwitcher");
-            [
-                root.join("bin").join(acct_program_name()),
-                root.join(acct_program_name()),
-            ]
-        })
-        .chain(local_bin)
-        .filter(|path| acct_path_guard::checked_metadata(path, None).is_ok())
-        .find(|candidate| process::executable(candidate))
-        .map(|candidate| std::path::absolute(&candidate).unwrap_or(candidate))
+    installed_windows_acct(&PathBuf::from(env::var_os("LOCALAPPDATA")?))
+}
+
+#[cfg(not(windows))]
+fn installed_acct() -> Option<PathBuf> {
+    let candidate = PathBuf::from(env::var_os("HOME")?).join(".local/bin/acct");
+    acct_path_guard::checked_metadata(&candidate, None).ok()?;
+    process::executable(&candidate).then(|| std::path::absolute(&candidate).unwrap_or(candidate))
 }
 
 /// Resolve exactly the file at `path`, without a sibling, `PATH` or per-user fallback.
@@ -568,8 +576,9 @@ impl LocalTransport {
         Self { acct_bin }
     }
 
-    /// Resolution order: request path, configured path, the directory of this executable,
-    /// `PATH`, then the per-user desktop install.
+    /// Resolution order: request path, configured path, the directory of this executable.
+    /// Windows then prefers the per-user standalone CLI, new desktop companion, and PATH;
+    /// Unix retains PATH before the per-user ~/.local/bin/acct.
     ///
     /// An explicitly configured path is authoritative: when it is missing or not executable the
     /// call fails instead of silently running a different `acct` than the user asked for.
@@ -586,10 +595,13 @@ impl LocalTransport {
                 ))
             });
         }
-        sibling_acct()
-            .or_else(|| process::find_in_path(acct_program_name()))
-            .or_else(installed_acct)
-            .ok_or_else(|| TransportError::invalid_target("could not locate the acct executable"))
+        let path = || process::find_in_path(acct_program_name());
+        let found = if cfg!(windows) {
+            sibling_acct().or_else(installed_acct).or_else(path)
+        } else {
+            sibling_acct().or_else(path).or_else(installed_acct)
+        };
+        found.ok_or_else(|| TransportError::invalid_target("could not locate the acct executable"))
     }
 
     fn run(&self, request: &ExecRequest) -> Result<ExecOutput, TransportError> {
@@ -896,7 +908,18 @@ impl SshTransport {
             args.extend([OsString::from("-l"), OsString::from(user.as_str())]);
         }
         args.extend([OsString::from("--"), OsString::from(host.as_str())]);
-        args.push(OsString::from(remote_command(bin, &remote_args, os_hint)));
+        let command = if windows_shell(os_hint) {
+            let configured = request.acct_bin.as_ref().map(|_| bin);
+            let command = windows_remote_launch_selected(configured, &remote_args, false);
+            if via_wsl(os_hint) {
+                windows_via_wsl(&command)
+            } else {
+                command
+            }
+        } else {
+            remote_command(bin, &remote_args, os_hint)
+        };
+        args.push(OsString::from(command));
         Ok(args)
     }
 
@@ -1159,7 +1182,21 @@ pub fn windows_remote_command(acct_bin: &str, args: &[String]) -> String {
 }
 
 fn windows_remote_launch(acct_bin: &str, args: &[String], interactive: bool) -> String {
-    let mut script = process::powershell_launch(acct_bin, args, interactive);
+    // Public string-only command helper retains the existing default-name
+    // contract. Managed request/terminal paths use the explicit selection API.
+    windows_remote_launch_selected(
+        (!acct_bin.eq_ignore_ascii_case("acct.exe")).then_some(acct_bin),
+        args,
+        interactive,
+    )
+}
+
+fn windows_remote_launch_selected(
+    configured: Option<&str>,
+    args: &[String],
+    interactive: bool,
+) -> String {
+    let mut script = process::powershell_acct_launch(configured, args, interactive);
     let mode = if interactive {
         "-NoExit"
     } else {
@@ -1534,6 +1571,36 @@ mod tests {
     }
 
     #[test]
+    fn windows_ssh_distinguishes_unset_and_explicit_bare_acct() {
+        use base64::Engine as _;
+        let target = ssh_target("fixture", None);
+        let payload = |path: Option<&Path>| {
+            let request = ExecRequest::new(["status"]).with_acct_bin(path.map(Path::to_path_buf));
+            let args = SshTransport::arguments(&target, Some("windows"), &request).unwrap();
+            let command = args.last().unwrap().to_str().unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(command.rsplit(' ').next().unwrap())
+                .unwrap();
+            let (units, remainder) = bytes.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            String::from_utf16(
+                &units
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let auto = payload(None);
+        let explicit = payload(Some(Path::new("acct.exe")));
+        assert!(auto.contains("$acctBin = $null"));
+        assert!(explicit.contains("$acctBin = 'acct.exe'"));
+        assert!(auto.contains(discovery::WINDOWS_RESOLVE));
+        assert!(explicit.contains(discovery::WINDOWS_RESOLVE));
+    }
+
+    #[test]
     fn windows_ssh_commands_hide_arguments_inside_an_encoded_payload() {
         let command = remote_command(
             r"C:\Program Files\acct\acct.exe",
@@ -1629,6 +1696,35 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_installed_acct_prefers_standalone_then_new_desktop_and_never_old_flat() {
+        let temp = tempfile::tempdir().unwrap();
+        let standalone = temp.path().join(r"AccountSwitcher\bin\acct.exe");
+        let desktop = temp.path().join(r"Programs\LoginFerry\app\acct.exe");
+        let legacy = temp.path().join(r"AccountSwitcher\acct.exe");
+        for file in [&standalone, &desktop, &legacy] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture only").unwrap();
+        }
+        assert_eq!(
+            installed_windows_acct(temp.path()).as_deref(),
+            Some(standalone.as_path())
+        );
+        let configured = LocalTransport::new(Some(desktop.clone()));
+        assert_eq!(configured.resolve(None).unwrap(), desktop);
+        assert_eq!(configured.resolve(Some(&standalone)).unwrap(), standalone);
+        fs::remove_file(&standalone).unwrap();
+        assert_eq!(
+            installed_windows_acct(temp.path()).as_deref(),
+            Some(desktop.as_path())
+        );
+        assert!(LocalTransport::new(Some(standalone)).resolve(None).is_err());
+        fs::remove_file(&desktop).unwrap();
+        assert!(installed_windows_acct(temp.path()).is_none());
+        assert!(configured.resolve(None).is_err());
     }
 
     #[test]

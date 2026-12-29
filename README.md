@@ -6,7 +6,7 @@
 
 ## 安装与使用
 
-从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载安装包，按[安装与更新](docs/install-and-update.md)核对摘要。Windows 安装器和系统应用列表仍显示原名 `AccountSwitcher`，用于沿用旧版安装位置和用户数据。从 0.2.0 升级需要手动运行一次同类型安装包。0.4.1 候选安装包附带同版 `acct.exe` 与 Windows 静默计划任务辅助程序 `acct-scheduled.exe`；系统搜索路径或偏好中另行指定的 CLI 需要单独核对两者版本。Linux x86_64 与 ARM64 仍提供静态 musl 命令行包。
+从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载已发布的安装包，按[安装与更新](docs/install-and-update.md)核对摘要。0.4.1 候选采用新的 Windows x64 LoginFerry 安装包，按用户独立安装，不沿用旧 AccountSwitcher 安装身份或更新链路。原账号数据与偏好目录保留；旧桌面程序须自行退出。桌面安装包附带同版 `acct.exe` 和 Windows 静默计划任务辅助程序 `acct-scheduled.exe`；手动指定的 CLI 及远端程序须分别核对版本。Linux x86_64 与 ARM64 仍提供静态 musl 命令行包。
 
 | 想做的事 | 从这里开始 |
 | --- | --- |
@@ -38,11 +38,11 @@ acct --json quota codex --direct --scope desktop --account personal
 cargo --config build.incremental=false fmt --all -- --check
 cargo --config build.incremental=false clippy --workspace --all-targets --locked -- -D warnings
 cargo --config build.incremental=false test --workspace --locked -- --test-threads=1
-node --test scripts/cospan/agy-bin.test.mjs scripts/release/sign-updates.test.mjs scripts/release/collect-licenses.test.mjs
+node --test scripts/cospan/agy-bin.test.mjs scripts/release/collect-licenses.test.mjs
 cargo fmt --manifest-path apps/desktop-native/Cargo.toml -- --check
 cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
 cargo build --manifest-path apps/desktop-native/Cargo.toml --locked --release
 cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
 ```
 
-桌面端使用 CPUI 原生 Rust 界面及 Windows 构建环境，不需要 WebView2 或浏览器测试环境。离屏界面测试使用合成设备和账号；可用 `--demo` 运行独立演示，演示不会访问真实凭据或管理设备。与正式程序并行演示时，请使用异名的演示可执行文件副本；升级前须退出所有旧版桌面程序，不要同时运行旧 Tauri 与原生桌面程序。[发布构建](docs/install-and-update.md#构建与发布)说明跨架构 CLI、测试安装包、正式签名、Forgejo CI 与 GitHub 发布的区别。项目代码遵循 [MIT 许可](LICENSE)。随包分发的依赖请查阅[第三方许可通知](docs/install-and-update.md#许可与第三方通知)。
+桌面端使用 CPUI 0.4.3 原生 Rust 界面及 Windows 构建环境，不需要浏览器运行时。离屏界面测试使用合成设备和账号；可用 `--demo` 运行独立演示，演示不会访问真实凭据或管理设备。与正式程序并行演示时，请使用异名的演示可执行文件副本；安装和更新前退出旧桌面程序，不并用同一数据目录的多个实例。[发布构建](docs/install-and-update.md#构建与发布)说明跨架构 CLI、测试安装包、正式签名、Forgejo CI 与 GitHub 发布的区别。项目代码遵循 [MIT 许可](LICENSE)。随包分发的依赖请查阅[第三方许可通知](docs/install-and-update.md#许可与第三方通知)。

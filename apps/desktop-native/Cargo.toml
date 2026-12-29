@@ -60,4 +60,4 @@ strip = true
 cpui-desktop = { path = "vendor/cpui-desktop" }
 
 [target.'cfg(windows)'.build-dependencies]
-tauri-winres = "=0.3.7"
+embed-resource = "=3.0.12"

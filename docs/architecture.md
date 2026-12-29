@@ -157,11 +157,11 @@ Magpie 从设备配置读取网关和密钥，对归一化地址去重，再请�
 
 ### 原生桌面状态与宿主
 
-Windows 桌面位于 `apps/desktop-native`，固定 CPUI 0.4.3，由原生控件和 CPU 渲染实现；此前的 Tauri/React 界面不再是应用运行时。普通 Rust 服务层保留 `acct-protocol` / `acct-transport` 调用边界，不直接依赖 `acct-core` 或读取提供方登录凭据。同步服务在后台线程运行；以每个设备的操作许可及全局安装排他许可管理并发，回执按完整连接、供应商、账号和已验证的身份重新核对。
+Windows 桌面位于 `apps/desktop-native`，固定 CPUI 0.4.3，由原生控件和 CPU 渲染实现；不依赖浏览器运行时。普通 Rust 服务层保留 `acct-protocol` / `acct-transport` 调用边界，不直接依赖 `acct-core` 或读取提供方登录凭据。同步服务在后台线程运行；以每个设备的操作许可及全局安装排他许可管理并发，回执按完整连接、供应商、账号和已验证的身份重新核对。
 
-生产桌面数据和持久化文件仍沿用原 Windows 用户路径。原生额度历史仅保存经过确认身份的时间、数值和摘要；没有可信身份的结果不持久化。旧 WebView 本地缓存不直接读取，新应用首次可重新查额；刷新失败时保留旧读数为未确认状态，而不是可操作的新名单。
+生产桌面数据和持久化文件继续使用原 Windows 用户路径，默认数据根为 `%LOCALAPPDATA%\AccountSwitcher`，桌面偏好位于其 `desktop` 子目录；数据位置与安装产品名和程序目录相互独立。原生额度历史仅保存经过确认身份的时间、数值和摘要；没有可信身份的结果不持久化。旧版界面缓存不直接读取，新应用首次可重新查额；刷新失败时保留旧读数为未确认状态，而不是可操作的新名单。
 
-`cpui-desktop` 提供托盘及单实例。固定版本附带上游 #671 Windows 管道安全回移，并在正式模式中保留旧 Tauri 单实例的同会话 mutex 兼容；未具备该机制的历史旧版、不同完整性/会话尚需实机核验，升级前必须退出旧桌面程序。隔离 `--demo` 仅使用合成节点，异名副本可用于与正式程序并行演示。
+`cpui-desktop` 提供托盘及单实例。固定版本附带上游 #671 Windows 管道安全回移；访问可能仍在被旧桌面程序使用的数据目录前须确认旧实例已退出。旧实例检测是防止并发使用账号数据的安全措施，不表示支持旧安装器升级。隔离 `--demo` 仅使用合成节点，异名副本可用于与正式程序并行演示。
 
 ## 6. 发布打包与安装
 
@@ -169,8 +169,8 @@ Windows 桌面位于 `apps/desktop-native`，固定 CPUI 0.4.3，由原生控件
 
 1. 在 x86_64 与 aarch64 Linux 分别执行 `bash scripts/release/build-release.sh --out-dir <目录>`。默认采用当前架构的 `*-unknown-linux-musl` 目标。脚本检查 ELF 无 `INTERP` 与 `NEEDED`，在本机架构上运行 `acct --version`，生成含根级 `acct` 和四份许可材料的归档、同名 `.info` 和 SHA-256 清单。`.info` 记录版本与归档摘要，供 Windows 打包核对。
 2. 在 Windows 执行 `pwsh -File scripts/release/build-release.ps1 -OutDir <目录>`。也可传 `-WslDistro` 或 `-SshLinuxHosts` 取得 Linux 归档。远端仓库默认位于 `$HOME/AccountSwitcher`，可用 `-SshRepoPath` 指定。仅构建 CLI 时使用 `-SkipDesktop`。
-3. 脚本核对工作区版本、Windows CLI 和静默任务辅助程序的版本、桌面版本与 Linux 包摘要，动态生成仅供 Windows 安装器打包的资源表（沿用旧安装模板，应用本体不使用 Tauri/WebView2）。桌面同目录包含 `acct.exe`、`acct-scheduled.exe`，`licenses/` 附项目及依赖许可和清单。Windows ZIP 同时含这两个同版可执行文件；`offline/<版本>/` 包含归档及对应摘要。构建缓存可用 `CARGO_TARGET_DIR`、`ACCT_DESKTOP_TARGET_DIR` 分别设置。
-4. 最终输出目录的 `SHA256SUMS.txt` 覆盖归档及安装器。摘要校验用于发现文件损坏，不能代替签名。本地脚本仅传 `-Publish` 或 `--publish` 才会上传，仓库由命令参数或 `ACCT_RELEASE_REPO` 指定。正式桌面版还需两个 Linux 架构的归档、固定 HTTPS 地址和验签公钥。独立签名步骤检查构建摘要，生成签名和更新清单。正式发布走默认分支 CI：先建立待核验草稿，确认标签、构建来源、签名、资产及升级验收后再公开。手动脚本的发布选项会直接上传并公开，不用于候选验收。配置见[安装与更新](install-and-update.md)。
+3. 脚本核对工作区版本、Windows CLI 和静默任务辅助程序的版本、桌面版本与 Linux 包摘要。Windows x64 采用固定官方 NSIS 3.13 直接生成 LoginFerry 的独立用户安装包 `LoginFerry_<版本>_x64-setup.exe`。程序位于 `%LOCALAPPDATA%\Programs\LoginFerry\app`，同目录包含 `account-switcher-desktop.exe`、`acct.exe`、`acct-scheduled.exe`，`licenses/` 附项目及依赖许可和清单。Windows ZIP 同时含两个同版 CLI 文件；`offline/<版本>/` 包含归档及对应摘要。新链路在同卷 `app.next` 暂存完整目录，经核对后将旧 `app` 转至 `app.previous`，再切换新 `app`；失败尝试恢复原目录，若无法确认回滚则保留现存文件并提示人工核对。安装器不终止进程。固定实际程序路径不随应用版本变化；同版覆盖和降级不允许。`version.txt` 保存实际安装版本。构建缓存可用 `CARGO_TARGET_DIR`、`ACCT_DESKTOP_TARGET_DIR` 分别设置。
+4. 最终输出目录的 `SHA256SUMS.txt` 覆盖归档及安装器。摘要校验用于发现文件损坏，不能代替签名。正式桌面版还需两个 Linux 架构的归档、固定 HTTPS 更新源 `LOGIN_FERRY_UPDATE_ENDPOINT` 和标准两行 Minisign 公钥文本 `LOGIN_FERRY_UPDATE_PUBLIC_KEY`。独立受信签名工具生成含安装包签名的 `loginferry-update.json`，不生成单独的 `.sig`。更新清单使用 schema 1，包含版本和 `windows_x86_64: {url, signature}`，签名为原始四行 Minisign 格式，其可信注释为 `version:<v>\tfile:<name>`（其中 `\t` 表示制表符）。新安装目录中的 `update-config.json` 按 `{schema_version:1,version,endpoint,public_key}` 保存版本及公开配置，并与构建时固定的公钥、更新地址核对；只有 `install-kind.txt` 标记为 `loginferry-nsis-v1` 的新安装渠道使用本链路，更新以 `/LFUPDATE` 启动可见安装流程，用户完成后手动重开应用。普通 CI 只构建和验证未签名候选制品，不接收签名或发布秘密。确认标签、构建来源、签名、资产及新链路升级验收后才公开发布草稿。配置见[安装与更新](install-and-update.md)。
 
 ### 设备纳管与安装
 

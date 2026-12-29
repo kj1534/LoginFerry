@@ -1,5 +1,7 @@
 # LoginFerry（号渡）0.3.0
 
+本页保留 0.3.0 发布时的功能与安装说明。0.4.1 候选已另行设计独立安装与更新链路；下文旧版安装、原位升级方式仅适用于历史发行版，当前说明见[安装与更新](install-and-update.md)。
+
 ## 从旧版本升级
 
 AccountSwitcher 从这一版起更名为 LoginFerry（号渡）。[发布页](https://github.com/kj1534/LoginFerry/releases)上的 Windows 安装包、系统应用列表和数据目录继续使用 `AccountSwitcher`，命令仍为 `acct`。

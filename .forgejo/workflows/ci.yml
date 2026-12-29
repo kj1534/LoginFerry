@@ -91,7 +91,7 @@ jobs:
           rustc --version | grep -Eq '^rustc 1\.100\.1 '
           cargo fmt --all -- --check
           cargo fmt --manifest-path apps/desktop-native/Cargo.toml -- --check
-          node --test scripts/cospan/agy-bin.test.mjs scripts/release/sign-updates.test.mjs scripts/release/collect-licenses.test.mjs
+          node --test scripts/cospan/agy-bin.test.mjs scripts/release/collect-licenses.test.mjs
       - name: Strict workspace lint and tests
         run: |
           set -euo pipefail
@@ -101,6 +101,20 @@ jobs:
           # A dedicated subreaper remains the parent of cargo for the entire
           # suite, and passes through the real test exit code.
           tini -s -- cargo test --workspace --locked -- --test-threads=1
+      - name: Fetch pinned official NSIS build tool
+        run: |
+          set -euo pipefail
+          mkdir -p dist/nsis-toolchain
+          cd dist/nsis-toolchain
+          curl -fL --retry 1 --retry-delay 2 --retry-max-time 120 --connect-timeout 10 --max-time 90 --proto '=https' --proto-redir '=https' \
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -o nsis-3.13.zip
+          printf '%s  nsis-3.13.zip\n' ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8 | sha256sum -c -
+      - uses: https://data.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
+        with:
+          name: nsis-toolchain-3.13
+          path: dist/nsis-toolchain/nsis-3.13.zip
+          if-no-files-found: error
+          retention-days: 5
 
   validate-windows:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
@@ -347,13 +361,16 @@ jobs:
         with:
           name: linux-aarch64-unknown-linux-musl
           path: dist/linux-arm64
+      - uses: https://data.forgejo.org/actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a
+        with:
+          name: nsis-toolchain-3.13
+          path: dist/nsis-toolchain
       - name: Verify exact build identity and intake
         id: version
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $config = Get-Content -Raw apps/desktop-native/installer/tauri.conf.json | ConvertFrom-Json
-          $version = $config.version
+          $version = [regex]::Match((Get-Content -Raw apps/desktop-native/Cargo.toml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A stable release version is required' }
           foreach ($manifest in @('Cargo.toml', 'apps/desktop-native/Cargo.toml')) {
             if ([regex]::Match((Get-Content -Raw $manifest), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value -ne $version) { throw "Version mismatch: $manifest" }
@@ -390,24 +407,27 @@ jobs:
           }
           if ($licenses[0] -ne $licenses[1]) { throw 'Linux notice mismatch' }
           Copy-Item -LiteralPath dist/linux-x64/Rust-Linux-LICENSE.html -Destination dist/artifacts
-      - name: Install pinned packaging tools
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          npm --prefix scripts/release ci
       - name: Native desktop and rendering tests
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          # Verify the native application dependency graph before rendering tests.
+          $runtime = @(cargo tree --manifest-path apps/desktop-native/Cargo.toml --locked --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          if ($runtime -match '^(tauri(?:-|\s)|wry\s|webview2(?:-|\s))') { throw 'Unexpected web runtime or resource framework dependency' }
           cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
           cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
-      - name: Build test installers without updater
-        env:
-          TAURI_CLI_VERBOSITY: "1"
+      - name: Test isolated native installer lifecycle
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ./scripts/release/build-release.ps1 -OutDir dist/artifacts -DiagnoseMsiLink
+          $null = Get-Command 7z.exe -ErrorAction Stop
+          pwsh -NoProfile -File scripts/release/test-nsis-install.ps1 -NsisArchive dist/nsis-toolchain/nsis-3.13.zip
+      - name: Build unsigned native installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $null = Get-Command 7z.exe -ErrorAction Stop
+          ./scripts/release/build-release.ps1 -OutDir dist/artifacts -NsisArchive dist/nsis-toolchain/nsis-3.13.zip
       - name: Verify unsigned package assets and checksums
         run: |
           $ErrorActionPreference = 'Stop'
@@ -418,9 +438,8 @@ jobs:
             'acct-x86_64-unknown-linux-musl.tar.gz',
             'acct-aarch64-unknown-linux-musl.tar.gz',
             'acct-x86_64-pc-windows-msvc.zip',
-            "AccountSwitcher_${version}_x64-setup.exe",
-            "AccountSwitcher_${version}_x64_zh-CN.msi",
-            'AccountSwitcher-LICENSE.txt',
+            "LoginFerry_${version}_x64-setup.exe",
+            'LoginFerry-LICENSE.txt',
             'Rust-Linux-LICENSE.html',
             'Rust-Windows-LICENSE.html',
             'THIRD-PARTY-NOTICES.txt',
@@ -436,18 +455,27 @@ jobs:
             $file = Get-Item -LiteralPath (Join-Path $root $name)
             if ($file.Length -le 0 -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest[$name]) { throw "Invalid package $name" }
           }
-          if (Get-ChildItem -LiteralPath $root -File | Where-Object { $_.Name -eq 'latest.json' -or $_.Extension -eq '.sig' -or $_.Name -eq 'update-config.json' }) {
-            throw 'Unsigned test pipeline unexpectedly generated update assets'
+          $linuxInfo = @('acct-x86_64-unknown-linux-musl.tar.gz.info', 'acct-aarch64-unknown-linux-musl.tar.gz.info')
+          $allowed = @($expected) + @('SHA256SUMS.txt') + $linuxInfo
+          $entries = @(Get-ChildItem -LiteralPath $root -Force)
+          if ($entries | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) { throw 'Unexpected non-regular artifact entry' }
+          if (Compare-Object ($allowed | Sort-Object) (@($entries.Name) | Sort-Object) -CaseSensitive) { throw 'Unexpected artifact directory contents' }
+          foreach ($info in $linuxInfo) {
+            $archive = $info.Substring(0, $info.Length - 5)
+            $actualInfo = (Get-Content -Raw -LiteralPath (Join-Path $root $info)).Trim()
+            if ($actualInfo -cne "$version $($manifest[$archive])") { throw "Linux archive metadata mismatch: $info" }
           }
       - uses: https://data.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
         with:
-          name: test-installers-no-updater
+          name: test-installer-no-updater
           path: |
-            dist/artifacts/*.tar.gz
-            dist/artifacts/*.zip
-            dist/artifacts/*.msi
-            dist/artifacts/*-setup.exe
-            dist/artifacts/AccountSwitcher-LICENSE.txt
+            dist/artifacts/acct-x86_64-unknown-linux-musl.tar.gz
+            dist/artifacts/acct-x86_64-unknown-linux-musl.tar.gz.info
+            dist/artifacts/acct-aarch64-unknown-linux-musl.tar.gz
+            dist/artifacts/acct-aarch64-unknown-linux-musl.tar.gz.info
+            dist/artifacts/acct-x86_64-pc-windows-msvc.zip
+            dist/artifacts/LoginFerry_${{ steps.version.outputs.version }}_x64-setup.exe
+            dist/artifacts/LoginFerry-LICENSE.txt
             dist/artifacts/Rust-Linux-LICENSE.html
             dist/artifacts/Rust-Windows-LICENSE.html
             dist/artifacts/THIRD-PARTY-NOTICES.txt

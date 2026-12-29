@@ -1,6 +1,6 @@
 //! Native local quota history: only opaque identity digests, numeric windows,
 //! and the last confirmed available reset count; never persist free-form details.
-//! No credentials, provider replies, account labels, raw endpoints or WebView profile.
+//! No credentials, provider replies, account labels, raw endpoints.
 use acct_protocol::{
     AccountEntry, AccountProvider, AccountScope, AccountsData, AgyQuotaBuckets, AgyQuotaEntry,
     AgyQuotaSource, CodexQuotaEntry, CodexQuotaSource, CodexQuotaWindows, QuotaData, QuotaWindow,

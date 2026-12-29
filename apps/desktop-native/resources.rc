@@ -1,0 +1,30 @@
+// Native Windows resources; version definitions are supplied by build.rs.
+#pragma code_page(65001)
+
+32512 ICON "icons/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION LF_MAJOR, LF_MINOR, LF_PATCH, 0
+PRODUCTVERSION LF_MAJOR, LF_MINOR, LF_PATCH, 0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0
+FILEOS 0x40004L
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "000004b0"
+        BEGIN
+            VALUE "FileDescription", "LoginFerry"
+            VALUE "FileVersion", LF_VERSION
+            VALUE "ProductName", "LoginFerry"
+            VALUE "ProductVersion", LF_VERSION
+            VALUE "OriginalFilename", "account-switcher-desktop.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0, 0x04b0
+    END
+END

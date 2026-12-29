@@ -60,15 +60,16 @@ pub(crate) const WINDOWS_RESOLVE: &str = r#"
 $acctPath = $null
 if ($null -ne $acctBin) {
     if ($acctBin -and (Test-Path -LiteralPath $acctBin -PathType Leaf)) {
-        $acctPath = $acctBin
+        $acctPath = (Get-Item -LiteralPath $acctBin -ErrorAction SilentlyContinue).FullName
     } elseif ($acctBin -and $acctBin -notmatch '[\\/:]') {
         $acct = Get-Command -Name ([WildcardPattern]::Escape($acctBin)) -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($acct) { $acctPath = $acct.Source }
     }
 } else {
-    # The release installer lands under LOCALAPPDATA, so that copy wins over a stale one on PATH.
+    # The standalone CLI install remains authoritative for unmanaged auto-discovery.
+    # A fresh desktop install also carries acct; both per-user paths precede PATH.
     if ($env:LOCALAPPDATA) {
-        foreach ($relative in 'AccountSwitcher\bin\acct.exe', 'AccountSwitcher\acct.exe') {
+        foreach ($relative in 'AccountSwitcher\bin\acct.exe', 'Programs\LoginFerry\app\acct.exe') {
             $installed = Join-Path $env:LOCALAPPDATA $relative
             if (Test-Path -LiteralPath $installed -PathType Leaf) { $acctPath = $installed; break }
         }
@@ -1214,6 +1215,62 @@ Host = literal
         node.acct_bin = Some("/mnt/d/Apps/acct.exe".into());
         assert!(!probe_node(&transport, &node, None).ok);
         assert_eq!(transport.scripts().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolver_prefers_standalone_then_new_desktop_then_path() {
+        let temp = tempfile::tempdir().unwrap();
+        // This is a synthetic per-child profile and PATH; only the resolver
+        // script runs, never the fixture binaries or any provider.
+        let root = temp.path().join("fixture's [Local]");
+        let standalone = root.join(r"AccountSwitcher\bin\acct.exe");
+        let desktop = root.join(r"Programs\LoginFerry\app\acct.exe");
+        let legacy = root.join(r"AccountSwitcher\acct.exe");
+        let path_dir = temp.path().join("path fixture");
+        let path_acct = path_dir.join("acct.exe");
+        for file in [&standalone, &desktop, &legacy, &path_acct] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture only").unwrap();
+        }
+        let resolve = |explicit: Option<&Path>| {
+            let value = explicit.map_or_else(
+                || "$null".into(),
+                |path| process::powershell_single_quote(path.to_str().unwrap()),
+            );
+            let script = format!(
+                "$acctBin = {value}\n{WINDOWS_RESOLVE}\n[Console]::WriteLine([string]$acctPath)"
+            );
+            let mut command = process::hidden_command(process::powershell_program());
+            command
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &process::powershell_encode(&script),
+                ])
+                .current_dir(temp.path())
+                .env("LOCALAPPDATA", &root)
+                .env("PATH", &path_dir);
+            let output = process::run(command, PROBE_TIMEOUT_SECS).unwrap();
+            assert!(output.success(), "synthetic PowerShell resolver failed");
+            output.stdout_text().trim().to_owned()
+        };
+        assert_eq!(resolve(None), standalone.to_str().unwrap());
+        assert_eq!(
+            resolve(Some(Path::new("acct.exe"))),
+            path_acct.to_str().unwrap()
+        );
+        assert_eq!(resolve(Some(&desktop)), desktop.to_str().unwrap());
+        assert_eq!(resolve(Some(&standalone)), standalone.to_str().unwrap());
+        fs::remove_file(&standalone).unwrap();
+        assert_eq!(resolve(None), desktop.to_str().unwrap());
+        assert_eq!(resolve(Some(&standalone)), "");
+        fs::remove_file(&desktop).unwrap();
+        assert_eq!(resolve(None), path_acct.to_str().unwrap());
+        fs::remove_file(&path_acct).unwrap();
+        assert_eq!(resolve(None), ""); // obsolete flat desktop file never selected
     }
 
     #[cfg(windows)]

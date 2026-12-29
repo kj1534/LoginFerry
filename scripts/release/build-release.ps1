@@ -1,27 +1,24 @@
 <#
 .SYNOPSIS
-Build the Windows and Linux `acct` release artifacts and optionally publish them.
+Build Windows and Linux LoginFerry release artifacts for separate signing and publication.
 
 .DESCRIPTION
 Produces, in -OutDir:
   acct-<arch>-pc-windows-msvc.zip     the `acct.exe` CLI
-  *.msi / *-setup.exe                 native CPUI desktop installers (unless -SkipDesktop)
+  LoginFerry_<version>_x64-setup.exe   native CPUI desktop installer (unless -SkipDesktop)
   acct-<arch>-unknown-linux-musl.tar.gz
                                       Linux archives, built inside WSL and/or over SSH
   SHA256SUMS.txt                      lowercase SHA-256 of every artifact above
 
-Use -PrepareUpdates for a release build. Supply TAURI_SIGNING_PUBLIC_KEY and
-TAURI_UPDATER_ENDPOINT. Run sign-updates.mjs separately with the private signing credentials.
-Without -PrepareUpdates the installer cannot check for or install updates.
-Nothing is uploaded unless -Publish is set, and -DryRun prints the whole plan without
-building, packaging or uploading anything. The release repository is never hardcoded: pass
--Repo owner/repo or set ACCT_RELEASE_REPO.
-
+Use -PrepareUpdates with the fixed LOGIN_FERRY_UPDATE_ENDPOINT and
+LOGIN_FERRY_UPDATE_PUBLIC_KEY (raw standard Minisign two-line public key text).
+This script never signs or uploads. A separate trusted signer and publication
+step verifies the finished products. -DryRun builds and changes nothing.
 .EXAMPLE
 scripts/release/build-release.ps1 -DryRun
 
 .EXAMPLE
-scripts/release/build-release.ps1 -PrepareUpdates -OutDir dist/artifacts -Repo owner/repo
+scripts/release/build-release.ps1 -PrepareUpdates -OutDir dist/artifacts -Repo kj1534/LoginFerry
 #>
 [CmdletBinding()]
 param(
@@ -31,15 +28,18 @@ param(
     [string]$WslDistro,
     [string[]]$SshLinuxHosts = @(),
     [string]$SshRepoPath,
+    [string]$NsisArchive,
     [switch]$SkipDesktop,
     [switch]$PrepareUpdates,
-    [switch]$Publish,
-    [switch]$DiagnoseMsiLink,
     [Alias('dry-run')]
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
+# Packaging must not inherit signer-only credentials. Sign separately after the build.
+if ((Test-Path Env:LOGIN_FERRY_UPDATE_SECRET_KEY_FILE) -or (Test-Path Env:LOGIN_FERRY_UPDATE_SECRET_KEY_PASSWORD)) {
+    throw 'Remove signing credentials from the build process before packaging. Use the separately built signer afterward.'
+}
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).ProviderPath
 $CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
@@ -54,26 +54,24 @@ $DesktopTargetDir = if ($env:ACCT_DESKTOP_TARGET_DIR) {
 }
 $CargoTargetDir = [IO.Path]::GetFullPath($CargoTargetDir)
 $DesktopTargetDir = [IO.Path]::GetFullPath($DesktopTargetDir)
-$DesktopBundleRoot = Join-Path $DesktopTargetDir 'release\bundle'
+
+function Remove-PrivateBuildStage {
+    param([string]$Path)
+    $TempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath()) -ErrorAction Stop).ProviderPath.TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $Resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    $item = Get-Item -LiteralPath $Resolved -Force
+    if ([IO.Path]::GetDirectoryName($Resolved) -ine $TempRoot -or
+        [IO.Path]::GetFileName($Resolved) -cnotmatch '^(acct-release|loginferry-bundle)-[0-9a-f]{32}$' -or
+        -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Refusing to remove an unexpected staging directory.'
+    }
+    Remove-Item -LiteralPath $Resolved -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 function Get-WorkspaceVersion {
     $match = Select-String -LiteralPath $CargoManifest -Pattern '^version = "([^"]+)"' | Select-Object -First 1
     if (-not $match) { throw "Could not read the workspace version from $CargoManifest" }
     $match.Matches[0].Groups[1].Value
-}
-
-function Get-ReleaseRepository {
-    param([string]$Requested)
-    $value = $Requested
-    if (-not $value) { $value = $env:ACCT_RELEASE_REPO }
-    if (-not $value) {
-        throw 'Publishing needs -Repo owner/repo (or the ACCT_RELEASE_REPO environment variable).'
-    }
-    $value = $value.Trim().TrimEnd('/')
-    if ($value -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
-        throw "Invalid repository '$value'; expected owner/repo."
-    }
-    $value
 }
 
 # Run a native command and fail the script on a non-zero exit code.
@@ -146,11 +144,39 @@ function Get-Sha256Hex {
     } finally { $stream.Dispose() }
 }
 
+function Assert-InstallerPayload {
+    param([string]$Installer, [string]$Payload, [string]$Extract)
+    $SevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+    if (-not $SevenZip) { $SevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+    if (-not (Test-Path -LiteralPath $SevenZip -PathType Leaf)) { throw '7-Zip is required to verify the generated installer payload.' }
+    Invoke-Checked 'extract and verify generated NSIS installer' {
+        & $SevenZip x -y "-o$Extract" $Installer | Out-Null
+    }
+    $ExtractedTop = @(Get-ChildItem -LiteralPath $Extract -Force)
+    if ($ExtractedTop.Count -ne 2 -or
+        ($ExtractedTop.Name -notcontains 'app.next') -or
+        ($ExtractedTop.Name -notcontains '$PLUGINSDIR')) { throw 'Unexpected installer top-level entries.' }
+    $PluginFiles = @(Get-ChildItem -LiteralPath (Join-Path $Extract '$PLUGINSDIR') -Recurse -File -Force)
+    if ($PluginFiles.Count -ne 1 -or $PluginFiles[0].Name -cne 'System.dll') { throw 'Unexpected installer plugin entries.' }
+    $ActualRoot = Join-Path $Extract 'app.next'
+    $Expected = @(Get-ChildItem -LiteralPath $Payload -Recurse -File -Force)
+    $Actual = @(Get-ChildItem -LiteralPath $ActualRoot -Recurse -File -Force)
+    if ($Actual.Count -ne ($Expected.Count + 1) -or -not (Test-Path -LiteralPath (Join-Path $ActualRoot 'uninstall.exe') -PathType Leaf)) {
+        throw 'Unexpected installer payload entries.'
+    }
+    foreach ($File in $Expected) {
+        $Relative = [IO.Path]::GetRelativePath($Payload, $File.FullName)
+        $Extracted = Join-Path $ActualRoot $Relative
+        if (-not (Test-Path -LiteralPath $Extracted -PathType Leaf) -or
+            (Get-Sha256Hex -Path $Extracted) -cne (Get-Sha256Hex -Path $File.FullName)) {
+            throw "Installer payload mismatch: $Relative"
+        }
+    }
+    Write-Host "Verified all $($Expected.Count) payload files byte-for-byte plus generated uninstaller."
+}
 $Version = Get-WorkspaceVersion
-if ($DiagnoseMsiLink -and ($PrepareUpdates -or $Publish -or $SkipDesktop)) { throw 'MSI diagnostics are only for unsigned desktop test builds.' }
 if (-not $Tag) { $Tag = 'v' + $Version }
-if ($Publish -and -not $SkipDesktop) { $PrepareUpdates = $true }
-if ($PrepareUpdates -and ($SkipDesktop -or $Tag -ne "v$Version")) { throw "A signed desktop release requires tag v$Version." }
+if ($PrepareUpdates -and ($SkipDesktop -or $Tag -ne "v$Version")) { throw "An updater-enabled desktop build requires tag v$Version." }
 $Tag = Assert-SafeArgument -Name 'tag' -Value $Tag
 if ($WslDistro) { $null = Assert-SafeArgument -Name 'WSL distribution' -Value $WslDistro }
 foreach ($LinuxHost in $SshLinuxHosts) {
@@ -169,11 +195,6 @@ $RemoteOutDisplay = "$RemoteRepoDisplay/dist/release/$Tag"
 if ($DryRun) {
     Write-Host "Release plan for $Tag (dry run: nothing is built, packaged or uploaded)"
     Write-Host "  out dir:  $OutDir"
-    if ($Repo -or $env:ACCT_RELEASE_REPO) {
-        Write-Host "  repo:     $(if ($Repo) { $Repo } else { $env:ACCT_RELEASE_REPO })"
-    } else {
-        Write-Host "  repo:     <set -Repo or ACCT_RELEASE_REPO when publishing>"
-    }
     Write-Host '  steps:'
     Write-Host "    cargo build --release -p acct-cli --manifest-path $CargoManifest"
     Write-Host "    collect Windows CLI notices; Compress-Archive <acct.exe, acct-scheduled.exe and licenses> -DestinationPath $OutDir\$WindowsAsset"
@@ -184,49 +205,43 @@ if ($DryRun) {
         Write-Host "    ssh $linuxHost bash -lc <build-release.sh --out-dir $RemoteOutDisplay>"
         Write-Host "    scp Linux archives, metadata and Rust-Linux-LICENSE.html from $linuxHost"
     }
-    if (-not $SkipDesktop -or $Publish) {
+    if (-not $SkipDesktop) {
         Write-Host "    include Rust-Windows-LICENSE.html and the Linux runtime notice when applicable"
         Write-Host "    node scripts/release/collect-licenses.mjs --out-dir $OutDir <actual targets>"
         Write-Host "    include project license, dependency notices and manifest"
     }
     if (-not $SkipDesktop) {
         Write-Host "    verify acct $Version and Linux .tar.gz.info, bundle acct.exe, acct-scheduled.exe, licenses/ and offline/$Version"
-        Write-Host "    cargo build --release --manifest-path $DesktopRoot/Cargo.toml; bundle-only packaging with pinned release tools"
-        Write-Host "    copy *.msi / *-setup.exe from $DesktopBundleRoot to $OutDir"
+        Write-Host "    cargo build --release --manifest-path $DesktopRoot/Cargo.toml"
+        Write-Host '    download and SHA-256 verify pinned official NSIS 3.13; package LoginFerry_<version>_x64-setup.exe'
         if ($PrepareUpdates) {
-            Write-Host '    configure fixed HTTPS endpoint and public key. Sign both installers with sign-updates.mjs.'
+            Write-Host '    embed fixed HTTPS endpoint and raw public key; emit update-config.json for separate signing'
         } else { Write-Host '    build a test installer without an updater' }
     }
     Write-Host "    Get-FileHash -Algorithm SHA256 <artifacts> > $SumsPath"
-    if ($Publish) {
-        $repository = Get-ReleaseRepository -Requested $Repo
-        Write-Host "    gh release view $Tag --repo $repository"
-        Write-Host "    abort if $Tag already exists"
-        Write-Host "    gh release create $Tag <verified assets and checksums> --repo $repository --draft"
-        Write-Host "    gh release edit $Tag --repo $repository --draft=false --latest=$((-not $SkipDesktop).ToString().ToLowerInvariant())"
-    }
     return
 }
-
+if (-not $SkipDesktop -and $Arch -ne 'x86_64') { throw 'The direct Windows installer currently supports x64 only.' }
+if ($Version -cnotmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$' -or
+    @($Version.Split('.') | Where-Object { [int]$_ -gt 65535 }).Count) { throw 'Expected a stable three-component release version.' }
+if ($Repo -and $Repo -cne 'kj1534/LoginFerry') { throw 'The desktop update origin is fixed to kj1534/LoginFerry.' }
 if ($PrepareUpdates) {
-    $SourceRepo = Get-ReleaseRepository -Requested $Repo
-    $Endpoint = "https://github.com/$SourceRepo/releases/latest/download/latest.json"
-    if ($env:TAURI_UPDATER_ENDPOINT -cne $Endpoint -or -not $env:TAURI_SIGNING_PUBLIC_KEY) {
-        throw "Set a matching TAURI_UPDATER_ENDPOINT and TAURI_SIGNING_PUBLIC_KEY before building."
+    $Endpoint = 'https://github.com/kj1534/LoginFerry/releases/latest/download/loginferry-update.json'
+    if ($env:LOGIN_FERRY_UPDATE_ENDPOINT -cne $Endpoint -or -not $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY) {
+        throw 'Set the fixed LOGIN_FERRY_UPDATE_ENDPOINT and LOGIN_FERRY_UPDATE_PUBLIC_KEY before building.'
     }
-    $PublicKey = $env:TAURI_SIGNING_PUBLIC_KEY.Trim()
-    $Decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PublicKey))
-    if ($Decoded -notmatch '(?m)^RW[A-Za-z0-9+/]{54}\r?$') { throw "Invalid Tauri public key" }
+    $PublicKey = $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY.Trim()
+    $KeyLines = @($PublicKey -split '\r?\n')
+    if ($KeyLines.Count -ne 2 -or $KeyLines[0] -cnotmatch '^untrusted comment: ' -or $KeyLines[1] -cnotmatch '^RW[A-Za-z0-9+/]{54}$') { throw 'Invalid Minisign public key.' }
+    $Decoded = [Convert]::FromBase64String($KeyLines[1])
+    if ($Decoded.Length -ne 42 -or $Decoded[0] -ne 69 -or $Decoded[1] -ne 100) { throw 'Invalid Minisign public key.' }
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-# Private key material is only needed by the isolated signer after the build.
-$PrivateKey = $env:TAURI_SIGNING_PRIVATE_KEY
-$PrivatePassword = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-$env:TAURI_SIGNING_PRIVATE_KEY = $null
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
-try {
-
+# Do not mix a previous signed release with this unsigned build's output.
+foreach ($Name in @('loginferry-update.json', "LoginFerry_$($Version)_x64-setup.exe.sig", 'update-config.json')) {
+    if (Test-Path -LiteralPath (Join-Path $OutDir $Name)) { throw "Use a clean release output directory: $Name already exists." }
+}
 # 1. The Windows CLI archive carries its own notices.
 $RustSysroot = (& rustc --print sysroot | Out-String).Trim()
 if ($LASTEXITCODE -or -not $RustSysroot) { throw 'Cannot locate the Windows Rust toolchain.' }
@@ -260,7 +275,7 @@ try {
     Compress-Archive -LiteralPath $Payload -DestinationPath $WindowsZip -Force
     Write-Host "packaged $WindowsZip"
 } finally {
-    Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-PrivateBuildStage $Staging
 }
 
 # 2. Linux archives from WSL, which writes straight into the Windows out dir.
@@ -309,11 +324,11 @@ if (-not $SkipDesktop -or $WslDistro -or $SshLinuxHosts.Count) {
     }
 }
 
-# Collect the combined notices before Tauri snapshots installer resources.
+# Collect combined notices before packaging installer resources.
 $NoticeFiles = @()
-if (-not $SkipDesktop -or $Publish) {
+if (-not $SkipDesktop) {
     Copy-Item -LiteralPath $RustNotice -Destination (Join-Path $OutDir 'Rust-Windows-LICENSE.html') -Force
-    $Notices = @('AccountSwitcher-LICENSE.txt', 'Rust-Windows-LICENSE.html', 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-MANIFEST.json')
+    $Notices = @('LoginFerry-LICENSE.txt', 'Rust-Windows-LICENSE.html', 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-MANIFEST.json')
     if ($LinuxArchives.Count) { $Notices += 'Rust-Linux-LICENSE.html' }
     $NoticeArgs = @('--out-dir', $OutDir, '--target', "$Arch-pc-windows-msvc")
     if ($SkipDesktop) { $NoticeArgs += '--cli-only' }
@@ -323,7 +338,7 @@ if (-not $SkipDesktop -or $Publish) {
     Invoke-Checked 'collect third-party license notices for the bundled targets' {
         & node (Join-Path $PSScriptRoot 'collect-licenses.mjs') @NoticeArgs
     }
-    Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $OutDir 'AccountSwitcher-LICENSE.txt') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $OutDir 'LoginFerry-LICENSE.txt') -Force
     $NoticeFiles = @(foreach ($Name in $Notices) {
         $Notice = Get-Item -LiteralPath (Join-Path $OutDir $Name)
         if (-not $Notice.Length) { throw "Missing release notice $Name" }
@@ -331,129 +346,78 @@ if (-not $SkipDesktop -or $Publish) {
     })
 }
 
-# 4. Include the same CLI build and verified archives in the desktop installers.
+# 4. Package the exact native desktop, CLI, companion, verified offline archives, and notices.
 if (-not $SkipDesktop) {
-    $BundleConfig = Join-Path $DesktopRoot 'installer/tauri.conf.json'
-    $DesktopVersion = (Get-Content -Raw -LiteralPath $BundleConfig | ConvertFrom-Json).version
     $NativeManifest = Join-Path $DesktopRoot 'Cargo.toml'
     $NativeVersion = [regex]::Match((Get-Content -Raw -LiteralPath $NativeManifest), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    if ($NativeVersion -ne $DesktopVersion) { throw 'Native Cargo and installer metadata versions differ.' }
-    if ($DesktopVersion -ne $Version) { throw "Desktop $DesktopVersion does not match acct $Version" }
-    if ($PrepareUpdates -and $LinuxArchives.Name -notcontains 'acct-aarch64-unknown-linux-musl.tar.gz') {
-        throw "The release also needs the Linux aarch64 musl archive and its .info file."
+    if ($NativeVersion -cne $Version) { throw "Native desktop and CLI versions differ." }
+    foreach ($Target in @('x86_64','aarch64')) {
+        if ($LinuxArchives.Name -notcontains "acct-$Target-unknown-linux-musl.tar.gz") { throw "Missing verified offline Linux $Target archive." }
     }
-    if (-not ($LinuxArchives.Name -contains 'acct-x86_64-unknown-linux-musl.tar.gz')) {
-        throw "Build the Linux x86_64 archive in $OutDir with build-release.sh first, or pass -WslDistro."
-    }
-    $Staging = Join-Path ([IO.Path]::GetTempPath()) ('acct-bundle-' + [guid]::NewGuid().ToString('N'))
+    $Staging = Join-Path ([IO.Path]::GetTempPath()) ('loginferry-bundle-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $Staging | Out-Null
     $PreviousTargetDir = $env:CARGO_TARGET_DIR
+    $PreviousEndpoint = $env:LOGIN_FERRY_UPDATE_ENDPOINT
+    $PreviousPublicKey = $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY
     try {
-        $Offline = "offline/$Version"
-        $Resources = @{}
-        $BundledCli = Join-Path $Staging 'acct.exe'
-        Copy-Item -LiteralPath $AcctExe -Destination $BundledCli
-        $Resources[$BundledCli] = 'acct.exe'
-        $BundledScheduler = Join-Path $Staging 'acct-scheduled.exe'
-        Copy-Item -LiteralPath $ScheduledExe -Destination $BundledScheduler
-        $Resources[$BundledScheduler] = 'acct-scheduled.exe'
+        $PayloadDir = Join-Path $Staging 'payload'
+        $LicenseDir = Join-Path $PayloadDir 'licenses'
+        $OfflineDir = Join-Path $PayloadDir "offline/$Version"
+        New-Item -ItemType Directory -Force -Path $LicenseDir, $OfflineDir | Out-Null
+        Copy-Item -LiteralPath $AcctExe -Destination (Join-Path $PayloadDir 'acct.exe')
+        Copy-Item -LiteralPath $ScheduledExe -Destination (Join-Path $PayloadDir 'acct-scheduled.exe')
         foreach ($Notice in $NoticeFiles) {
-            $FileName = if ($Notice.Name -eq 'AccountSwitcher-LICENSE.txt') { 'LICENSE' } else { $Notice.Name }
-            $Resources[$Notice.FullName] = "licenses/$FileName"
+            $FileName = if ($Notice.Name -eq 'LoginFerry-LICENSE.txt') { 'LICENSE' } else { $Notice.Name }
+            Copy-Item -LiteralPath $Notice.FullName -Destination (Join-Path $LicenseDir $FileName)
         }
         $Archives = @((Get-Item -LiteralPath $WindowsZip)) + $LinuxArchives
         $ArchiveSums = foreach ($Archive in $Archives) {
-            $Hash = Get-Sha256Hex -Path $Archive.FullName
-            $Resources[$Archive.FullName] = "$Offline/$($Archive.Name)"
-            "$Hash  $($Archive.Name)"
+            Copy-Item -LiteralPath $Archive.FullName -Destination (Join-Path $OfflineDir $Archive.Name)
+            "$(Get-Sha256Hex -Path $Archive.FullName)  $($Archive.Name)"
         }
-        $OfflineSums = Join-Path $Staging 'SHA256SUMS.txt'
-        [IO.File]::WriteAllLines($OfflineSums, [string[]]$ArchiveSums, [Text.UTF8Encoding]::new($false))
-        $Resources[$OfflineSums] = "$Offline/SHA256SUMS.txt"
-        # The pinned legacy installer generator only packages the native CPUI binary.
-        $Tool = Join-Path $PSScriptRoot 'node_modules/@tauri-apps/cli/tauri.js'
-        if (-not (Test-Path -LiteralPath $Tool -PathType Leaf)) { throw 'Run npm ci --prefix scripts/release first.' }
+        [IO.File]::WriteAllLines((Join-Path $OfflineDir 'SHA256SUMS.txt'), [string[]]$ArchiveSums, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $PayloadDir 'install-kind.txt'), 'loginferry-nsis-v1', [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $PayloadDir 'version.txt'), $Version, [Text.UTF8Encoding]::new($false))
+        if ($PrepareUpdates) {
+            $env:LOGIN_FERRY_UPDATE_ENDPOINT = $Endpoint
+            $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY = $PublicKey
+            $Metadata = [ordered]@{ schema_version = 1; version = $Version; endpoint = $Endpoint; public_key = $PublicKey }
+            [IO.File]::WriteAllText((Join-Path $PayloadDir 'update-config.json'), ($Metadata | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        } else {
+            $env:LOGIN_FERRY_UPDATE_ENDPOINT = $null
+            $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY = $null
+        }
         $env:CARGO_TARGET_DIR = $DesktopTargetDir
-        $PreviousEndpoint = $env:TAURI_UPDATER_ENDPOINT
-        $PreviousPublicKey = $env:TAURI_SIGNING_PUBLIC_KEY
-        try {
-            if (-not $PrepareUpdates) {
-                $env:TAURI_UPDATER_ENDPOINT = $null
-                $env:TAURI_SIGNING_PUBLIC_KEY = $null
-            }
-            Invoke-Checked 'build native desktop' { & cargo build --locked --release --manifest-path $NativeManifest }
-        } finally {
-            $env:TAURI_UPDATER_ENDPOINT = $PreviousEndpoint
-            $env:TAURI_SIGNING_PUBLIC_KEY = $PreviousPublicKey
-        }
+        Invoke-Checked 'build native desktop' { & cargo build --locked --release --manifest-path $NativeManifest }
         $NativeExe = Join-Path $DesktopTargetDir 'release/account-switcher-desktop.exe'
         if (-not (Test-Path -LiteralPath $NativeExe -PathType Leaf)) { throw 'Native desktop executable missing.' }
-        $PackRoot = Join-Path $Staging 'package'
-        $PackProject = Join-Path $PackRoot 'src-tauri'
-        New-Item -ItemType Directory -Force (Join-Path $PackProject 'src') | Out-Null
-        Copy-Item -LiteralPath (Join-Path $DesktopRoot 'icons') -Destination $PackProject -Recurse
-        $ManifestText = "[package]`nname = `"account-switcher-desktop`"`nversion = `"$Version`"`nedition = `"2021`"`nlicense = `"MIT`"`n[workspace]`n"
-        [IO.File]::WriteAllText((Join-Path $PackProject 'Cargo.toml'), $ManifestText, [Text.UTF8Encoding]::new($false))
-        [IO.File]::WriteAllText((Join-Path $PackProject 'src/main.rs'), 'fn main() { panic!("Packaging-only metadata project: never build"); }', [Text.UTF8Encoding]::new($false))
-        $PackTarget = Join-Path $Staging 'package-target'
-        $PackRelease = Join-Path $PackTarget 'release'
-        New-Item -ItemType Directory -Force $PackRelease | Out-Null
-        $PackExe = Join-Path $PackRelease 'account-switcher-desktop.exe'
-        Copy-Item -LiteralPath $NativeExe -Destination $PackExe
+        Copy-Item -LiteralPath $NativeExe -Destination (Join-Path $PayloadDir 'account-switcher-desktop.exe')
         $NativeHash = Get-Sha256Hex -Path $NativeExe
-        $env:CARGO_TARGET_DIR = $PackTarget
-        $Installers = @()
-        $Marker = Join-Path $Staging 'install-kind.txt'
-        $Resources[$Marker] = 'install-kind.txt'
-        foreach ($Kind in @('nsis', 'msi')) {
-            [IO.File]::WriteAllText($Marker, $Kind, [Text.UTF8Encoding]::new($false))
-            $Overlay = Get-Content -Raw -LiteralPath $BundleConfig | ConvertFrom-Json
-            $Overlay.bundle | Add-Member -MemberType NoteProperty -Name resources -Value $Resources
-            $Overlay.bundle.targets = @($Kind)
-            [IO.File]::WriteAllText((Join-Path $PackProject 'tauri.conf.json'), ($Overlay | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
-            Push-Location $PackRoot
-            try {
-                Invoke-Checked "package native desktop ($Kind)" {
-                    & node $Tool bundle --bundles $Kind --ci --no-sign --no-binary-patching
-                }
-            } catch {
-                $OriginalFailure = $_
-                if ($DiagnoseMsiLink -and $Kind -eq 'msi' -and $Arch -eq 'x86_64') {
-                    try {
-                        & (Join-Path $PSScriptRoot 'diagnose-msi-link.ps1') -StagingRoot $Staging -Version $Version
-                    } catch {
-                        $Reason = $_.Exception.Message
-                        if ($Reason -cnotmatch '^MSI_DIAGNOSTIC:[A-Z_]+$') { $Reason = 'MSI_DIAGNOSTIC:UNCLASSIFIED' }
-                        Write-Host "MSI_DIAGNOSTIC_INCONCLUSIVE reason=$Reason; original failure preserved"
-                    }
-                }
-                throw $OriginalFailure
-            } finally { Pop-Location }
-            if ((Get-Sha256Hex -Path $PackExe) -cne $NativeHash) { throw 'The packaging-only bundler altered the native executable.' }
-            $Output = Join-Path $PackRelease "bundle/$Kind"
-            $ArchName = if ($Arch -eq 'aarch64') { 'arm64' } else { 'x64' }
-            $Name = if ($Kind -eq 'nsis') { "AccountSwitcher_$($Version)_$($ArchName)-setup.exe" } else { "AccountSwitcher_$($Version)_$($ArchName)_zh-CN.msi" }
-            $Installer = Get-Item -LiteralPath (Join-Path $Output $Name) -ErrorAction Stop
-            if (-not $Installer.Length) { throw "Empty installer: $Name" }
-            $Destination = Join-Path $OutDir $Name
-            Copy-Item -LiteralPath $Installer.FullName -Destination $Destination -Force
-            $Installers += Get-Item -LiteralPath $Destination
-            Write-Host "copied $Name"
+
+        $Nsis = & (Join-Path $PSScriptRoot 'get-nsis.ps1') -ToolRoot (Join-Path $Staging 'tool') -Archive $NsisArchive
+        $Name = "LoginFerry_$($Version)_x64-setup.exe"
+        $Package = Join-Path $Staging $Name
+        $NsisFile = Join-Path $PSScriptRoot 'loginferry.nsi'
+        $Icon = Join-Path $DesktopRoot 'icons/icon.ico'
+        Invoke-Checked 'package native desktop using direct NSIS' {
+            & $Nsis /V3 /WX "/DVERSION=$Version" "/DPAYLOAD=$PayloadDir" "/DOUTFILE=$Package" "/DAPPICON=$Icon" $NsisFile
         }
-        if ($PrepareUpdates) {
-            $Metadata = @{ version = $Version; arch = $Arch; pubkey = $PublicKey; endpoint = $Endpoint }
-            [IO.File]::WriteAllText((Join-Path $OutDir 'update-config.json'), ($Metadata | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-        }
+        Assert-InstallerPayload -Installer $Package -Payload $PayloadDir -Extract (Join-Path $Staging 'extracted')
+        if ((Get-Sha256Hex -Path (Join-Path $PayloadDir 'account-switcher-desktop.exe')) -cne $NativeHash) { throw 'Packaging altered the native executable.' }
+        $Installer = Get-Item -LiteralPath $Package
+        if (-not $Installer.Length) { throw 'Empty installer.' }
+        $Destination = Join-Path $OutDir $Name
+        Copy-Item -LiteralPath $Installer.FullName -Destination $Destination -Force
+        $Installers = @(Get-Item -LiteralPath $Destination)
+        if ($PrepareUpdates) { Copy-Item -LiteralPath (Join-Path $PayloadDir 'update-config.json') -Destination $OutDir }
+        Write-Host "packaged $Name"
     } finally {
         $env:CARGO_TARGET_DIR = $PreviousTargetDir
-        $TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
-        $ResolvedStaging = (Resolve-Path -LiteralPath $Staging -ErrorAction Stop).Path
-        if ([IO.Path]::GetDirectoryName($ResolvedStaging) -ieq $TempRoot -and [IO.Path]::GetFileName($ResolvedStaging) -match '^acct-bundle-[0-9a-f]{32}$') {
-            Remove-Item -LiteralPath $ResolvedStaging -Recurse -Force -ErrorAction SilentlyContinue
-        } else { throw 'Refusing to remove an unexpected staging directory.' }
+        $env:LOGIN_FERRY_UPDATE_ENDPOINT = $PreviousEndpoint
+        $env:LOGIN_FERRY_UPDATE_PUBLIC_KEY = $PreviousPublicKey
+        Remove-PrivateBuildStage $Staging
     }
 }
-
 # 5. Only include products of this build. Other files in a shared output directory stay private.
 $Artifacts = @((Get-Item -LiteralPath $WindowsZip)) + $LinuxArchives + $NoticeFiles
 if (-not $SkipDesktop) {
@@ -465,43 +429,7 @@ $Lines = foreach ($file in ($Artifacts | Sort-Object Name)) {
 [IO.File]::WriteAllText($SumsPath, (($Lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 Write-Host "wrote $SumsPath"
 
-# 6. A failed upload leaves a draft. Never overwrite an existing release.
-if ($Publish) {
-    $Repository = Get-ReleaseRepository -Requested $Repo
-    if (-not $SkipDesktop) {
-        try {
-            $env:TAURI_SIGNING_PRIVATE_KEY = $PrivateKey
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $PrivatePassword
-            Invoke-Checked 'sign and verify NSIS and MSI update signatures' {
-                & node (Join-Path $PSScriptRoot 'sign-updates.mjs') $OutDir $Repository
-            }
-        } finally {
-            $env:TAURI_SIGNING_PRIVATE_KEY = $null
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
-        }
-        $Artifacts += foreach ($installer in $Installers) { Get-Item -LiteralPath (Join-Path $OutDir ($installer.Name + '.sig')) }
-        $Artifacts += Get-Item -LiteralPath (Join-Path $OutDir 'latest.json')
-    }
-    & gh release view $Tag --repo $Repository *> $null
-    if ($LASTEXITCODE -eq 0) { throw "Release $Tag already exists. Its files have not been changed." }
-    $Upload = @($Artifacts.FullName) + $SumsPath
-    Invoke-Checked "gh release create $Tag --draft --repo $Repository" {
-        & gh release create $Tag @Upload --repo $Repository --draft --title $Tag --notes "acct $Tag"
-    }
-    $Latest = '--latest=' + (-not $SkipDesktop).ToString().ToLowerInvariant()
-    Invoke-Checked "gh release edit $Tag --draft=false --repo $Repository" {
-        & gh release edit $Tag --repo $Repository --draft=false $Latest
-    }
-    Write-Host "published $Tag to $Repository"
-}
-
 Write-Host ''
 Write-Host "Release $Tag"
 foreach ($file in $Artifacts) { Write-Host "  $($file.FullName)" }
 Write-Host "  $SumsPath"
-} finally {
-    $env:TAURI_SIGNING_PRIVATE_KEY = $PrivateKey
-    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $PrivatePassword
-    $PrivateKey = $null
-    $PrivatePassword = $null
-}

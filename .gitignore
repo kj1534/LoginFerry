@@ -4,11 +4,10 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# Node / Tauri / Rust
+# Node / Rust
 node_modules/
 dist/
 build/
-/src-tauri/target/
 **/target/
 
 # Local runtime & credentials

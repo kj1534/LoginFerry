@@ -1,4 +1,4 @@
-// Node 24. Run after npm ci and before loading any private signing key.
+// Node 24. Run before loading any private signing key.
 // A package's SPDX label alone does not preserve its copyright statements.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

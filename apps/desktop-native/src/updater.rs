@@ -1,11 +1,9 @@
-//! Fixed-origin signed updates, with package-kind and signed version binding.
-use base64::{engine::general_purpose::STANDARD, Engine};
+//! LoginFerry NSIS-only signed updates, with fixed origin and exact signed identity.
 use minisign_verify::{PublicKey, Signature};
 use reqwest::{blocking::Client, Url};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -46,8 +44,6 @@ struct Source {
     endpoint: Url,
     base: String,
     key: String,
-    kind: &'static str,
-    arch: &'static str,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Asset {
@@ -57,14 +53,26 @@ struct Asset {
     signature: String,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
+    schema_version: u32,
     version: String,
-    platforms: BTreeMap<String, Entry>,
+    windows_x86_64: Entry,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     url: String,
     signature: String,
+}
+#[cfg(any(windows, test))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallConfig {
+    schema_version: u32,
+    version: String,
+    endpoint: String,
+    public_key: String,
 }
 struct Cached {
     asset: Asset,
@@ -94,16 +102,122 @@ fn https(u: &Url) -> bool {
         && u.port().is_none()
         && u.fragment().is_none()
 }
-fn decode(s: &str) -> Result<String> {
-    String::from_utf8(
-        STANDARD
-            .decode(s.trim())
-            .map_err(|_| "invalid update metadata encoding")?,
-    )
-    .map_err(|_| "invalid update metadata encoding".into())
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
+#[cfg(any(windows, test))]
+const MARKER: &str = "loginferry-nsis-v1";
+const FEED_NAME: &str = "loginferry-update.json";
+
+fn stable_version(text: &str) -> Result<Version> {
+    let version = Version::parse(text).map_err(|_| "invalid version")?;
+    if !version.pre.is_empty() || !version.build.is_empty() || version.to_string() != text {
+        return Err("unsupported release version".into());
+    }
+    Ok(version)
 }
+#[cfg(any(windows, test))]
+fn read_small_file(dir: &std::path::Path, name: &str, max: u64) -> Option<String> {
+    let path = dir.join(name);
+    if !acct_path_guard::checked_metadata(&path, None)
+        .ok()??
+        .is_file()
+    {
+        return None;
+    }
+    let mut text = String::new();
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .open(&path)
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || acct_path_guard::is_indirect(&meta) || meta.len() > max {
+        return None;
+    }
+    file.take(max + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max).then_some(text)
+}
+#[cfg(windows)]
+fn local_app_data() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::UI::Shell::{
+        SHGetFolderPathW, CSIDL_LOCAL_APPDATA, SHGFP_TYPE_CURRENT,
+    };
+    // CSIDL_LOCAL_APPDATA for the effective current user, exactly as the
+    // per-user installer resolves $LOCALAPPDATA. Do not trust process env.
+    let mut buffer = [0u16; 260]; // SHGetFolderPathW requires MAX_PATH WCHARs.
+    let status = unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_LOCAL_APPDATA as i32,
+            null_mut(),
+            SHGFP_TYPE_CURRENT as u32,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0)?;
+    let path = std::path::PathBuf::from(OsString::from_wide(&buffer[..len]));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
+fn installed_executable_path(
+    local: &std::path::Path,
+    actual: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !local.is_absolute() {
+        return None;
+    }
+    let expected = local
+        .join("Programs")
+        .join("LoginFerry")
+        .join("app")
+        .join("account-switcher-desktop.exe");
+    acct_path_guard::windows_strip_prefix(actual, &expected)?
+        .as_os_str()
+        .is_empty()
+        .then_some(expected)
+}
+
+#[cfg(windows)]
+fn installed_executable_is_regular(local: &std::path::Path) -> bool {
+    // The OS-known folder is the trusted base (it can be a relocated profile).
+    // Inspect every child independently; path-guard's process-env base list
+    // must not let a spoofed LOCALAPPDATA obscure one of these components.
+    let mut path = local.to_owned();
+    for (name, directory) in [
+        ("Programs", true),
+        ("LoginFerry", true),
+        ("app", true),
+        ("account-switcher-desktop.exe", false),
+    ] {
+        path.push(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if acct_path_guard::is_indirect(&meta)
+            || if directory {
+                !meta.is_dir()
+            } else {
+                !meta.is_file()
+            }
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl Source {
-    fn new(endpoint: &str, key: &str, kind: &'static str, arch: &'static str) -> Result<Self> {
+    fn new(endpoint: &str, key: &str) -> Result<Self> {
         let endpoint = Url::parse(endpoint).map_err(|_| "invalid update URL")?;
         if !https(&endpoint)
             || endpoint.query().is_some()
@@ -118,93 +232,104 @@ impl Source {
         if s.len() != 6
             || s[..2].iter().any(|v| {
                 v.is_empty()
+                    || *v == "."
+                    || *v == ".."
                     || !v
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             })
-            || s[2..] != ["releases", "latest", "download", "latest.json"]
+            || s[2..] != ["releases", "latest", "download", FEED_NAME]
         {
             return Err("invalid release endpoint".into());
         }
         let base = format!("https://github.com/{}/{}/releases/download/", s[0], s[1]);
-        let key = decode(key)?;
-        PublicKey::decode(&key).map_err(|_| "invalid public key")?;
+        let key = key.trim();
+        if key.len() > 4096 || key.lines().count() != 2 {
+            return Err("invalid public key".into());
+        }
+        PublicKey::decode(key).map_err(|_| "invalid public key")?;
         Ok(Self {
             endpoint,
             base,
-            key,
-            kind,
-            arch,
+            key: key.to_owned(),
         })
     }
-    fn installed(demo: bool) -> Option<Self> {
-        if demo || !cfg!(windows) {
+    #[cfg(any(windows, test))]
+    fn from_install(
+        dir: &std::path::Path,
+        endpoint: &str,
+        key: &str,
+        version: &str,
+    ) -> Option<Self> {
+        if read_small_file(dir, "install-kind.txt", 128)?.trim() != MARKER {
             return None;
         }
-        let dir = std::env::current_exe().ok()?.parent()?.to_owned();
-        let marker = dir.join("install-kind.txt");
-        if !acct_path_guard::checked_metadata(&marker, Some(&dir))
-            .ok()??
-            .is_file()
+        let config: InstallConfig =
+            serde_json::from_str(&read_small_file(dir, "update-config.json", 8192)?).ok()?;
+        // The sidecar is a receipt, not a trust anchor; changing it cannot authorize a different key or endpoint.
+        if config.schema_version != 1
+            || config.version != version
+            || config.endpoint != endpoint
+            || config.public_key.trim() != key.trim()
         {
             return None;
         }
-        let kind = match std::fs::read_to_string(marker).ok()?.trim() {
-            "nsis" => "nsis",
-            "msi" => "msi",
-            _ => return None,
-        };
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            _ => return None,
-        };
-        Self::new(
-            option_env!("TAURI_UPDATER_ENDPOINT")?,
-            option_env!("TAURI_SIGNING_PUBLIC_KEY")?,
-            kind,
-            arch,
-        )
-        .ok()
+        Self::new(endpoint, key).ok()
+    }
+    fn installed(demo: bool) -> Option<Self> {
+        if demo || !cfg!(all(windows, target_arch = "x86_64")) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let local = local_app_data()?;
+            let exe = std::env::current_exe().ok()?;
+            let expected = installed_executable_path(&local, &exe)?;
+            if !installed_executable_is_regular(&local) {
+                return None;
+            }
+            Self::from_install(
+                expected.parent()?,
+                option_env!("LOGIN_FERRY_UPDATE_ENDPOINT")?,
+                option_env!("LOGIN_FERRY_UPDATE_PUBLIC_KEY")?,
+                env!("CARGO_PKG_VERSION"),
+            )
+        }
+        #[cfg(not(windows))]
+        None
     }
     fn asset(&self, m: Manifest, current: &Version) -> Result<Option<Asset>> {
-        let v = Version::parse(&m.version).map_err(|_| "invalid version")?;
+        if m.schema_version != 1 {
+            return Err("unsupported update schema".into());
+        }
+        let v = stable_version(&m.version)?;
         if v <= *current {
             return Ok(None);
         }
-        if !v.build.is_empty() {
-            return Err("unsupported version".into());
-        }
-        let arch = if self.arch == "x64" {
-            "x86_64"
-        } else {
-            "aarch64"
-        };
-        let e = m
-            .platforms
-            .get(&format!("windows-{arch}-{}", self.kind))
-            .ok_or("no update for installed package type and architecture")?;
+        let e = m.windows_x86_64;
         let u = Url::parse(&e.url).map_err(|_| "invalid package URL")?;
         let prefix = format!("{}v{v}/", self.base);
         let file = e.url.strip_prefix(&prefix).ok_or("untrusted package URL")?;
-        let stem = format!("AccountSwitcher_{v}_{}", self.arch);
-        let expected = if self.kind == "nsis" {
-            format!("{stem}-setup.exe")
-        } else {
-            format!("{stem}_zh-CN.msi")
-        };
+        let expected = format!("LoginFerry_{v}_x64-setup.exe");
         if file != expected || !https(&u) || u.query().is_some() || u.as_str() != e.url {
             return Err("untrusted package identity".into());
+        }
+        if e.signature.len() > 8192 || e.signature.lines().count() != 4 {
+            return Err("invalid signature".into());
+        }
+        let sig = Signature::decode(&e.signature).map_err(|_| "invalid signature")?;
+        if sig.trusted_comment() != format!("version:{v}\tfile:{file}") {
+            return Err("signed identity does not match manifest".into());
         }
         Ok(Some(Asset {
             version: v.to_string(),
             url: u,
             file: file.into(),
-            signature: e.signature.clone(),
+            signature: e.signature,
         }))
     }
     fn latest(&self) -> Result<Option<Asset>> {
-        let response = client(30)?
+        let response = client(self, 30)?
             .get(self.endpoint.clone())
             .send()
             .map_err(|_| "manifest request failed")?
@@ -212,10 +337,10 @@ impl Source {
             .map_err(|_| "manifest unavailable")?;
         let mut bytes = Vec::new();
         response
-            .take(1024 * 1024 + 1)
+            .take(MANIFEST_LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "manifest read failed")?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() as u64 > MANIFEST_LIMIT {
             return Err("manifest too large".into());
         }
         self.asset(
@@ -226,48 +351,41 @@ impl Source {
     }
     fn verify(&self, a: &Asset, bytes: &[u8]) -> Result<()> {
         let key = PublicKey::decode(&self.key).map_err(|_| "invalid key")?;
-        let sig = Signature::decode(&decode(&a.signature)?).map_err(|_| "invalid signature")?;
+        let sig = Signature::decode(&a.signature).map_err(|_| "invalid signature")?;
+        let version = stable_version(&a.version)?;
+        if a.file != format!("LoginFerry_{version}_x64-setup.exe")
+            || bytes.len() as u64 > LIMIT
+            || !bytes.starts_with(b"MZ")
+        {
+            return Err("wrong package identity, format or size".into());
+        }
         key.verify(bytes, &sig, false)
             .map_err(|_| "installer signature verification failed")?;
-        for (field, expected) in [("version:", a.version.as_str()), ("file:", a.file.as_str())] {
-            let mut values = sig
-                .trusted_comment()
-                .split('\t')
-                .filter_map(|v| v.strip_prefix(field));
-            if values.next() != Some(expected) || values.next().is_some() {
-                return Err("signed identity does not match manifest".into());
-            }
-        }
-        let magic: &[u8] = if self.kind == "nsis" {
-            b"MZ"
-        } else {
-            &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
-        };
-        if !bytes.starts_with(magic) {
-            return Err("wrong package format".into());
+        if sig.trusted_comment() != format!("version:{}\tfile:{}", a.version, a.file) {
+            return Err("signed identity does not match manifest".into());
         }
         Ok(())
     }
 }
-fn client(seconds: u64) -> Result<Client> {
+fn redirect_allowed(releases: &str, url: &Url, previous: usize) -> bool {
+    previous < 5
+        && https(url)
+        && match url.host_str() {
+            Some("github.com") => url.as_str().starts_with(releases),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
+            _ => false,
+        }
+}
+fn client(source: &Source, seconds: u64) -> Result<Client> {
+    let releases = source.base.trim_end_matches("download/").to_owned();
     Client::builder()
         .timeout(Duration::from_secs(seconds))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 5
-                || !https(a.url())
-                || !matches!(
-                    a.url().host_str(),
-                    Some(
-                        "github.com"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                    )
-                )
-            {
-                a.error("untrusted redirect")
-            } else {
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            if redirect_allowed(&releases, a.url(), a.previous().len()) {
                 a.follow()
+            } else {
+                a.error("untrusted redirect")
             }
         }))
         .build()
@@ -406,7 +524,7 @@ impl Updater {
                 .latest()?
                 .filter(|a| a.version == version)
                 .ok_or("selected update no longer available")?;
-            let mut response = client(180)?
+            let mut response = client(s, 180)?
                 .get(asset.url.clone())
                 .send()
                 .map_err(|_| "download failed")?
@@ -514,13 +632,17 @@ fn launch(_: &Source, _: Cached) -> Result<()> {
     Err("automatic installation is unsupported on this platform".into())
 }
 #[cfg(windows)]
-fn launch(s: &Source, c: Cached) -> Result<()> {
-    use std::{
-        fs::OpenOptions,
-        os::windows::ffi::OsStringExt,
-        path::PathBuf,
-        process::{Command, Stdio},
-    };
+struct StagedInstaller {
+    // Close the locked image and directory before the TempDir removes its tree.
+    _file: std::fs::File,
+    _directory: std::fs::File,
+    dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+#[cfg(windows)]
+fn stage_installer(s: &Source, c: Cached) -> Result<StagedInstaller> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    s.verify(&c.asset, &c.bytes)?;
     let dir = tempfile::Builder::new()
         .prefix("loginferry-update-")
         .tempdir()
@@ -541,45 +663,65 @@ fn launch(s: &Source, c: Cached) -> Result<()> {
     {
         return Err("unsafe installer path".into());
     }
-    s.verify(
-        &c.asset,
-        &std::fs::read(&path).map_err(|_| "could not re-read installer")?,
-    )?;
-    let mut cmd = if s.kind == "nsis" {
-        let mut cmd = Command::new(&path);
-        // The matching Tauri-bundler NSIS template recognizes these fixed update/reopen flags.
-        cmd.args(["/P", "/R", "/UPDATE"]);
-        cmd
-    } else {
-        let mut buf = vec![0u16; 32768];
-        let n = unsafe {
-            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-            )
-        } as usize;
-        if n == 0 || n >= buf.len() {
-            return Err("system installer location unavailable".into());
-        }
-        let exe = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("msiexec.exe");
-        let mut cmd = Command::new(exe);
-        cmd.arg("/i")
-            .arg(&path)
-            .args(["/passive", "/norestart", "AUTOLAUNCHAPP=True"]);
-        cmd
-    };
-    cmd.stdin(Stdio::null())
+    // Keep both the directory and exact verified file open without delete (and
+    // the file without write) sharing until CreateProcess has opened the image.
+    // No reparse point can stand in for either object.
+    let hold_dir = OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(dir.path())
+        .map_err(|_| "could not hold staged installer directory")?;
+    let staged = OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .custom_flags(0x0020_0000)
+        .open(&path)
+        .map_err(|_| "could not hold staged installer")?;
+    let dir_meta = hold_dir
+        .metadata()
+        .map_err(|_| "unsafe installer directory")?;
+    let meta = staged.metadata().map_err(|_| "unsafe installer file")?;
+    if !dir_meta.is_dir()
+        || acct_path_guard::is_indirect(&dir_meta)
+        || !meta.is_file()
+        || acct_path_guard::is_indirect(&meta)
+        || meta.len() != c.bytes.len() as u64
+    {
+        return Err("unsafe installer path".into());
+    }
+    let mut reread = Vec::new();
+    (&staged)
+        .take(LIMIT + 1)
+        .read_to_end(&mut reread)
+        .map_err(|_| "could not re-read installer")?;
+    s.verify(&c.asset, &reread)?;
+    Ok(StagedInstaller {
+        _file: staged,
+        _directory: hold_dir,
+        dir,
+        path,
+    })
+}
+#[cfg(windows)]
+fn launch(s: &Source, c: Cached) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let staged = stage_installer(s, c)?;
+    // The installer waits (bounded) for this application's normal exit and all
+    // installed companions. It never kills them, never relaunches the app.
+    Command::new(&staged.path)
+        .arg("/LFUPDATE")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "could not launch signed installer")?;
-    let _ = dir.keep();
+    let _ = staged.dir.keep();
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    const KEY:&str="untrusted comment: minisign public key: A49EF4746FA6E6D7\nRWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe";
     #[test]
     fn update_preflight_blocks_existing_pending_and_invalid_marker_without_touching_files() {
         use crate::store::{DesktopStore, EnrollmentMarker, EnrollmentPhase};
@@ -659,98 +801,181 @@ mod tests {
     fn demo_disabled() {
         assert!(!Updater::new(true).enabled());
     }
-    #[test]
-    fn manifest_exact_target() {
+    // Public-only fixture emitted by the actual new signer using a disposable
+    // generated test key; the secret was never persisted or included.
+    fn manifest_fixture() -> (Source, serde_json::Value) {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("updater-test-fixture.json")).unwrap();
         let source = Source::new(
-            "https://github.com/example/project/releases/latest/download/latest.json",
-            &STANDARD.encode(KEY),
-            "nsis",
-            "x64",
+            "https://github.com/example/project/releases/latest/download/loginferry-update.json",
+            fixture["public"].as_str().unwrap(),
         )
         .unwrap();
-        let manifest = |version: &str, url: &str, key: &str| Manifest {
-            version: version.into(),
-            platforms: BTreeMap::from([(
-                key.into(),
-                Entry {
-                    url: url.into(),
-                    signature: "fixture".into(),
-                },
-            )]),
-        };
-        let current = Version::parse("1.0.0").unwrap();
-        let url="https://github.com/example/project/releases/download/v2.0.0/AccountSwitcher_2.0.0_x64-setup.exe";
-        assert!(source
-            .asset(manifest("2.0.0", url, "windows-x86_64-nsis"), &current)
+        (source, fixture["manifest"].clone())
+    }
+    fn signed_update_fixture() -> (Source, Asset) {
+        let (source, json) = manifest_fixture();
+        let manifest = serde_json::from_value(json).unwrap();
+        let asset = source
+            .asset(manifest, &Version::parse("0.0.0").unwrap())
             .unwrap()
-            .is_some());
-        assert!(source
-            .asset(manifest("0.9.0", url, "windows-x86_64-nsis"), &current)
-            .unwrap()
-            .is_none());
-        assert!(source
-            .asset(manifest("2.0.0", url, "windows-x86_64-msi"), &current)
-            .is_err());
+            .unwrap();
+        (source, asset)
+    }
+
+    #[test]
+    fn manifest_exact_target_and_no_legacy_feed() {
+        let (source, fixture) = manifest_fixture();
+        let current = Version::parse("0.0.0").unwrap();
+        let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
+        assert_eq!(
+            source
+                .asset(parse(fixture.clone()).unwrap(), &current)
+                .unwrap()
+                .unwrap()
+                .file,
+            "LoginFerry_0.4.1_x64-setup.exe"
+        );
         assert!(source
             .asset(
-                manifest(
-                    "2.0.0",
-                    "https://example.invalid/payload.exe",
-                    "windows-x86_64-nsis"
-                ),
-                &current
+                parse(fixture.clone()).unwrap(),
+                &Version::parse("2.0.0").unwrap()
             )
-            .is_err());
+            .unwrap()
+            .is_none());
+        let mut changed = fixture.clone();
+        changed["schema_version"] = 2.into();
+        assert!(source.asset(parse(changed).unwrap(), &current).is_err());
+        let mut changed = fixture.clone();
+        changed["windows_x86_64"]["url"] = "https://github.com/elsewhere/project/releases/download/v0.4.1/LoginFerry_0.4.1_x64-setup.exe".into();
+        assert!(source.asset(parse(changed).unwrap(), &current).is_err());
+        let mut changed = fixture.clone();
+        changed["version"] = "0.4.2".into();
+        changed["windows_x86_64"]["url"] =
+            "https://github.com/example/project/releases/download/v0.4.2/LoginFerry_0.4.2_x64-setup.exe".into();
+        assert!(source.asset(parse(changed).unwrap(), &current).is_err());
+        let mut changed = fixture.clone();
+        changed["version"] = "0.4.1-beta".into();
+        assert!(source.asset(parse(changed).unwrap(), &current).is_err());
+        assert!(parse(serde_json::json!({"version":"0.4.1","platforms":{}})).is_err());
+        assert!(Source::new(
+            "https://github.com/example/project/releases/latest/download/latest.json",
+            &source.key
+        )
+        .is_err());
+        assert!(Source::new(
+            "https://github.com/example/project/releases/latest/download/loginferry-update.json",
+            "base64-legacy-wrapper"
+        )
+        .is_err());
+    }
+    #[test]
+    fn redirects_stay_on_configured_release_and_known_https_asset_hosts() {
+        let (source, _) = manifest_fixture();
+        let releases = source.base.trim_end_matches("download/");
+        let allowed = |url: &str, hops| redirect_allowed(releases, &Url::parse(url).unwrap(), hops);
+        assert!(allowed(
+            "https://github.com/example/project/releases/download/v0.4.1/loginferry-update.json",
+            1
+        ));
+        assert!(allowed(
+            "https://release-assets.githubusercontent.com/download?temporary=1",
+            2
+        ));
+        assert!(allowed("https://objects.githubusercontent.com/path", 2));
+        assert!(!allowed(
+            "https://github.com/other/project/releases/download/v0.4.1/loginferry-update.json",
+            1
+        ));
+        assert!(!allowed("https://github.com/example/project/issues", 1));
+        assert!(!allowed(
+            "http://release-assets.githubusercontent.com/download",
+            2
+        ));
+        assert!(!allowed("https://evil.example/project", 1));
+        assert!(!allowed(
+            "https://name@release-assets.githubusercontent.com/download",
+            2
+        ));
+        assert!(!allowed(
+            "https://release-assets.githubusercontent.com:444/download",
+            2
+        ));
+        assert!(!allowed(
+            "https://release-assets.githubusercontent.com/download",
+            5
+        ));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn installed_path_is_exact_under_the_os_known_folder() {
+        use std::path::Path;
+        let local = Path::new(r"D:\Redirected\Local");
+        let good =
+            Path::new(r"D:\Redirected\Local\Programs\LoginFerry\app\account-switcher-desktop.exe");
+        assert_eq!(
+            installed_executable_path(local, good).as_deref(),
+            Some(good)
+        );
+        for wrong in [
+            r"C:\Redirected\Local\Programs\LoginFerry\app\account-switcher-desktop.exe",
+            r"D:\Redirected\Local-elsewhere\Programs\LoginFerry\app\account-switcher-desktop.exe",
+            r"D:\Redirected\Local\Programs\LoginFerry-copy\app\account-switcher-desktop.exe",
+            r"D:\Redirected\Local\Programs\LoginFerry\account-switcher-desktop.exe",
+            r"D:\Redirected\Local\Programs\LoginFerry\app\account-switcher-desktop.exe.bak",
+            r"D:\Redirected\Local\Programs\LoginFerry\app\account-switcher-desktop.exe\other",
+        ] {
+            assert!(installed_executable_path(local, Path::new(wrong)).is_none());
+        }
+        assert!(installed_executable_path(Path::new("relative"), good).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_path_requires_regular_direct_components() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("Programs/LoginFerry/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("account-switcher-desktop.exe");
+        assert!(!installed_executable_is_regular(root.path()));
+        std::fs::create_dir(&exe).unwrap();
+        assert!(!installed_executable_is_regular(root.path()));
+        std::fs::remove_dir(&exe).unwrap();
+        std::fs::write(&exe, b"synthetic fixture only").unwrap();
+        assert!(installed_executable_is_regular(root.path()));
     }
 
     #[test]
-    fn native_candidate_upgrades_030_with_exact_installer_type() {
-        let current = Version::parse("0.3.0").unwrap();
-        let next = env!("CARGO_PKG_VERSION");
-        assert!(Version::parse(next).unwrap() > current);
-        for (format, label, suffix) in [
-            ("nsis", "windows-x86_64-nsis", "x64-setup.exe"),
-            ("msi", "windows-x86_64-msi", "x64_zh-CN.msi"),
-        ] {
-            let source = Source::new(
-                "https://github.com/example/project/releases/latest/download/latest.json",
-                &STANDARD.encode(KEY),
-                format,
-                "x64",
-            )
-            .unwrap();
-            let asset = format!("AccountSwitcher_{next}_{suffix}");
-            let manifest = Manifest {
-                version: next.into(),
-                platforms: BTreeMap::from([(
-                    label.into(),
-                    Entry {
-                        url: format!(
-                            "https://github.com/example/project/releases/download/v{next}/{asset}"
-                        ),
-                        signature: "fixture".into(),
-                    },
-                )]),
-            };
-            assert_eq!(
-                source.asset(manifest, &current).unwrap().unwrap().file,
-                asset
-            );
-        }
-    }
-
-    fn signed_update_fixture() -> (Source, Asset) {
-        const PUBLIC: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IGRpc3Bvc2FibGUgdGVzdCBrZXkKUldRQkFRRUJBUUVCQVUwL1hnaGtvYjVUaHRPSVRLZDY0UDhyYzVnbTFDcFh1SWdSb2p5UW1jNlE=";
-        const PROOF: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IGZpeHR1cmUKUlVRQkFRRUJBUUVCQWFuREN5Y2xEdkFBek0yV21GajlYMEhXdTdvQzdhcGFnekIwM0luQVRCYklBWDZ0VlAveWhYZGZZQVlNeDAxWUdLNDJPM0w4enNOc2RNaW0rNnBtdmdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxCWZpbGU6QWNjb3VudFN3aXRjaGVyXzIuMC4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjoyLjAuMApPYVMwdEJLb092eTNxRkc1YjFYVGR1bDQ0WHhMYVh1VG9hR3hnU3B1dloxM1RDQXc2WHpVNVJYTW04VTh6S20rS0JjclpidloyemI0aVdQb1kvVFpEZz09";
-        let source = Source::new(
-            "https://github.com/example/project/releases/latest/download/latest.json",
-            PUBLIC,
-            "nsis",
-            "x64",
-        )
-        .unwrap();
-        let asset = Asset { version:"2.0.0".into(), file:"AccountSwitcher_2.0.0_x64-setup.exe".into(), url:Url::parse("https://github.com/example/project/releases/download/v2.0.0/AccountSwitcher_2.0.0_x64-setup.exe").unwrap(), signature:PROOF.into() };
-        (source, asset)
+    fn exact_install_receipt_never_changes_the_compiled_trust_anchor() {
+        let (source, _) = manifest_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = source.endpoint.as_str();
+        let key = source.key.as_str();
+        let version = "0.4.1";
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_none());
+        let marker = root.path().join("install-kind.txt");
+        let config = root.path().join("update-config.json");
+        let json = serde_json::json!({
+            "schema_version":1, "version":version, "endpoint":endpoint, "public_key":key
+        });
+        std::fs::write(&config, serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::write(&marker, b"nsis").unwrap();
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_none());
+        std::fs::write(&marker, MARKER).unwrap();
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_some());
+        assert!(Source::from_install(root.path(), endpoint, key, "0.4.2").is_none());
+        let mut changed = json.clone();
+        changed["public_key"] = "attacker public key".into();
+        std::fs::write(&config, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_none());
+        let mut changed = json.clone();
+        changed["endpoint"] =
+            "https://github.com/elsewhere/project/releases/latest/download/loginferry-update.json"
+                .into();
+        std::fs::write(&config, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_none());
+        std::fs::write(&config, b"not JSON").unwrap();
+        assert!(Source::from_install(root.path(), endpoint, key, version).is_none());
     }
 
     #[test]
@@ -844,6 +1069,37 @@ mod tests {
         assert!(updater.0.cache.lock().unwrap().is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn staged_installer_is_reverified_and_cannot_be_replaced_while_held() {
+        let (source, asset) = signed_update_fixture();
+        assert!(stage_installer(
+            &source,
+            Cached {
+                asset: asset.clone(),
+                bytes: b"MZ tampered".to_vec()
+            }
+        )
+        .is_err());
+        let staged = stage_installer(
+            &source,
+            Cached {
+                asset,
+                bytes: b"MZ fixture".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"MZ fixture");
+        assert!(std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged.path)
+            .is_err());
+        assert!(std::fs::remove_file(&staged.path).is_err());
+        let path = staged.dir.path().to_owned();
+        drop(staged);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn signed_installer_rejects_mutation_and_wrong_identity() {
         let (source, asset) = signed_update_fixture();
@@ -853,7 +1109,7 @@ mod tests {
         changed.version = "2.0.1".into();
         assert!(source.verify(&changed, b"MZ fixture").is_err());
         changed = asset.clone();
-        changed.file = "AccountSwitcher_2.0.0_arm64-setup.exe".into();
+        changed.file = "LoginFerry_0.4.1_arm64-setup.exe".into();
         assert!(source.verify(&changed, b"MZ fixture").is_err());
         changed.signature.clear();
         assert!(source.verify(&changed, b"MZ fixture").is_err());

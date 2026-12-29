@@ -3,63 +3,19 @@
 use cpui::{AppControl, Bitmap, Color, Locale, Options, Theme, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 
-const APP_ID: &str = "io.github.account-switcher.desktop";
-const DEMO_ID: &str = "io.github.account-switcher.desktop.demo";
-#[cfg(any(windows, test))]
-const LEGACY_MUTEX_NAME: &str = "io.github.account-switcher.desktop-sim";
+const APP_ID: &str = "io.github.loginferry.desktop";
+const DEMO_ID: &str = "io.github.loginferry.desktop.demo";
 
-#[cfg(any(windows, test))]
-fn legacy_mutex_fresh(handle_valid: bool, last_error: u32) -> bool {
-    handle_valid && last_error == 0
-}
+// The native CPUI instance keys must remain stable while the desktop data
+// root is unchanged. UI/tray branding is independent of data ownership.
+const STORE_INSTANCE_ID: &str = "io.github.account-switcher.desktop";
+const DEMO_INSTANCE_ID: &str = "io.github.account-switcher.desktop.demo";
 
-#[cfg(windows)]
-struct LegacyMutex(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl LegacyMutex {
-    fn acquire() -> Result<Self, String> {
-        use windows_sys::Win32::{
-            Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS},
-            System::Threading::CreateMutexW,
-        };
-        let name: Vec<u16> = LEGACY_MUTEX_NAME.encode_utf16().chain(Some(0)).collect();
-        // Tauri single-instance 2.5.5 (without semver) tests existence of
-        // this session-local mutex. We hold the same object for the life of
-        // the production host, but do not create a Tauri activation window.
-        let (handle, last_error) = unsafe {
-            SetLastError(0);
-            let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
-            (handle, GetLastError())
-        };
-        if legacy_mutex_fresh(!handle.is_null(), last_error) {
-            return Ok(Self(handle));
-        }
-        if !handle.is_null() {
-            // ERROR_ALREADY_EXISTS does not grant ownership. Do not release
-            // the other application's mutex; only close the returned handle.
-            unsafe {
-                CloseHandle(handle);
-            }
-        }
-        if last_error == ERROR_ALREADY_EXISTS {
-            Err("请先关闭旧版 AccountSwitcher 桌面程序，再启动 LoginFerry。".into())
-        } else {
-            Err("无法确认旧版 AccountSwitcher 实例是否退出，请核对后重试。".into())
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for LegacyMutex {
-    fn drop(&mut self) {
-        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
-        // The host is owned by the desktop event thread. Only release our
-        // successfully created mutex, and close the existence guard.
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
-        }
+fn instance_id(demo: bool) -> &'static str {
+    if demo {
+        DEMO_INSTANCE_ID
+    } else {
+        STORE_INSTANCE_ID
     }
 }
 
@@ -97,8 +53,6 @@ pub fn window_options(demo: bool) -> Options {
 
 pub struct Host {
     instance: SingleInstance,
-    #[cfg(windows)]
-    _legacy_mutex: Option<LegacyMutex>,
     tray: Option<Tray>,
     tray_attempted: bool,
     demo: bool,
@@ -110,21 +64,16 @@ impl Host {
     pub fn acquire(demo: bool) -> Result<Option<Self>, String> {
         // Never transmit a CLI argument to another process. The activation is
         // only a request to show the main window, and its cwd is ignored.
-        match SingleInstance::acquire_with(app_id(demo), std::iter::empty::<std::ffi::OsString>()) {
+        match SingleInstance::acquire_with(
+            instance_id(demo),
+            std::iter::empty::<std::ffi::OsString>(),
+        ) {
             Ok(Acquired::Held(instance)) => {
-                #[cfg(windows)]
-                let legacy_mutex = if demo {
-                    None
-                } else {
-                    Some(LegacyMutex::acquire()?)
-                };
                 if !demo {
-                    reject_old_instance()?;
+                    reject_conflicting_instance()?;
                 }
                 Ok(Some(Self {
                     instance,
-                    #[cfg(windows)]
-                    _legacy_mutex: legacy_mutex,
                     tray: None,
                     tray_attempted: false,
                     demo,
@@ -133,9 +82,9 @@ impl Host {
                 }))
             }
             Ok(Acquired::Forwarded) => Ok(None),
-            Err(_) => {
-                Err("另一个 LoginFerry 实例可能正在运行，无法安全启动。请关闭旧窗口后重试。".into())
-            }
+            Err(_) => Err(
+                "另一个 LoginFerry 实例可能正在运行，无法安全启动。请关闭另一窗口后重试。".into(),
+            ),
         }
     }
 
@@ -215,7 +164,7 @@ impl Host {
 }
 
 #[cfg(not(windows))]
-fn reject_old_instance() -> Result<(), String> {
+fn reject_conflicting_instance() -> Result<(), String> {
     Ok(())
 }
 
@@ -224,16 +173,20 @@ fn existing_instance_owner(same_user: Option<bool>) -> Result<(), String> {
     match same_user {
         Some(false) => Ok(()),
         Some(true) => Err(
-            "请先关闭当前 Windows 用户的旧版 AccountSwitcher 桌面程序，再启动 LoginFerry。".into(),
+            "当前 Windows 用户已有另一个同名桌面程序，可能同时访问桌面数据。请先退出该程序，再启动 LoginFerry。".into(),
         ),
         None => {
-            Err("无法安全确认另一个 AccountSwitcher 实例的归属。请确认旧程序已退出后重试。".into())
+            Err("无法确认另一个同名桌面进程的归属，不能安全共用桌面数据。请核对并退出冲突程序后重试。".into())
         }
     }
 }
 
+// CPUI protects instances sharing its stable data key. An independently
+// started executable of the same name could still access that unchanged
+// desktop data, so fail closed on a same-user or unreadable owner. Never
+// stop or inspect credentials, command lines or other process names.
 #[cfg(windows)]
-fn reject_old_instance() -> Result<(), String> {
+fn reject_conflicting_instance() -> Result<(), String> {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
@@ -353,16 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_mutex_uses_exact_old_name_and_refuses_existing_or_failed_claim() {
-        assert_eq!(LEGACY_MUTEX_NAME, format!("{}-sim", app_id(false)));
-        assert!(legacy_mutex_fresh(true, 0));
-        assert!(!legacy_mutex_fresh(true, 183)); // ERROR_ALREADY_EXISTS
-        assert!(!legacy_mutex_fresh(false, 5)); // ERROR_ACCESS_DENIED
-        assert!(!legacy_mutex_fresh(false, 0));
-    }
-
-    #[test]
-    fn old_instance_blocks_same_or_unknown_owner_only() {
+    fn conflicting_instance_blocks_same_or_unknown_owner_only() {
         assert!(existing_instance_owner(Some(false)).is_ok());
         assert!(existing_instance_owner(Some(true)).is_err());
         assert!(existing_instance_owner(None).is_err());
@@ -371,6 +315,9 @@ mod tests {
     #[test]
     fn demo_and_production_never_share_instance_identity() {
         assert_ne!(app_id(true), app_id(false));
-        assert_eq!(app_id(false), "io.github.account-switcher.desktop");
+        assert_eq!(app_id(false), "io.github.loginferry.desktop");
+        assert_ne!(instance_id(true), instance_id(false));
+        // This native key is tied to the unchanged desktop data.
+        assert_eq!(instance_id(false), "io.github.account-switcher.desktop");
     }
 }

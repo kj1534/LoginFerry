@@ -17,9 +17,9 @@ use crate::{
     client::{provider_name, scope_name},
     posix_acct_command,
     process::{self, powershell_encode},
-    remote_acct_bin, ssh_interactive_arguments, windows_remote_launch, wsl_distribution_arguments,
-    ExecRequest, LocalTransport, ManagedNode, MultiTransport, NodeTarget, Transport,
-    TransportError,
+    remote_acct_bin, ssh_interactive_arguments, windows_remote_launch_selected,
+    wsl_distribution_arguments, ExecRequest, LocalTransport, ManagedNode, MultiTransport,
+    NodeTarget, Transport, TransportError,
 };
 
 /// What the new terminal should run once it is open.
@@ -413,7 +413,7 @@ pub fn terminal_command(
                 let path = node.acct_bin_path();
                 let binary = crate::ssh_acct_bin(path.as_deref(), node.os_hint.as_deref())?;
                 let command = if node.windows_hint() {
-                    windows_remote_launch(binary, &login, true)
+                    windows_remote_launch_selected(path.as_ref().map(|_| binary), &login, true)
                 } else {
                     process::posix_remote_script(&login_script(binary, &login))
                 };
@@ -918,6 +918,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_ssh_terminal_distinguishes_unset_and_explicit_bare_acct() {
+        use base64::Engine as _;
+        let mut remote = node(ssh_target());
+        remote.os_hint = Some("windows".into());
+        let action = TerminalAction::login(AccountProvider::Codex, "fixture", None);
+        let payload = |remote: &ManagedNode| {
+            let (_, args) = terminal_command(remote, Some(&action), None).unwrap();
+            let command = args.last().unwrap().to_str().unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(command.rsplit(' ').next().unwrap())
+                .unwrap();
+            let (units, remainder) = bytes.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            String::from_utf16(
+                &units
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert!(payload(&remote).contains("$acctBin = $null"));
+        remote.acct_bin = Some("acct.exe".into());
+        assert!(payload(&remote).contains("$acctBin = 'acct.exe'"));
+    }
+
+    #[test]
     fn ssh_agy_manual_browser_flag_is_target_and_billing_specific() {
         let id = "12345678-1234-4321-abcd-1234567890ab";
         let subscription = TerminalAction::login_bound(
@@ -991,13 +1019,13 @@ mod tests {
             let (_, args) = terminal_command(&remote, Some(action), None).unwrap();
             assert_eq!(
                 args.last().unwrap().to_string_lossy(),
-                windows_remote_launch("acct.exe", &expected, true)
+                crate::windows_remote_launch("acct.exe", &expected, true)
             );
             remote.os_hint = Some("wsl-windows".into());
             let (_, args) = terminal_command(&remote, Some(action), None).unwrap();
             assert_eq!(
                 args.last().unwrap().to_string_lossy(),
-                crate::windows_via_wsl(&windows_remote_launch("acct.exe", &expected, true))
+                crate::windows_via_wsl(&crate::windows_remote_launch("acct.exe", &expected, true))
             );
         }
         assert_eq!(
@@ -1118,13 +1146,13 @@ mod tests {
             let (_, args) = terminal_command(&remote, Some(&action), None).unwrap();
             assert_eq!(
                 args.last().unwrap().to_string_lossy(),
-                windows_remote_launch("acct.exe", &expected, true)
+                crate::windows_remote_launch("acct.exe", &expected, true)
             );
             remote.os_hint = Some("wsl-windows".into());
             let (_, args) = terminal_command(&remote, Some(&action), None).unwrap();
             assert_eq!(
                 args.last().unwrap().to_string_lossy(),
-                crate::windows_via_wsl(&windows_remote_launch("acct.exe", &expected, true))
+                crate::windows_via_wsl(&crate::windows_remote_launch("acct.exe", &expected, true))
             );
         }
     }
