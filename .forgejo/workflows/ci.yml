@@ -2,9 +2,8 @@ name: LoginFerry checks (unsigned)
 # This pipeline is for a private, owner-controlled Forgejo repository. Grant
 # the Windows host runner only to trusted repositories; do not expose it to
 # untrusted forks or PRs. No repository secret is needed by any step.
-# Keep repository Actions OFF on the unpatched server. After the approved
-# upgrade and review, enable Actions and manually dispatch master first.
-# Only then consider adding a trusted master push trigger.
+# First validate the trusted master by manual dispatch. Keep runners patched
+# and restricted to trusted workflows; publish signed assets independently.
 on:
   workflow_dispatch:
 
@@ -66,7 +65,7 @@ jobs:
 
   validate-windows:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
-    runs-on: windows-x64:host
+    runs-on: windows-x64
     timeout-minutes: 90
     defaults:
       run:
@@ -184,7 +183,7 @@ jobs:
   desktop:
     if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
     needs: [validate, validate-windows, linux-cli]
-    runs-on: windows-x64:host
+    runs-on: windows-x64
     timeout-minutes: 120
     defaults:
       run:
