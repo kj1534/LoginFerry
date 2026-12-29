@@ -402,10 +402,12 @@ jobs:
           cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
           cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
       - name: Build test installers without updater
+        env:
+          TAURI_CLI_VERBOSITY: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ./scripts/release/build-release.ps1 -OutDir dist/artifacts
+          ./scripts/release/build-release.ps1 -OutDir dist/artifacts -DiagnoseMsiLink
       - name: Verify unsigned package assets and checksums
         run: |
           $ErrorActionPreference = 'Stop'

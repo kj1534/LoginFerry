@@ -34,6 +34,7 @@ param(
     [switch]$SkipDesktop,
     [switch]$PrepareUpdates,
     [switch]$Publish,
+    [switch]$DiagnoseMsiLink,
     [Alias('dry-run')]
     [switch]$DryRun
 )
@@ -146,6 +147,7 @@ function Get-Sha256Hex {
 }
 
 $Version = Get-WorkspaceVersion
+if ($DiagnoseMsiLink -and ($PrepareUpdates -or $Publish -or $SkipDesktop)) { throw 'MSI diagnostics are only for unsigned desktop test builds.' }
 if (-not $Tag) { $Tag = 'v' + $Version }
 if ($Publish -and -not $SkipDesktop) { $PrepareUpdates = $true }
 if ($PrepareUpdates -and ($SkipDesktop -or $Tag -ne "v$Version")) { throw "A signed desktop release requires tag v$Version." }
@@ -414,6 +416,18 @@ if (-not $SkipDesktop) {
                 Invoke-Checked "package native desktop ($Kind)" {
                     & node $Tool bundle --bundles $Kind --ci --no-sign --no-binary-patching
                 }
+            } catch {
+                $OriginalFailure = $_
+                if ($DiagnoseMsiLink -and $Kind -eq 'msi' -and $Arch -eq 'x86_64') {
+                    try {
+                        & (Join-Path $PSScriptRoot 'diagnose-msi-link.ps1') -StagingRoot $Staging -Version $Version
+                    } catch {
+                        $Reason = $_.Exception.Message
+                        if ($Reason -cnotmatch '^MSI_DIAGNOSTIC:[A-Z_]+$') { $Reason = 'MSI_DIAGNOSTIC:UNCLASSIFIED' }
+                        Write-Host "MSI_DIAGNOSTIC_INCONCLUSIVE reason=$Reason; original failure preserved"
+                    }
+                }
+                throw $OriginalFailure
             } finally { Pop-Location }
             if ((Get-Sha256Hex -Path $PackExe) -cne $NativeHash) { throw 'The packaging-only bundler altered the native executable.' }
             $Output = Join-Path $PackRelease "bundle/$Kind"
