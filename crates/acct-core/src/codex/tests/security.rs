@@ -214,6 +214,179 @@ fn lock_fails_immediately_in_same_thread_and_competing_worker_and_releases() {
 }
 
 #[test]
+fn real_shared_codex_home_blocks_foreign_data_dirs_while_unrelated_home_is_available() {
+    use crate::native_lock::NativeResource;
+    let f = Fixture::new(StateBackend::Json);
+    let foreign = Service::with_options(
+        &f.service.home,
+        &f.tmp.path().join("foreign-data"),
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    let before = f.targets();
+    let native = f.service.native_acquire(false).unwrap();
+    assert_eq!(
+        foreign
+            .save_current_desktop(Some("Foreign"))
+            .unwrap_err()
+            .code(),
+        "PREFLIGHT_BLOCKED"
+    );
+    assert_eq!(
+        foreign
+            .switch("Beta", SwitchOptions::default())
+            .err()
+            .unwrap()
+            .code(),
+        "PREFLIGHT_BLOCKED"
+    );
+    assert_eq!(foreign.recover().unwrap_err().code(), "PREFLIGHT_BLOCKED");
+    let unrelated = f.tmp.path().join("different-native-home");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("auth.json"), auth("unrelated", 1)).unwrap();
+    let other = Service::with_options(
+        &unrelated,
+        &f.tmp.path().join("unrelated-data"),
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(other.save_current_desktop(Some("Unrelated")).is_ok());
+    assert!(f.targets() == before);
+    // Simulate a process dying after recording ownership, before creating the
+    // Codex transaction journal. Another data-dir cannot clear or claim it.
+    let resource = NativeResource::directory(&f.service.home).unwrap();
+    native.mark_pending_for(&resource).unwrap();
+    drop(native);
+    assert_eq!(foreign.recover().unwrap_err().code(), "RECOVERY_REQUIRED");
+    assert_eq!(
+        foreign
+            .save_current_desktop(Some("Foreign"))
+            .unwrap_err()
+            .code(),
+        "RECOVERY_REQUIRED"
+    );
+    assert!(f.service.inspect().unwrap().pending);
+    assert!(!f.service.recover().unwrap().recovered);
+    assert!(foreign.save_current_desktop(Some("Foreign")).is_ok());
+    assert!(f.targets() == before);
+}
+
+#[test]
+fn codex_shared_dry_run_does_not_create_resource_lock_or_native_fence() {
+    let f = Fixture::new(StateBackend::Json);
+    let root = crate::native_lock::root_for(f.tmp.path()).unwrap();
+    assert!(!root.exists());
+    let before = f.targets();
+    let result = f
+        .service
+        .switch(
+            "Beta",
+            SwitchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(result.data.dry_run);
+    assert!(!root.exists());
+    assert!(f.targets() == before);
+}
+
+#[test]
+fn shared_codex_explicit_home_must_not_overlap_the_registered_root() {
+    let tmp = tempdir();
+    let home = tmp.path().join("profile");
+    fs::create_dir(&home).unwrap();
+    let root = home.join(".codex-accounts");
+    let data = tmp.path().join("data");
+    for overlapping in [&root, &root.join("slot"), &home] {
+        let paths = Paths::from_dirs(home.clone(), data.clone(), Some(overlapping.clone()), None);
+        assert!(Service::from_paths(&paths).is_err());
+    }
+}
+
+#[test]
+fn codex_gui_lifecycle_rejects_custom_home_and_binds_default_native_fence() {
+    use crate::{codex::service::lifecycle_service, native_lock::NativeResource};
+    let tmp = tempdir();
+    let profile = tmp.path().join("profile");
+    let home = profile.join(".codex");
+    let other = profile.join("independent-cli-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&other).unwrap();
+    let owner = Service::with_options(
+        &home,
+        &tmp.path().join("owner-data"),
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    let resource = NativeResource::directory(&home).unwrap();
+    let native = owner.native_acquire(false).unwrap();
+    native.mark_pending_for(&resource).unwrap();
+    drop(native);
+    let data = tmp.path().join("foreign-data");
+    let custom = Paths::from_dirs(profile.clone(), data.clone(), Some(other.clone()), None);
+    assert!(matches!(
+        lifecycle_service(&custom, &profile, None, &[]),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    let default = Paths::from_dirs(profile.clone(), data.clone(), None, None);
+    for rejected in [
+        other.as_path(),
+        Path::new("relative-codex-home"),
+        Path::new(""),
+    ] {
+        assert!(matches!(
+            lifecycle_service(&default, &profile, Some(rejected), &[]),
+            Err(CoreError::PreflightBlocked { .. })
+        ));
+    }
+    // A caller can point --codex-home at the real default and still pass a
+    // separate HOME/USERPROFILE to the direct executable. That must fail before
+    // any GUI action or lock on the wrong home. The two overrides are checked
+    // independently, not only when CODEX_HOME is absent.
+    for inherited in [
+        &[other.as_path()][..],
+        &[profile.as_path(), other.as_path()][..],
+        &[Path::new("relative-profile")][..],
+        &[Path::new("")][..],
+    ] {
+        assert!(matches!(
+            lifecycle_service(&default, &profile, Some(&home), inherited),
+            Err(CoreError::PreflightBlocked { .. })
+        ));
+    }
+    let gui = lifecycle_service(&default, &profile, Some(&home), &[profile.as_path()]).unwrap();
+    assert_eq!(gui.home, owner.home);
+    // Validation itself doesn't create data or invoke GUI process APIs.
+    assert!(!data.exists());
+    // Exercise the same native guard used before Start/Stop, not the GUI APIs.
+    assert_eq!(
+        gui.lifecycle_native().err().unwrap().code(),
+        "RECOVERY_REQUIRED"
+    );
+    assert!(!data.join("pending.json").exists());
+    assert!(!data.join("pending.dpapi").exists());
+    // Independently selected CLI homes still have their own native-resource key.
+    let independent = Service::with_options(
+        &other,
+        &data,
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(independent.native_acquire(false).is_ok());
+    assert!(!owner.recover().unwrap().recovered);
+}
+
+#[test]
 fn paths_use_the_explicit_directory_overrides() {
     let tmp = tempdir();
     let home = tmp.path().join("synthetic-home");

@@ -11,7 +11,7 @@ use std::{
 
 use acct_protocol::{
     AccountScope, CodexQuotaEntry, CodexQuotaSource, CodexQuotaWindows, QuotaWindow, ResetCredit,
-    ResetCredits,
+    ResetCreditExpiryStatus, ResetCreditStatus, ResetCreditType, ResetCredits,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
@@ -21,7 +21,7 @@ use super::{
     isolated_env,
 };
 use crate::{
-    process::{background, command_for, executable, find_program, stop_tree},
+    process::{command_for, executable, find_program, spawn_background_evidenced, SpawnFailure},
     vault::{read_bytes, reject_reparse_or_symlink},
     CoreError,
 };
@@ -59,6 +59,31 @@ pub fn resolve_codex(binary: Option<&Path>) -> Result<PathBuf, CoreError> {
         .ok_or_else(|| CoreError::CommandFailed("Codex executable was not found on PATH".into()))
 }
 
+// Machine-readable local launch boundary. A cached quota row can still
+// include this actual before-dispatch failure without burning its grant.
+fn not_started(reason: impl std::fmt::Display) -> CoreError {
+    CoreError::ProviderNotStarted(format!(
+        "Codex native quota process was not started: {reason}"
+    ))
+}
+pub(crate) fn definitely_not_dispatched(row: &CodexQuotaEntry) -> bool {
+    row.error.as_ref().is_some_and(|error| {
+        error.code == "PREFLIGHT_BLOCKED"
+            && error
+                .details
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|fields| {
+                    fields.len() == 1
+                        && fields.get("provider_not_started") == Some(&Value::Bool(true))
+                })
+    })
+}
+
+pub(super) fn confirmed_live_rpc(row: &CodexQuotaEntry) -> bool {
+    row.source == CodexQuotaSource::LiveRpc && row.error.is_none() && row.fallback_reason.is_none()
+}
+
 fn entry(
     alias: &str,
     scope: AccountScope,
@@ -68,6 +93,7 @@ fn entry(
 ) -> CodexQuotaEntry {
     CodexQuotaEntry {
         alias: alias.into(),
+        quota_identity: None,
         scope,
         codex_home: crate::journal::home_string(home),
         email: identity.map(|id| id.email.clone()),
@@ -84,7 +110,62 @@ fn entry(
     }
 }
 
-pub fn query(
+pub(crate) fn query_managed(
+    paths: &crate::paths::Paths,
+    alias: &str,
+    scope: AccountScope,
+    home: &Path,
+    options: &QuotaOptions,
+) -> CodexQuotaEntry {
+    query_managed_checked(paths, alias, scope, home, options, None)
+}
+
+pub(crate) fn query_managed_checked(
+    paths: &crate::paths::Paths,
+    alias: &str,
+    scope: AccountScope,
+    home: &Path,
+    options: &QuotaOptions,
+    expected_owner: Option<&str>,
+) -> CodexQuotaEntry {
+    if options.offline {
+        return query(alias, scope, home, options);
+    }
+    // Resolve the executable before any grant fence. A definitively
+    // unavailable binary made no provider call; return only cached evidence
+    // with the real failure reason instead of requiring fresh OAuth.
+    let mut resolved = options.clone();
+    match resolve_codex(options.binary.as_deref()) {
+        Ok(binary) => resolved.binary = Some(binary),
+        Err(error) => {
+            resolved.offline = true;
+            let mut cached = query(alias, scope, home, &resolved);
+            cached.fallback_reason = Some(error.to_string());
+            if cached.error.is_some() {
+                cached.error = Some(error.error_info());
+            }
+            return cached;
+        }
+    }
+    let options = &resolved;
+    let result = match scope {
+        AccountScope::Headless => super::headless::Headless::from_paths(paths).and_then(|h| {
+            h.query_native_checked_with(alias, home, expected_owner, |actual| {
+                query(alias, scope, actual, options)
+            })
+        }),
+        AccountScope::Desktop => super::service::Service::from_paths(paths).and_then(|s| {
+            s.query_native_with(alias, home, |actual| query(alias, scope, actual, options))
+        }),
+    };
+    result.unwrap_or_else(|error| {
+        let mut result = entry(alias, scope, home, None, CodexQuotaSource::RolloutCache);
+        result.error = Some(error.error_info());
+        result
+    })
+}
+
+pub(super) fn query(
     alias: &str,
     scope: AccountScope,
     home: &Path,
@@ -106,16 +187,40 @@ pub fn query(
         None
     } else {
         let live = resolve_codex(options.binary.as_deref())
+            .map_err(not_started)
             .and_then(|binary| read_live(&binary, scope, home, options.timeout_secs))
             .and_then(|result| {
                 let limits = result
                     .pointer("/rateLimitsByLimitId/codex")
                     .filter(|value| value.is_object())
                     .unwrap_or(&result["rateLimits"]);
-                let quota = normalize(limits, flag(&result), now).ok_or_else(|| {
-                    CoreError::CommandFailed("Codex returned no supported quota windows".into())
-                })?;
-                entry.rate_limit_reset_credits = reset_credits(&result);
+                if let Some(account) = result
+                    .get("accountId")
+                    .or_else(|| result.get("account_id"))
+                    .filter(|v| !v.is_null())
+                {
+                    if identity
+                        .as_ref()
+                        .is_none_or(|id| account.as_str() != Some(id.account_id.as_str()))
+                    {
+                        return Err(CoreError::CredentialInvalid(
+                            "Codex quota response did not match the selected workspace".into(),
+                        ));
+                    }
+                }
+                let resets = reset_credits(&result);
+                let quota = normalize(limits, flag(&result), now)
+                    .or_else(|| {
+                        resets.as_ref().map(|_| Limits {
+                            plan: None,
+                            ordinary: flag(&result),
+                            windows: Default::default(),
+                        })
+                    })
+                    .ok_or_else(|| {
+                        CoreError::CommandFailed("Codex returned no supported quota windows".into())
+                    })?;
+                entry.rate_limit_reset_credits = resets;
                 Ok(quota)
             });
         match live {
@@ -133,6 +238,17 @@ pub fn query(
     );
     if let Some((at, quota)) = latest_rollout(home, now, options.timeout_secs) {
         apply(&mut entry, quota, CodexQuotaSource::RolloutCache, at);
+        if let Some(error) = live_error.as_ref() {
+            let info = error.error_info();
+            if info
+                .details
+                .as_ref()
+                .and_then(|value| value.get("provider_not_started"))
+                == Some(&Value::Bool(true))
+            {
+                entry.error = Some(info);
+            }
+        }
     } else {
         entry.error = Some(
             live_error
@@ -147,40 +263,75 @@ pub fn query(
     entry
 }
 
-// The service may cap detail rows. Use the supplied count and never forward redemption IDs.
+// Count and rows have different semantics in both the native RPC and HTTPS
+// contracts. Preserve every provider display row, including unfamiliar statuses.
+// Never forward opaque redemption IDs, or invent titles or expiration dates.
 fn reset_credits(result: &Value) -> Option<ResetCredits> {
     let summary = field(result, "rateLimitResetCredits", "rate_limit_reset_credits");
     credit_summary(summary)
 }
-
+fn reset_credit_time(raw: &Value) -> Option<String> {
+    raw.as_i64()
+        .and_then(|s| DateTime::from_timestamp(s, 0))
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(raw.as_str()?)
+                .ok()
+                .map(|d| d.to_utc())
+        })
+        .map(timestamp)
+}
 fn credit_summary(summary: &Value) -> Option<ResetCredits> {
     let available_count = field(summary, "availableCount", "available_count").as_u64()?;
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let credits = summary["credits"].as_array().map(|rows| {
         rows.iter()
-            .filter(|row| row["status"] == "available")
-            .take(available_count as usize)
-            .map(|row| ResetCredit {
-                name: row["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Codex reset")
-                    .to_owned(),
-                expires_at: row["expiresAt"]
-                    .as_i64()
-                    .and_then(|s| DateTime::from_timestamp(s, 0))
-                    .or_else(|| {
-                        DateTime::parse_from_rfc3339(row["expires_at"].as_str()?)
-                            .ok()
-                            .map(|d| d.to_utc())
+            .filter(|row| row.is_object())
+            .map(|row| {
+                let expiration = row.get("expiresAt").or_else(|| row.get("expires_at"));
+                let expires_at = expiration.and_then(reset_credit_time);
+                let expiry_status = if expires_at.is_some() {
+                    None
+                } else {
+                    Some(match expiration {
+                        Some(Value::Null) => ResetCreditExpiryStatus::Never,
+                        Some(_) => ResetCreditExpiryStatus::Invalid,
+                        None => ResetCreditExpiryStatus::NotProvided,
                     })
-                    .map(timestamp),
+                };
+                ResetCredit {
+                    name: text(&row["title"]).unwrap_or_default(),
+                    expires_at,
+                    expiry_status,
+                    reset_type: field(row, "resetType", "reset_type").as_str().map(|t| {
+                        if matches!(t, "codexRateLimits" | "codex_rate_limits") {
+                            ResetCreditType::CodexRateLimits
+                        } else {
+                            ResetCreditType::Unknown
+                        }
+                    }),
+                    status: row["status"].as_str().map(|s| match s {
+                        "available" => ResetCreditStatus::Available,
+                        "redeeming" => ResetCreditStatus::Redeeming,
+                        "redeemed" => ResetCreditStatus::Redeemed,
+                        _ => ResetCreditStatus::Unknown,
+                    }),
+                    granted_at: reset_credit_time(field(row, "grantedAt", "granted_at")),
+                    description: text(&row["description"]),
+                }
             })
             .collect()
     });
     Some(ResetCredits {
         available_count,
         credits,
+        total_earned_count: field(summary, "totalEarnedCount", "total_earned_count").as_u64(),
+        ..Default::default()
     })
 }
 
@@ -210,9 +361,11 @@ fn read_live(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     isolated_env(&mut command, home);
-    background(&mut command);
-    let mut child = command.spawn().map_err(|err| {
-        CoreError::CommandFailed(format!("Could not start Codex app-server. {err}"))
+    let mut child = spawn_background_evidenced(&mut command).map_err(|error| match error {
+        SpawnFailure::NotStarted(error) => not_started(error),
+        SpawnFailure::Unknown(error) => CoreError::RecoveryRequired(format!(
+            "Codex app-server process creation was not confirmed: {error}"
+        )),
     })?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -236,7 +389,28 @@ fn read_live(
     };
     let result = exchange(stdin);
     drop(reader);
-    stop_tree(&mut child);
+    // Closing the request input is the normal stdio shutdown. A positive
+    // RPC followed by forcibly killing a still-working provider is not a
+    // confirmed credential writeback. Reap naturally and verify its owned
+    // process group/Job; if not possible, retain the original grant fence.
+    if result.is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                child.finish().map_err(|error| CoreError::RecoveryRequired(format!("Codex returned quota but its owned process tree did not finish naturally: {error}")))?;
+                if !status.success() || !child.positive_completion() {
+                    return Err(CoreError::RecoveryRequired("Codex returned quota but its native process tree did not confirm successful completion; authorization writeback is unconfirmed".into()));
+                }
+                return result;
+            }
+            if Instant::now() >= deadline {
+                child.stop()?;
+                return Err(CoreError::RecoveryRequired("Codex returned quota but required forced shutdown; the original authorization outcome is unconfirmed".into()));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    child.stop()?;
     result
 }
 
@@ -381,17 +555,36 @@ fn timestamp(at: DateTime<Utc>) -> String {
 
 fn window(value: &Value, now: DateTime<Utc>) -> Option<QuotaWindow> {
     let used = field(value, "usedPercent", "used_percent").as_f64()?;
-    let reset = field(value, "resetsAt", "resets_at")
-        .as_i64()
-        .or_else(|| value["reset_at"].as_i64())
-        .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
-        .or_else(|| {
-            now.checked_add_signed(chrono::Duration::try_seconds(
-                value["reset_after_seconds"].as_i64()?,
-            )?)
-        });
+    // Malformed percentages are unknown, not evidence of a fully reset window.
+    // In particular negative used values must never arm an automatic warmup.
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    // Distinguish a genuinely absent reset (e.g. an unused window) from an
+    // invalid supplied timestamp. The latter cannot certify a reset event.
+    let mut reset = None;
+    for key in ["resetsAt", "resets_at", "reset_at"] {
+        if let Some(raw) = value.get(key).filter(|v| !v.is_null()) {
+            let epoch = raw.as_i64().filter(|epoch| *epoch >= 0)?;
+            let at = DateTime::from_timestamp(epoch, 0)?;
+            if reset.is_some_and(|known| known != at) {
+                return None;
+            }
+            reset = Some(at);
+        }
+    }
+    if let Some(raw) = value.get("reset_after_seconds").filter(|v| !v.is_null()) {
+        let seconds = raw.as_i64().filter(|seconds| *seconds >= 0)?;
+        let relative = now.checked_add_signed(chrono::Duration::try_seconds(seconds)?)?;
+        // Relative and absolute provider values may differ by sampling latency.
+        // An explicit contradictory boundary is not an absent boundary.
+        if reset.is_some_and(|at| at.timestamp().abs_diff(relative.timestamp()) > 60) {
+            return None;
+        }
+        reset = reset.or(Some(relative));
+    }
     Some(QuotaWindow {
-        remaining_pct: (100.0 - used).clamp(0.0, 100.0),
+        remaining_pct: 100.0 - used,
         reset_at: reset.map(timestamp),
         reset_in_secs: reset.map(|at| (at - now).num_seconds().max(0) as u64),
     })
@@ -496,7 +689,7 @@ fn reset_card_count_is_authoritative_and_distinct_from_workspace_credits() {
     let summary = reset_credits(&rpc).unwrap();
     assert_eq!(summary.available_count, 3);
     let rows = summary.credits.as_ref().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].expires_at.as_deref(), Some("2027-01-15T08:00:00Z"));
     assert!(!serde_json::to_string(&summary)
         .unwrap()
@@ -510,4 +703,42 @@ fn reset_card_count_is_authoritative_and_distinct_from_workspace_credits() {
     let empty = reset_credits(&json!({"rateLimitResetCredits":{"availableCount":0, "credits":[]}}))
         .unwrap();
     assert_eq!(empty.credits, Some(vec![]));
+}
+
+#[test]
+fn reset_card_contract_keeps_known_metadata_unknown_rows_and_explicit_null() {
+    let summary=reset_credits(&json!({"rateLimitResetCredits":{"availableCount":2,"credits":[
+        {"id":"opaque-redemption-id","title":"Full reset (Weekly + 5 hr)","description":"Ready to redeem","resetType":"codexRateLimits","status":"available","grantedAt":1800000000,"expiresAt":1800086400},
+        {"id":"unknown-id","resetType":"unknown","status":"unknown","expiresAt":null},
+        {"resetType":"new-type","status":"redeeming","expiresAt":"2026-12-25T10:00:00+08:00"},
+        {"title":"Other","status":"redeemed","expires_at":1800000000},
+        {"title":null,"status":"available"},
+        {"expiresAt":"malformed"}
+    ]}})).unwrap();
+    assert_eq!(summary.available_count, 2);
+    let cards = summary.credits.as_ref().unwrap();
+    assert_eq!(cards.len(), 6);
+    assert_eq!(cards[0].reset_type, Some(ResetCreditType::CodexRateLimits));
+    assert_eq!(cards[0].status, Some(ResetCreditStatus::Available));
+    assert_eq!(cards[0].granted_at.as_deref(), Some("2027-01-15T08:00:00Z"));
+    assert_eq!(cards[0].expires_at.as_deref(), Some("2027-01-16T08:00:00Z"));
+    assert_eq!(cards[0].description.as_deref(), Some("Ready to redeem"));
+    assert_eq!(cards[1].reset_type, Some(ResetCreditType::Unknown));
+    assert_eq!(cards[1].status, Some(ResetCreditStatus::Unknown));
+    assert_eq!(cards[1].expiry_status, Some(ResetCreditExpiryStatus::Never));
+    assert!(cards[1].name.is_empty());
+    assert_eq!(cards[2].status, Some(ResetCreditStatus::Redeeming));
+    assert_eq!(cards[2].expires_at.as_deref(), Some("2026-12-25T02:00:00Z"));
+    assert_eq!(cards[3].status, Some(ResetCreditStatus::Redeemed));
+    assert_eq!(cards[3].expires_at.as_deref(), Some("2027-01-15T08:00:00Z"));
+    assert_eq!(
+        cards[4].expiry_status,
+        Some(ResetCreditExpiryStatus::NotProvided)
+    );
+    assert_eq!(
+        cards[5].expiry_status,
+        Some(ResetCreditExpiryStatus::Invalid)
+    );
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(!json.contains("opaque-redemption-id") && !json.contains("unknown-id"));
 }

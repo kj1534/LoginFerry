@@ -2,6 +2,20 @@ use std::fs;
 
 use super::*;
 
+// These fixtures model an empty shared login; never consult the OS principal's
+// Credential Manager or a user's AGY environment while probing an isolated slot.
+fn no_active_fixture(_: &Paths) -> Result<Option<Vec<u8>>, CoreError> {
+    Ok(None)
+}
+
+fn fixture_jwt(email: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    format!(
+        "header.{}.signature",
+        URL_SAFE_NO_PAD.encode(serde_json::json!({"sub":format!("fixture-{email}")}).to_string())
+    )
+}
+
 const SAMPLE: &str = r#"{
   "status":"SUCCESS",
   "command":{"name":"usage","data":{"groups":[
@@ -69,7 +83,9 @@ fn normalizes_legacy_weekly_ids_with_independent_pool_resets() {
 fn rejects_malformed_versions_and_usage_errors() {
     for (version, supported) in [
         ("1.5.26", false),
-        ("1.5.27", true),
+        ("1.5.27", cfg!(unix)),
+        ("1.5.99", cfg!(unix)),
+        ("1.6.0", true),
         ("1.10.0", true),
         ("2.0.0", true),
     ] {
@@ -169,15 +185,17 @@ fn queries_fake_agy_and_enforces_minimum_version() {
         }
         path
     };
-    let path = write_binary("1.5.27");
+    let path = write_binary("1.6.0");
+    assert_eq!(version(&path, 5).unwrap(), "1.6.0");
     let active = query(Some(&path), 5, None);
-    assert!(active.error.is_none(), "{:?}", active.error);
-    assert!(active.active);
-    assert_eq!(active.agy_version.as_deref(), Some("1.5.27"));
-    assert!(active.snapshot_at.is_some());
+    assert!(active.active && active.snapshot_at.is_none());
+    assert_eq!(
+        active.error.unwrap().details.unwrap()["reason"],
+        "shared_login_quota_unsafe"
+    );
     let path = write_binary("1.5.26");
-    let error = query(Some(&path), 5, None).error.unwrap();
-    assert!(error.message.contains("1.5.27"));
+    let error = version(&path, 5).unwrap_err();
+    assert!(error.to_string().contains(MINIMUM_VERSION_LABEL), "{error}");
 }
 
 #[test]
@@ -200,8 +218,10 @@ fn detects_stderr_only_invalid_grant_from_fake_agy() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let error = usage(&path, 5, &mut entry("active", true), None).unwrap_err();
-    assert!(matches!(error, CoreError::CredentialInvalid(_)));
+    let mut row = entry("isolated", false);
+    row.agy_version = Some(if cfg!(unix) { "1.5.27" } else { "1.6.0" }.into());
+    let error = usage(&path, 5, &mut row, dir.path()).unwrap_err();
+    assert!(matches!(error, CoreError::CredentialInvalid(_)), "{error}");
     assert_eq!(
         error.exit_code(),
         acct_protocol::ExitCode::CredentialInvalid
@@ -213,7 +233,7 @@ fn detects_stderr_only_invalid_grant_from_fake_agy() {
 fn kills_fake_agy_if_usage_stops_responding() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(windows)]
-    let (name, script) = ("agy.cmd", "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.5.27& exit /b 0)\r\n:waiting\r\ngoto waiting\r\n");
+    let (name, script) = ("agy.cmd", "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.6.0& exit /b 0)\r\n:waiting\r\ngoto waiting\r\n");
     #[cfg(unix)]
     let (name, script) = (
         "agy",
@@ -226,23 +246,50 @@ fn kills_fake_agy_if_usage_stops_responding() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let entry = query(Some(&path), 1, None);
-    assert_eq!(entry.agy_version.as_deref(), Some("1.5.27"));
+    let entry = query(Some(&path), 1, Some(("isolated", dir.path())));
+    assert_eq!(
+        entry.agy_version.as_deref(),
+        Some(if cfg!(unix) { "1.5.27" } else { "1.6.0" })
+    );
     assert_eq!(entry.error.unwrap().message, "AGY usage timed out");
 }
 
 const MOCK: &str = r####"
 use std::{env, fs, path::PathBuf, process};
 
+fn maybe_launch_helper(base: &std::path::Path) {
+    if base.join("launch-failing-helper").exists() {
+        // The wrapper returns valid quota and exits zero before the owned helper fails.
+        process::Command::new(env::current_exe().unwrap()).arg("failed-helper")
+            .stdin(process::Stdio::null()).stdout(process::Stdio::null())
+            .stderr(process::Stdio::null()).spawn().unwrap();
+    }
+}
+
 fn main() {
     let base = env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let args: Vec<String> = env::args().skip(1).collect();
     let first = args.first().map(String::as_str).unwrap_or_default();
+    if first == "failed-helper" {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        fs::write(base.join("helper-failed"), b"1").unwrap();
+        process::exit(17);
+    }
+    if args.get(1).is_some_and(|arg| arg == "models") {
+        maybe_launch_helper(&base);
+        return;
+    }
     if first == "--version" {
-        print!("1.5.27");
+        if base.join("serial-check").exists() {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).create(true).open(base.join("version-calls"))
+                .unwrap().write_all(b"1").unwrap();
+        }
+        print!("{}", if base.join("unified-fixture").exists() { "1.6.4" } else if cfg!(unix) { "1.5.27" } else { "1.6.0" });
         return;
     }
     if args.get(1).is_some_and(|arg|arg=="login") {
+        fs::write(base.join("native-status-called"), b"1").unwrap();
         let root=PathBuf::from(first.strip_prefix("--gemini_dir=").unwrap());
         assert!(root.ends_with("home/.gemini"));
         assert_eq!(args[2..], ["--status".to_string()]);
@@ -266,7 +313,11 @@ fn main() {
     fs::OpenOptions::new().append(true).create(true).open(base.join("usage-calls"))
         .unwrap().write_all(b"1").unwrap();
     assert_eq!(args[1..], ["usage".to_string(), "--json".to_string()]);
-    let token = dir.join("antigravity-cli/antigravity-oauth-token");
+    let token = dir.join(if cfg!(windows) || base.join("unified-fixture").exists() {
+        "antigravity-cli/antigravity-oauth-token-unified"
+    } else {
+        "antigravity-cli/antigravity-oauth-token"
+    });
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -278,19 +329,67 @@ fn main() {
     assert_eq!(env::var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").unwrap(), "1");
     fs::write(base.join("query-dir"), dir.display().to_string()).unwrap();
     let raw = fs::read_to_string(&token).unwrap();
+    let serial = base.join("serial-check").exists();
+    let running = base.join("usage-running");
+    if serial {
+        // create_new proves two synthetic usage processes never overlap.
+        fs::OpenOptions::new().write(true).create_new(true).open(&running).unwrap();
+        fs::OpenOptions::new().append(true).create(true).open(base.join("usage-order"))
+            .unwrap().write_all(if raw.contains("original-other") { b"O" } else { b"W" }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
     if let Ok(message) = fs::read_to_string(base.join("reject")) {
         eprintln!("{message}");
         process::exit(4);
     }
     assert!(raw.contains("original"));
-    fs::write(
-        &token,
-        raw.replace("original", "rotated").replace("old-access", "new-access"),
-    )
-    .unwrap();
+    if base.join("remove-credential").exists() {
+        fs::remove_file(&token).unwrap();
+    } else if !base.join("keep-credential").exists() {
+        fs::write(
+            &token,
+            raw.replace("original", "rotated").replace("old-access", "new-access"),
+        )
+        .unwrap();
+    }
+    if base.join("alternate-layout").exists() {
+        // Actual native writeback migrated the private profile, not just
+        // added an extra credential next to the staged one.
+        let other = dir.join("antigravity-cli/antigravity-oauth-token");
+        let mut written = fs::read_to_string(&token).unwrap();
+        if base.join("alternate-wrong-owner").exists() {
+            written = written.replace("other@example.test", "unrelated@example.test");
+        }
+        if base.join("alternate-wrong-route").exists() {
+            written = written.replace("consumer", "gcp");
+        }
+        fs::remove_file(&token).unwrap();
+        fs::write(other, written).unwrap();
+        if base.join("alternate-unknown").exists() { process::exit(17); }
+    }
+    if base.join("second-conflict").exists() {
+        let second = dir.join(if cfg!(windows) {"jetski-standalone-oauth-token-unified"} else {"jetski-standalone-oauth-token"});
+        fs::write(second, &raw).unwrap();
+    }
+    if base.join("sparse-cli-other-email").exists() || base.join("sparse-cli-other-route").exists() {
+        let second = dir.join(if cfg!(windows) {"jetski-standalone-oauth-token-unified"} else {"jetski-standalone-oauth-token"});
+        fs::write(&token, r#"{"token":{"refresh_token":"rotated-other","access_token":"new-access"}}"#).unwrap();
+        let alternate = if base.join("sparse-cli-other-email").exists() {
+            r#"{"id_token_email":"unrelated@example.test","token":{"refresh_token":"rotated-other","access_token":"new-access"}}"#
+        } else {
+            r#"{"id_token_email":"other@example.test","auth_method":"gcp","project_id":"unrelated-project","token":{"refresh_token":"rotated-other","access_token":"new-access"}}"#
+        };
+        fs::write(second, alternate).unwrap();
+    }
+    if base.join("change-identity").exists() {
+        let written = fs::read_to_string(&token).unwrap();
+        fs::write(&token, written.replace("other@example.test", "unrelated@example.test")).unwrap();
+    }
     if base.join("damage-rotation").exists() && raw.contains("original-backup") {
         fs::write(&token, b"{").unwrap();
     }
+    if serial { fs::remove_file(&running).unwrap(); }
+    maybe_launch_helper(&base);
     print!("{}", fs::read_to_string(base.join("usage.json")).unwrap());
 }
 "####;
@@ -339,6 +438,8 @@ fn queries_saved_accounts_in_private_dirs_and_persists_the_queried_slot() {
             &file,
             encode_json(&json!({
                 "id_token_email": email,
+                "id_token": fixture_jwt(email),
+                "auth_method": "consumer",
                 "token": { "refresh_token": refresh, "access_token": "old-access" }
             }))
             .unwrap(),
@@ -369,10 +470,11 @@ fn queries_saved_accounts_in_private_dirs_and_persists_the_queried_slot() {
             .collect::<Vec<_>>(),
         [("current", true), ("saved", false)]
     );
-    assert!(
-        entries.iter().all(|entry| entry.error.is_none()),
-        "{entries:?}"
+    assert_eq!(
+        entries[0].error.as_ref().unwrap().details.as_ref().unwrap()["reason"],
+        "shared_login_quota_unsafe"
     );
+    assert!(entries[1].error.is_none(), "{entries:?}");
     let isolated_dir = PathBuf::from(fs::read_to_string(temp.path().join("query-dir")).unwrap());
     assert!(!isolated_dir.exists());
 
@@ -395,7 +497,10 @@ fn queries_saved_accounts_in_private_dirs_and_persists_the_queried_slot() {
     assert!(slot.error.is_none(), "{:?}", slot.error);
     assert_eq!(slot.alias, "other");
     assert!(!slot.active);
-    assert_eq!(slot.agy_version.as_deref(), Some("1.5.27"));
+    assert_eq!(
+        slot.agy_version.as_deref(),
+        Some(if cfg!(unix) { "1.5.27" } else { "1.6.0" })
+    );
     let mut vault = store.load().unwrap();
     let token = &vault.slot(&primary).unwrap().token_payload.token;
     assert_eq!(token.refresh_token, "rotated");
@@ -425,62 +530,59 @@ fn queries_saved_accounts_in_private_dirs_and_persists_the_queried_slot() {
 fn isolated_usage_challenges_keep_an_imported_slot_until_a_plain_grant_error() {
     use crate::agy::slots::{import, AccountStatus, CredentialHealth};
     use serde_json::json;
-
-    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-    let paths = Paths::from_dirs(
-        temp.path().join("home"),
-        temp.path().join("data"),
-        None,
-        None,
-    );
-    let source = temp.path().join("import-token.json");
-    fs::write(
-        &source,
-        json!({
-            "id_token_email": "saved@example.test",
-            "token": {"refresh_token": "original"}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    import(&paths, &source, Some("saved")).unwrap();
-    let store = AgyStore::new(&paths);
-    let _lock = store.lock_clear().unwrap();
-    let mut vault = store.load().unwrap();
-    let id = vault.credentials[0].credential_id.clone();
-    assert_eq!(vault.credentials[0].health, CredentialHealth::Unverified);
-    fs::write(temp.path().join("usage.json"), SAMPLE).unwrap();
-    let binary = mock_agy(temp.path());
-    let response = temp.path().join("reject");
-    for message in [
-        "invalid_grant. Visit https://accounts.google.com/appeal?rapt=fixture-secret",
-        "invalid_grant. Account verification required.",
+    for (message, challenge) in [
+        (
+            "invalid_grant. Visit https://accounts.google.com/appeal?rapt=fixture-secret",
+            true,
+        ),
+        ("invalid_grant. Account verification required.", true),
+        ("invalid_grant", false),
     ] {
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let paths = Paths::from_dirs(
+            temp.path().join("home"),
+            temp.path().join("data"),
+            None,
+            None,
+        );
+        let source = temp.path().join("import-token.json");
+        fs::write(
+            &source,
+            json!({"id_token_email":"saved@example.test","token":{"refresh_token":"original"}})
+                .to_string(),
+        )
+        .unwrap();
+        import(&paths, &source, Some("saved")).unwrap();
+        let store = AgyStore::new(&paths);
+        let _lock = store.lock_clear().unwrap();
+        let mut vault = store.load().unwrap();
+        let id = vault.credentials[0].credential_id.clone();
+        let original = vault.credentials[0].token_payload.clone();
+        assert_eq!(vault.credentials[0].health, CredentialHealth::Unverified);
+        fs::write(temp.path().join("usage.json"), SAMPLE).unwrap();
+        let binary = mock_agy(temp.path());
+        fs::write(temp.path().join("reject"), message).unwrap();
         vault.accounts[0].status = AccountStatus::Ok;
         store.save(&vault).unwrap();
-        fs::write(&response, message).unwrap();
         let mut entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
         let error = entries.remove(1).error.unwrap();
-        assert_eq!(error.code, acct_protocol::error_codes::PREFLIGHT_BLOCKED);
-        assert_eq!(error.details, Some(json!({"reason": "action_required"})));
-        assert!(!error.message.contains("fixture-secret"));
         vault = store.load().unwrap();
-        assert_eq!(vault.accounts[0].status, AccountStatus::ValidationRequired);
-        assert_eq!(
-            vault.slot(&id).unwrap().health,
-            CredentialHealth::Unverified
-        );
+        if challenge {
+            assert_eq!(error.code, acct_protocol::error_codes::PREFLIGHT_BLOCKED);
+            assert_eq!(error.details, Some(json!({"reason":"action_required"})));
+            assert!(!error.message.contains("fixture-secret"));
+            assert_eq!(vault.accounts[0].status, AccountStatus::ValidationRequired);
+            assert_eq!(
+                vault.slot(&id).unwrap().health,
+                CredentialHealth::Unverified
+            );
+        } else {
+            assert_eq!(error.code, acct_protocol::error_codes::CREDENTIAL_INVALID);
+            assert_eq!(vault.slot(&id).unwrap().health, CredentialHealth::Revoked);
+            assert_eq!(vault.accounts[0].status, AccountStatus::Revoked);
+        }
+        assert!(store.acquire_grant(&original).is_err());
     }
-
-    fs::write(response, "invalid_grant").unwrap();
-    let mut entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
-    assert_eq!(
-        entries.remove(1).error.unwrap().code,
-        acct_protocol::error_codes::CREDENTIAL_INVALID
-    );
-    let vault = store.load().unwrap();
-    assert_eq!(vault.slot(&id).unwrap().health, CredentialHealth::Revoked);
-    assert_eq!(vault.accounts[0].status, AccountStatus::Revoked);
 }
 
 fn import_token(
@@ -497,8 +599,9 @@ fn import_token(
     let raw = crate::vault::encode_json(&json!({
         "auth_method": auth_method,
         "id_token_email": "work@example.test",
-        "project_id": "gcp-project-1",
-        "location": "us-central1",
+        "id_token": fixture_jwt("work@example.test"),
+        "project_id": (auth_method != "consumer").then_some("gcp-project-1"),
+        "location": (auth_method != "consumer").then_some("us-central1"),
         "user_tier": "standard",
         "token": {"refresh_token": refresh, "access_token": "old-access"}
     }))
@@ -509,19 +612,8 @@ fn import_token(
 }
 
 #[test]
-fn business_slots_without_a_consumer_quota_summary_keep_the_credential() {
-    use crate::agy::slots::CredentialHealth;
-
-    for (method, response) in [
-        (
-            "gcp",
-            r#"{"status":"SUCCESS","message":"no quota summary is available for this account","command":{"data":{"groups":[]}}}"#,
-        ),
-        (
-            "business",
-            r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#,
-        ),
-    ] {
+fn business_slots_are_project_metadata_without_native_usage() {
+    for method in ["gcp", "business"] {
         let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let paths = Paths::from_dirs(
             temp.path().join("home"),
@@ -531,86 +623,29 @@ fn business_slots_without_a_consumer_quota_summary_keep_the_credential() {
         );
         let store = AgyStore::new(&paths);
         import_token(temp.path(), method, "original");
-        let id = store.load().unwrap().credentials[0].credential_id.clone();
-        fs::write(temp.path().join("usage.json"), response).unwrap();
         let binary = mock_agy(temp.path());
-
         let _lock = store.lock_clear().unwrap();
-        let entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
-        let entry = entries
-            .iter()
-            .find(|entry| entry.alias == "work")
-            .expect("the saved business account is queried");
-        assert!(entry.error.is_none(), "{:?}", entry.error);
-        assert_eq!(entry.auth_method.as_deref(), Some(method));
-        assert_eq!(entry.project_id.as_deref(), Some("gcp-project-1"));
-        assert_eq!(entry.location.as_deref(), Some("us-central1"));
-        assert_eq!(entry.user_tier.as_deref(), Some("standard"));
-        assert_eq!(
-            entry.billing_note.as_deref(),
-            Some("GCP project billing (fallback)")
+        let before = store.load().unwrap();
+        let rows = query_all_with(&store, &binary, None, &[], 5).unwrap();
+        let row = rows.iter().find(|row| row.alias == "work").unwrap();
+        assert_eq!(row.source, AgyQuotaSource::ProjectBilling);
+        assert!(row.error.is_none() && row.snapshot_at.is_none());
+        assert_eq!(row.buckets, AgyQuotaBuckets::default());
+        let mut vault = store.load().unwrap();
+        let target = QuotaTarget::preferred(&vault, &vault.accounts[0]);
+        let rows = query_isolated_targets(
+            &store,
+            &mut vault,
+            &[target],
+            &SharedQuota::new(&before, None).unwrap(),
+            &binary,
+            &Err(CoreError::blocked("missing native version")),
+            5,
         );
-        assert_eq!(entry.buckets, AgyQuotaBuckets::default());
-        assert!(entry.snapshot_at.is_some());
-        assert_eq!(
-            store.load().unwrap().slot(&id).unwrap().health,
-            CredentialHealth::Unverified
-        );
-
-        // A plain grant error still revokes the business slot.
-        fs::write(temp.path().join("reject"), "invalid_grant").unwrap();
-        let entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
-        let entry = entries.iter().find(|entry| entry.alias == "work").unwrap();
-        assert_eq!(
-            entry.error.as_ref().unwrap().code,
-            acct_protocol::error_codes::CREDENTIAL_INVALID
-        );
-        assert_eq!(
-            store.load().unwrap().slot(&id).unwrap().health,
-            CredentialHealth::Revoked
-        );
+        assert_eq!(rows[0].source, AgyQuotaSource::ProjectBilling);
+        assert!(!temp.path().join("usage-calls").exists());
+        assert_eq!(store.load().unwrap().credentials, before.credentials);
     }
-}
-
-#[test]
-fn business_account_challenges_stay_action_required_without_a_quota_summary() {
-    use crate::agy::slots::CredentialHealth;
-
-    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-    let paths = Paths::from_dirs(
-        temp.path().join("home"),
-        temp.path().join("data"),
-        None,
-        None,
-    );
-    let store = AgyStore::new(&paths);
-    import_token(temp.path(), "business", "original");
-    let id = store.load().unwrap().credentials[0].credential_id.clone();
-    fs::write(
-        temp.path().join("usage.json"),
-        r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        temp.path().join("reject"),
-        "no quota summary is available. Account verification required.",
-    )
-    .unwrap();
-    let binary = mock_agy(temp.path());
-    let _lock = store.lock_clear().unwrap();
-    let entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
-    let entry = entries.iter().find(|entry| entry.alias == "work").unwrap();
-    let error = entry.error.as_ref().unwrap();
-    assert_eq!(error.code, acct_protocol::error_codes::PREFLIGHT_BLOCKED);
-    assert_eq!(
-        error.details,
-        Some(serde_json::json!({"reason": "action_required"}))
-    );
-    assert!(entry.billing_note.is_none());
-    assert_eq!(
-        store.load().unwrap().slot(&id).unwrap().health,
-        CredentialHealth::Unverified
-    );
 }
 
 #[test]
@@ -661,13 +696,13 @@ fn the_active_entry_reads_business_metadata_from_the_live_token() {
     assert_eq!(active.location.as_deref(), Some("us-central1"));
     assert_eq!(active.user_tier.as_deref(), Some("standard"));
     assert!(active.error.is_none(), "{:?}", active.error);
-    // A business account with real consumer buckets keeps them.
-    assert!(active.buckets.gemini_weekly.is_some());
-    assert!(active.billing_note.is_none());
+    assert_eq!(active.source, AgyQuotaSource::ProjectBilling);
+    assert_eq!(active.buckets, AgyQuotaBuckets::default());
+    assert!(active.billing_note.is_some());
 }
 
 #[test]
-fn a_success_status_never_hides_challenges_behind_the_business_fallback() {
+fn a_success_status_never_hides_consumer_credential_challenges() {
     use crate::agy::slots::CredentialHealth;
 
     for (response, code, health) in [
@@ -695,7 +730,7 @@ fn a_success_status_never_hides_challenges_behind_the_business_fallback() {
             None,
         );
         let store = AgyStore::new(&paths);
-        import_token(temp.path(), "business", "original");
+        import_token(temp.path(), "consumer", "original");
         let id = store.load().unwrap().credentials[0].credential_id.clone();
         fs::write(temp.path().join("usage.json"), response).unwrap();
         let binary = mock_agy(temp.path());
@@ -747,7 +782,7 @@ fn offline_entries_report_unknown_availability_from_the_vault_alone() {
     }
 
     // No AGY binary is reachable: offline mode must never look for one.
-    let entries = offline_entries(&paths).unwrap();
+    let entries = offline_entries_with(&paths, no_active_fixture).unwrap();
     assert_eq!(
         entries
             .iter()
@@ -774,7 +809,7 @@ fn offline_entries_report_unknown_availability_from_the_vault_alone() {
     let work = vault.credentials[0].credential_id.clone();
     vault.revoke_slot(&work).unwrap();
     store.save(&vault).unwrap();
-    let entries = offline_entries(&paths).unwrap();
+    let entries = offline_entries_with(&paths, no_active_fixture).unwrap();
     let work = entries.iter().find(|entry| entry.alias == "work").unwrap();
     assert_eq!(
         work.error.as_ref().unwrap().code,
@@ -789,7 +824,7 @@ fn offline_entries_report_unknown_availability_from_the_vault_alone() {
         .unwrap()
         .disabled = true;
     store.save(&vault).unwrap();
-    let entries = offline_entries(&paths).unwrap();
+    let entries = offline_entries_with(&paths, no_active_fixture).unwrap();
     let other = entries.iter().find(|entry| entry.alias == "other").unwrap();
     assert_eq!(
         other.error.as_ref().unwrap().code,
@@ -812,7 +847,7 @@ fn offline_entries_never_create_local_state() {
         None,
         None,
     );
-    let entries = offline_entries(&paths).unwrap();
+    let entries = offline_entries_with(&paths, no_active_fixture).unwrap();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].active);
     assert_eq!(entries[0].error.as_ref().unwrap().code, "OFFLINE");
@@ -833,7 +868,7 @@ fn offline_entries_never_create_local_state() {
     import(&paths, &file, Some("work")).unwrap();
     let lock = paths.data_dir.join("operation.lock");
     fs::remove_file(&lock).unwrap();
-    let entries = offline_entries(&paths).unwrap();
+    let entries = offline_entries_with(&paths, no_active_fixture).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1].alias, "work");
     assert!(!lock.exists());
@@ -900,6 +935,8 @@ fn job_fixture_with_sibling_refresh(sibling_refresh: &str) -> JobFixture {
             &file,
             crate::vault::encode_json(&serde_json::json!({
                 "id_token_email": email,
+                "id_token": fixture_jwt(email),
+                "auth_method": "consumer",
                 "token": {"refresh_token": refresh, "access_token": "old-access"},
             }))
             .unwrap(),
@@ -919,6 +956,7 @@ fn job_fixture_with_sibling_refresh(sibling_refresh: &str) -> JobFixture {
     fs::write(temp.path().join("usage.json"), SAMPLE).unwrap();
     let binding = JobBinding {
         job_id: "job".into(),
+        codex_owner: None,
         provider: acct_protocol::AccountProvider::Agy,
         alias: "work".into(),
         home_dir: crate::journal::home_string(
@@ -941,11 +979,47 @@ fn job_fixture_with_sibling_refresh(sibling_refresh: &str) -> JobFixture {
 }
 
 #[test]
+fn pending_unverified_refresh_blocks_native_quota_before_staging() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let mut vault = store.load().unwrap();
+    let source = vault.slot(&f.primary).unwrap().clone();
+    let mut pending = source.token_payload.clone();
+    pending.token.refresh_token = "synthetic-unverified-refresh".into();
+    vault
+        .pending_refresh
+        .insert(source.refresh_hash.clone(), pending);
+    store.save(&vault).unwrap();
+    let mut row = entry("work", false);
+    let result = run_isolated_usage(
+        &store,
+        &vault,
+        Path::new("unusable-fake-binary"),
+        1,
+        &f.primary,
+        &mut row,
+    );
+    assert!(
+        matches!(result, Err(CoreError::PreflightBlocked { message, .. }) if message.contains("pending unverified refresh"))
+    );
+    assert_eq!(store.load().unwrap().slot(&f.primary).unwrap(), &source);
+    assert!(!f.paths.data_dir.join("quota").exists());
+}
+
+#[test]
 fn job_queries_read_the_exact_bound_credential_and_list_alternatives() {
     let f = job_fixture();
     let store = AgyStore::new(&f.paths);
     let binary = mock_agy(f._temp.path());
-    let entries = query_for_job_with(&f.paths, &f.binding, false, 5, Some(&binary)).unwrap();
+    let entries = query_for_job_with(
+        &f.paths,
+        &f.binding,
+        false,
+        5,
+        Some(&binary),
+        no_active_fixture,
+    )
+    .unwrap();
     assert_eq!(
         entries
             .iter()
@@ -953,7 +1027,10 @@ fn job_queries_read_the_exact_bound_credential_and_list_alternatives() {
             .collect::<Vec<_>>(),
         [("work", false), ("other", false)]
     );
-    assert_eq!(entries[0].agy_version.as_deref(), Some("1.5.27"));
+    assert_eq!(
+        entries[0].agy_version.as_deref(),
+        Some(if cfg!(unix) { "1.5.27" } else { "1.6.0" })
+    );
     assert!(entries[0].buckets.gemini_weekly.is_some());
     // The bound slot rotated; the preferred sibling was never queried.
     let vault = store.load().unwrap();
@@ -964,6 +1041,57 @@ fn job_queries_read_the_exact_bound_credential_and_list_alternatives() {
     assert_eq!(sibling.token_payload.token.refresh_token, "backup");
     assert_eq!(sibling.token_payload.token.access_token, "old-access");
     assert!(!entries[0].active);
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_quota_stages_exact_layout_and_rejects_mixed_rotation() {
+    use crate::agy::slots::UnixLayout;
+    for mixed in [false, true] {
+        let f = job_fixture();
+        let store = AgyStore::new(&f.paths);
+        let base = f._temp.path();
+        fs::write(base.join("unified-fixture"), b"1").unwrap();
+        let live = fs::read(base.join("work-original.json")).unwrap();
+        let shared = f.paths.gemini_dir().join(UnixLayout::Unified.cli());
+        crate::vault::atomic_write(&shared, &live).unwrap();
+        let marker = shared.with_file_name("antigravity-oauth-token-unified-session");
+        fs::write(&marker, b"").unwrap();
+        let binary = mock_agy(base);
+        if mixed {
+            fs::write(base.join("second-conflict"), b"1").unwrap();
+        }
+        let _lock = store.lock_clear().unwrap();
+        let before = store.load().unwrap();
+        let rows =
+            query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+        assert_eq!(rows[0].agy_version.as_deref(), Some("1.6.4"));
+        let queried = PathBuf::from(fs::read_to_string(base.join("query-dir")).unwrap());
+        assert_eq!(fs::read(&shared).unwrap(), live);
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        assert!(!f.paths.gemini_dir().join(UnixLayout::Legacy.cli()).exists());
+        assert!(!base.join("active-usage").exists());
+        assert!(!base.join("native-status-called").exists());
+        assert!(!queried.join(UnixLayout::Legacy.cli()).exists());
+        let after = store.load().unwrap();
+        if mixed {
+            assert!(rows[0].error.is_some());
+            assert!(rows[0].quota_identity.is_none());
+            assert_eq!(after.credentials, before.credentials);
+            assert!(queried.join(UnixLayout::Unified.cli()).exists());
+            assert!(queried.join(UnixLayout::Legacy.desktop()).exists());
+        } else {
+            assert!(rows[0].error.is_none());
+            let account = after.select_account("other").unwrap();
+            let slot = after.preferred_route(&account).unwrap();
+            assert_eq!(slot.token_payload.token.refresh_token, "rotated-other");
+            assert_eq!(
+                rows[0].quota_identity.as_deref(),
+                Some(slot.credential_id.as_str())
+            );
+            assert!(!queried.exists());
+        }
+    }
 }
 
 #[test]
@@ -986,7 +1114,8 @@ fn job_queries_reuse_the_account_query_and_query_other_bound_credentials() {
     missing.credential_id = Some("missing-credential".into());
     missing.home_dir = managed_home("missing-credential");
     let bindings = [f.binding.clone(), sibling, missing];
-    let (entries, jobs) = query_all_with_jobs_with(&f.paths, &bindings, 5, Some(&binary)).unwrap();
+    let (entries, jobs) =
+        query_all_with_jobs_with(&f.paths, &bindings, 5, Some(&binary), no_active_fixture).unwrap();
 
     let work = entries.iter().find(|entry| entry.alias == "work").unwrap();
     assert!(work.buckets.gemini_weekly.is_some());
@@ -1049,7 +1178,8 @@ fn job_queries_mark_the_bound_alias_even_when_the_account_has_a_healthy_slot() {
         }
         store.save(&vault).unwrap();
         // Offline keeps the query away from any AGY binary.
-        let entries = query_for_job(&f.paths, &binding, true, 5).unwrap();
+        let entries =
+            query_for_job_with(&f.paths, &binding, true, 5, None, no_active_fixture).unwrap();
         let primary = &entries[0];
         assert_eq!(primary.alias, "work");
         let error = primary.error.as_ref().unwrap();
@@ -1113,7 +1243,8 @@ fn offline_job_query_does_not_create_run_directories_or_locks() {
     let f = job_fixture();
     let path = f.paths.data_dir.join("operation.lock");
     fs::remove_file(&path).unwrap();
-    let entries = query_for_job(&f.paths, &f.binding, true, 1).unwrap();
+    let entries =
+        query_for_job_with(&f.paths, &f.binding, true, 1, None, no_active_fixture).unwrap();
     assert_eq!(entries[0].error.as_ref().unwrap().code, "OFFLINE");
     assert!(!path.exists());
     assert!(!f.paths.agy_homes_dir().exists());
@@ -1146,6 +1277,68 @@ fn direct_project_is_not_a_missing_quota_even_without_agy() {
 }
 
 #[test]
+fn direct_batch_shares_version_and_serializes_independent_rotations() {
+    let f = job_fixture_with_sibling_refresh("original-backup");
+    let store = AgyStore::new(&f.paths);
+    fs::write(f._temp.path().join("serial-check"), "").unwrap();
+    let binary = mock_agy(f._temp.path());
+    let _lock = store.lock_clear().unwrap();
+    let rows = query_direct_with(
+        &store,
+        None,
+        &["work".into(), "other".into()],
+        5,
+        Some(&binary),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row.error.is_none() && row.quota_identity.is_some()));
+    assert_eq!(
+        fs::read(f._temp.path().join("version-calls")).unwrap(),
+        b"1"
+    );
+    assert_eq!(fs::read(f._temp.path().join("usage-calls")).unwrap(), b"11");
+    assert_eq!(fs::read(f._temp.path().join("usage-order")).unwrap(), b"WO");
+    assert!(!f._temp.path().join("usage-running").exists());
+}
+
+#[test]
+fn isolated_quota_never_refreshes_the_shared_live_slot() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let _lock = store.lock_clear().unwrap();
+    let mut vault = store.load().unwrap();
+    let account = vault
+        .visible_accounts()
+        .into_iter()
+        .find(|account| account.alias == "work")
+        .unwrap();
+    let target = QuotaTarget::preferred(&vault, &account);
+    let id = target.slot_id.clone().unwrap();
+    let before = vault.slot(&id).unwrap().refresh_hash.clone();
+    let rows = query_isolated_targets(
+        &store,
+        &mut vault,
+        &[target],
+        &SharedQuota {
+            live_slot: Some(id.clone()),
+            live_hash: None,
+        },
+        &f._temp.path().join("must-not-start"),
+        &Ok("1.6.0".into()),
+        1,
+    );
+    assert_eq!(rows[0].error.as_ref().unwrap().code, "PREFLIGHT_BLOCKED");
+    assert!(rows[0].quota_identity.is_none());
+    assert_eq!(
+        store.load().unwrap().slot(&id).unwrap().refresh_hash,
+        before
+    );
+}
+
+#[test]
 fn direct_selected_agy_usage_leaves_active_and_unselected_slots_alone() {
     let f = job_fixture();
     let store = AgyStore::new(&f.paths);
@@ -1156,6 +1349,18 @@ fn direct_selected_agy_usage_leaves_active_and_unselected_slots_alone() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].alias, "other");
     assert!(!rows[0].active && rows[0].error.is_none());
+    let vault = store.load().unwrap();
+    let other = vault
+        .visible_accounts()
+        .into_iter()
+        .find(|a| a.alias == "other")
+        .unwrap();
+    assert_eq!(
+        rows[0].quota_identity.as_deref(),
+        vault
+            .preferred_route(&other)
+            .map(|slot| slot.credential_id.as_str())
+    );
     assert!(!f._temp.path().join("active-usage").exists());
     assert_eq!(fs::read(f._temp.path().join("usage-calls")).unwrap(), b"1");
 }
@@ -1185,7 +1390,7 @@ fn corrupt_rotation_is_retained_and_does_not_discard_other_quota_entries() {
     let binary = mock_agy(f._temp.path());
     let _lock = store.lock_clear().unwrap();
     let entries = query_all_with(&store, &binary, None, &[], 5).unwrap();
-    assert!(entries[0].error.is_none());
+    assert!(entries[0].error.is_some());
     assert!(entries[1]
         .error
         .as_ref()
@@ -1248,72 +1453,445 @@ fn interrupted_rotation_rejects_quota_before_creating_a_query_home_or_spawning()
 }
 
 #[test]
-fn confirmed_native_channel_drift_clears_the_active_alias_without_mutating_the_vault() {
-    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-    let paths = Paths::from_dirs(
-        temp.path().join("home"),
-        temp.path().join("data"),
-        None,
-        None,
+fn shared_current_quota_never_invokes_native_usage_or_status() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
+    let _lock = store.lock_clear().unwrap();
+    let before = store.load().unwrap();
+    let rows = query_direct_with(&store, Some(&live), &["work".into()], 5, Some(&binary)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.active && row.snapshot_at.is_none() && row.quota_identity.is_none());
+    assert_eq!(
+        row.error.as_ref().unwrap().details.as_ref().unwrap()["reason"],
+        "shared_login_quota_unsafe"
     );
-    let store = AgyStore::new(&paths);
-    let gcp = import_token(temp.path(), "gcp", "original");
-    let live = crate::vault::encode_json(&gcp).unwrap();
-    let binary = mock_agy(temp.path());
+    assert!(!f._temp.path().join("active-usage").exists());
+    assert!(!f._temp.path().join("usage-calls").exists());
+    assert!(!f._temp.path().join("native-status-called").exists());
+    assert_eq!(store.load().unwrap().credentials, before.credentials);
+}
+
+#[test]
+fn isolated_quota_rejects_changed_identity_and_keeps_original_grant() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    fs::write(f._temp.path().join("change-identity"), b"1").unwrap();
+    let _lock = store.lock_clear().unwrap();
+    let before = store.load().unwrap();
+    let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
+    let rows = query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+    assert!(rows[0].error.is_some());
+    assert!(rows[0].quota_identity.is_none());
+    let after = store.load().unwrap();
+    let (_, original) = before.resolve_switch_target("other").unwrap();
+    assert_eq!(
+        after.slot(&original.credential_id).unwrap().token_payload,
+        original.token_payload
+    );
+    let pending = &after.pending_refresh[&original.refresh_hash];
+    assert_eq!(pending.id_token_email, "unrelated@example.test");
+    assert_eq!(pending.token.refresh_token, "rotated-other");
+    assert!(!f._temp.path().join("active-usage").exists());
+    assert!(after.requires_pending_verification(after.slot(&original.credential_id).unwrap()));
+}
+
+#[test]
+fn isolated_quota_distinguishes_missing_credential_from_unchanged_identity() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    let _lock = store.lock_clear().unwrap();
+    let before = store.load().unwrap();
+    let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
+    let expected = before.select_account("other").unwrap();
+    let id = before
+        .preferred_route(&expected)
+        .unwrap()
+        .credential_id
+        .clone();
+    let keep = f._temp.path().join("keep-credential");
+    fs::write(&keep, b"1").unwrap();
+    let rows = query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+    assert!(rows[0].error.is_none());
+    assert_eq!(rows[0].quota_identity.as_deref(), Some(id.as_str()));
+    assert!(rows[0].buckets.gemini_5h.is_some());
+    assert_eq!(store.load().unwrap().credentials, before.credentials);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir.join("verify"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    fs::remove_file(keep).unwrap();
+    fs::write(f._temp.path().join("remove-credential"), b"1").unwrap();
+    let rows = query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+    assert!(rows[0]
+        .error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("removed the isolated quota credential"));
+    assert!(rows[0].quota_identity.is_none());
+    assert_eq!(store.load().unwrap().credentials, before.credentials);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir.join("verify"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn quota_two_file_sources_must_agree_and_isolated_conflict_preserves_vault() {
+    use super::super::slots::{read_quota_file_sources, JETSKI_TOKEN_PATH, TOKEN_PATH};
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
+    let other = fs::read(f._temp.path().join("other-original-other.json")).unwrap();
+    let dir = f._temp.path().join("both");
+    fs::create_dir_all(dir.join(TOKEN_PATH).parent().unwrap()).unwrap();
+    fs::write(dir.join(TOKEN_PATH), &live).unwrap();
+    fs::write(dir.join(JETSKI_TOKEN_PATH), &other).unwrap();
+    assert!(read_quota_file_sources(&dir, false, None).is_err());
+    fs::write(dir.join(JETSKI_TOKEN_PATH), &live).unwrap();
+    assert!(read_quota_file_sources(&dir, false, None)
+        .unwrap()
+        .is_some());
+    fs::remove_file(dir.join(TOKEN_PATH)).unwrap();
+    assert!(read_quota_file_sources(&dir, true, None).is_err());
+    let _lock = store.lock_clear().unwrap();
+    let before = store.load().unwrap();
+    fs::write(f._temp.path().join("second-conflict"), b"1").unwrap();
+    let rows = query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+    assert!(
+        rows[0].error.is_some()
+            && rows[0].quota_identity.is_none()
+            && rows[0].snapshot_at.is_none()
+    );
+    assert_eq!(rows[0].buckets, AgyQuotaBuckets::default());
+    assert_eq!(store.load().unwrap().credentials, before.credentials);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir.join("verify"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn quota_shared_guard_refuses_duplicate_ids_and_known_rotation_chain() {
+    use super::super::slots::refresh_hash;
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
     let _lock = store.lock_clear().unwrap();
     let saved = store.load().unwrap();
-    fs::write(temp.path().join("usage.json"), SAMPLE).unwrap();
-    for (native, expected, project) in [
-        ("Logged in as fixture (Google OAuth).", "consumer", None),
-        (
-            "Logged in as fixture (Project: another-project, Location: global).",
-            "gcp",
-            Some("another-project"),
-        ),
-    ] {
-        fs::write(temp.path().join("login-status"), native).unwrap();
-        let entries = query_all_with(&store, &binary, Some(&live), &[], 5).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].active);
-        assert_eq!(entries[0].alias, "active");
-        assert_eq!(entries[0].auth_method.as_deref(), Some(expected));
-        assert_eq!(entries[0].project_id.as_deref(), project);
-        assert!(entries[0].error.is_none());
-        assert!(!entries[1].active);
-        assert_eq!(entries[1].alias, "work");
-        assert!(entries[1].error.is_some());
-        assert!(!temp.path().join("usage-calls").exists());
-        assert_eq!(store.load().unwrap().credentials, saved.credentials);
+    for pending in [false, true] {
+        let mut vault = saved.clone();
+        let other = vault.select_account("other").unwrap();
+        let id = vault.preferred_route(&other).unwrap().credential_id.clone();
+        let old = parse_cli_token(&live).unwrap();
+        let old_hash = refresh_hash(&old);
+        let slot = vault
+            .credentials
+            .iter_mut()
+            .find(|s| s.credential_id == id)
+            .unwrap();
+        if pending {
+            vault
+                .pending_refresh
+                .insert(old_hash, slot.token_payload.clone());
+        } else {
+            slot.token_payload.token.refresh_token = old.token.refresh_token.clone();
+            slot.refresh_hash = refresh_hash(&slot.token_payload);
+        }
+        store.save(&vault).unwrap();
+        let rows =
+            query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+        assert_eq!(rows[0].error.as_ref().unwrap().code, "PREFLIGHT_BLOCKED");
+        assert!(rows[0].quota_identity.is_none());
+        assert!(!f._temp.path().join("usage-calls").exists());
+        assert_eq!(store.load().unwrap().credentials, vault.credentials);
     }
-    for (stdout, stderr) in [
-        (
-            "Logged in as other@example.test (Project: gcp-project-1, Location: global).",
-            "",
-        ),
-        (
-            "Logged in as work@example.test (Project: gcp-project-1, Location: global).",
-            "Logged in as Google OAuth.",
-        ),
-    ] {
-        fs::write(temp.path().join("login-status"), stdout).unwrap();
-        fs::write(temp.path().join("login-stderr"), stderr).unwrap();
-        let entries = query_all_with(&store, &binary, Some(&live), &[], 5).unwrap();
-        assert_eq!(entries[0].alias, "active");
-        assert!(entries[0].auth_method.is_none());
-        assert!(entries[0].project_id.is_none());
-        assert!(!entries[1].active);
-        assert_eq!(store.load().unwrap().credentials, saved.credentials);
+}
+
+#[test]
+fn sparse_cli_cannot_hide_other_source_identity_or_route_conflicts() {
+    for marker in ["sparse-cli-other-email", "sparse-cli-other-route"] {
+        let f = job_fixture();
+        let store = AgyStore::new(&f.paths);
+        let binary = mock_agy(f._temp.path());
+        let live = fs::read(f._temp.path().join("work-original.json")).unwrap();
+        let _lock = store.lock_clear().unwrap();
+        let mut before = store.load().unwrap();
+        let id = before
+            .preferred_route(&before.select_account("other").unwrap())
+            .unwrap()
+            .credential_id
+            .clone();
+        before
+            .credentials
+            .iter_mut()
+            .find(|slot| slot.credential_id == id)
+            .unwrap()
+            .token_payload
+            .auth_method = Some(super::super::slots::AuthMethod::Consumer);
+        store.save(&before).unwrap();
+        fs::write(f._temp.path().join(marker), b"1").unwrap();
+        let rows =
+            query_direct_with(&store, Some(&live), &["other".into()], 5, Some(&binary)).unwrap();
+        let row = &rows[0];
+        assert!(row.error.is_some(), "{marker}");
+        assert!(
+            row.quota_identity.is_none() && row.snapshot_at.is_none() && row.billing_note.is_none()
+        );
+        assert_eq!(row.buckets, AgyQuotaBuckets::default());
+        let after = store.load().unwrap();
+        let original = before.slot(&id).unwrap();
+        assert_eq!(
+            after.slot(&id).unwrap().token_payload,
+            original.token_payload
+        );
+        assert!(after.requires_pending_verification(after.slot(&id).unwrap()));
+        let pending = &after.pending_refresh[&original.refresh_hash];
+        assert_eq!(pending.token.refresh_token, "rotated-other");
+        if marker == "sparse-cli-other-email" {
+            assert_eq!(pending.id_token_email, "unrelated@example.test");
+        } else {
+            assert_eq!(pending.project_id.as_deref(), Some("unrelated-project"));
+        }
     }
-    fs::remove_file(temp.path().join("login-stderr")).unwrap();
-    fs::write(
-        temp.path().join("login-status"),
-        "Logged in as work@example.test (Project: gcp-project-1, Location: global).",
-    )
-    .unwrap();
-    let entries = query_all_with(&store, &binary, Some(&live), &[], 5).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert!(entries[0].active);
-    assert_eq!(entries[0].alias, "work");
-    assert_eq!(entries[0].location.as_deref(), Some("global"));
-    assert_eq!(store.load().unwrap().credentials, saved.credentials);
+}
+
+#[test]
+fn isolated_quota_holds_exact_grant_through_persistence_and_fences_unknown_or_rotation() {
+    for mode in ["keep-credential", "rotate", "remove-credential"] {
+        let f = job_fixture();
+        let store = AgyStore::new(&f.paths);
+        let second_paths = Paths::from_dirs(
+            f._temp.path().join("home"),
+            f._temp.path().join("copied-data"),
+            None,
+            None,
+        );
+        crate::vault::create_private_dir(&second_paths.data_dir).unwrap();
+        let copy = AgyStore::new(&second_paths);
+        let binary = mock_agy(f._temp.path());
+        if mode != "rotate" {
+            fs::write(f._temp.path().join(mode), b"1").unwrap();
+        }
+        let _lock = store.lock_clear().unwrap();
+        let mut vault = store.load().unwrap();
+        let slot = vault.slot(&f.primary).unwrap().clone();
+        let other = vault.slot(&f.sibling).unwrap().token_payload.clone();
+        let mut row = entry("work", false);
+        row.agy_version = Some(version(&binary, 5).unwrap());
+        let query = run_isolated_usage(&store, &vault, &binary, 5, &f.primary, &mut row).unwrap();
+        assert_eq!(fs::read(f._temp.path().join("usage-calls")).unwrap(), b"1");
+        assert!(copy.acquire_grant(&slot.token_payload).is_err());
+        assert!(copy.acquire_grant(&other).is_ok());
+        let persisted = persist_usage(&store, &mut vault, query);
+        assert_eq!(persisted.is_ok(), mode != "remove-credential");
+        assert_eq!(
+            copy.acquire_grant(&slot.token_payload).is_ok(),
+            mode == "keep-credential"
+        );
+        if mode == "rotate" {
+            let current = store
+                .load()
+                .unwrap()
+                .slot(&f.primary)
+                .unwrap()
+                .token_payload
+                .clone();
+            assert_ne!(
+                current.token.refresh_token,
+                slot.token_payload.token.refresh_token
+            );
+            assert!(copy.acquire_grant(&current).is_ok());
+        }
+        assert!(copy.acquire_grant(&other).is_ok());
+    }
+}
+
+#[test]
+fn successful_native_exit_with_invalid_quota_response_cannot_clear_original_grant() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    fs::write(f._temp.path().join("keep-credential"), b"1").unwrap();
+    fs::write(f._temp.path().join("usage.json"), b"{").unwrap();
+    let _lock = store.lock_clear().unwrap();
+    let mut vault = store.load().unwrap();
+    let original = vault.slot(&f.primary).unwrap().token_payload.clone();
+    let mut row = entry("work", false);
+    row.agy_version = Some(version(&binary, 5).unwrap());
+    let query = run_isolated_usage(&store, &vault, &binary, 5, &f.primary, &mut row).unwrap();
+    assert!(!query.completed);
+    assert!(persist_usage(&store, &mut vault, query).is_err());
+    assert!(store.acquire_grant(&original).is_err());
+}
+
+// Unlike a malformed RPC response, this response is valid; only the subprocess
+// outcome distinguishes it from the already-covered positive, unchanged grant.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn valid_quota_from_zero_exit_wrapper_does_not_clear_grant_after_helper_failure() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let binary = mock_agy(f._temp.path());
+    fs::write(f._temp.path().join("keep-credential"), b"1").unwrap();
+    fs::write(f._temp.path().join("launch-failing-helper"), b"1").unwrap();
+    let _lock = store.lock_clear().unwrap();
+    let mut vault = store.load().unwrap();
+    let original = vault.slot(&f.primary).unwrap().token_payload.clone();
+    let mut row = entry("work", false);
+    row.agy_version = Some(version(&binary, 5).unwrap());
+    let query = run_isolated_usage(&store, &vault, &binary, 5, &f.primary, &mut row).unwrap();
+    assert!(f._temp.path().join("helper-failed").is_file());
+    assert!(!query.completed);
+    assert!(matches!(
+        persist_usage(&store, &mut vault, query),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(store.acquire_grant(&original).is_err());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn native_refresh_needs_successful_tree_as_well_as_root_status() {
+    use crate::agy::slots::{AgyCliRunner, NativeAgyRunner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let binary = mock_agy(dir.path());
+    let cli = NativeAgyRunner { binary: &binary };
+    // This tests only the native call. Production separately verifies the newly
+    // written access token and identity before considering the original grant complete.
+    cli.refresh(dir.path()).unwrap();
+    fs::write(dir.path().join("launch-failing-helper"), b"1").unwrap();
+    assert!(matches!(
+        cli.refresh(dir.path()),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(dir.path().join("helper-failed").is_file());
+}
+
+#[test]
+fn missing_quota_binary_releases_grant_for_next_real_dispatch() {
+    let f = job_fixture();
+    let store = AgyStore::new(&f.paths);
+    let missing = f
+        ._temp
+        .path()
+        .join(format!("nonexistent-agy{}", std::env::consts::EXE_SUFFIX));
+    let _lock = store.lock_clear().unwrap();
+    let mut vault = store.load().unwrap();
+    let original = vault.slot(&f.primary).unwrap().token_payload.clone();
+    let mut row = entry("work", false);
+    row.agy_version = Some(if cfg!(windows) { "1.6.0" } else { "1.5.27" }.into());
+    assert!(matches!(
+        run_isolated_usage(&store, &vault, &missing, 5, &f.primary, &mut row),
+        Err(CoreError::ProviderNotStarted(_))
+    ));
+    assert!(fs::read_dir(f.paths.data_dir.join("verify"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(store.acquire_grant(&original).is_ok());
+    let binary = mock_agy(f._temp.path());
+    fs::write(f._temp.path().join("keep-credential"), b"1").unwrap();
+    let query = run_isolated_usage(&store, &vault, &binary, 5, &f.primary, &mut row).unwrap();
+    assert!(query.completed);
+    persist_usage(&store, &mut vault, query).unwrap();
+    assert!(store.acquire_grant(&original).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_quota_accepts_single_alternate_only_with_positive_identity_route_and_terminal() {
+    use crate::agy::slots::UnixLayout;
+    use crate::agy::slots::{AgyCliRunner, AgyIdentity, CredentialHealth, UserInfoClient};
+    struct ConfirmKnownLayout;
+    impl AgyCliRunner for ConfirmKnownLayout {
+        fn refresh(&self, dir: &Path) -> Result<(), CoreError> {
+            let mut token = crate::agy::slots::read_isolated_token(dir)?.unwrap();
+            token.token.access_token = "new-access".into();
+            crate::agy::slots::write_isolated_token(dir, &token)
+        }
+    }
+    impl UserInfoClient for ConfirmKnownLayout {
+        fn userinfo(&self, access: &str) -> Result<AgyIdentity, CoreError> {
+            assert_eq!(access, "new-access");
+            Ok(AgyIdentity {
+                email: "other@example.test".into(),
+                sub: "fixture-other@example.test".into(),
+            })
+        }
+    }
+    for mode in [
+        "success",
+        "imported-unverified-subject",
+        "alternate-wrong-owner",
+        "alternate-wrong-route",
+        "alternate-unknown",
+    ] {
+        let f = job_fixture();
+        let store = AgyStore::new(&f.paths);
+        let base = f._temp.path();
+        fs::write(base.join("unified-fixture"), b"1").unwrap();
+        fs::write(base.join("alternate-layout"), b"1").unwrap();
+        if mode != "success" {
+            fs::write(base.join(mode), b"1").unwrap();
+        }
+        let binary = mock_agy(base);
+        let _lock = store.lock_clear().unwrap();
+        let mut vault = store.load().unwrap();
+        let id = vault.credentials[2].credential_id.clone();
+        if mode == "imported-unverified-subject" {
+            let slot = vault.slot(&id).unwrap();
+            assert_eq!(slot.health, CredentialHealth::Unverified);
+            assert_eq!(slot.last_verified_at, 0);
+        } else {
+            store
+                .verify_slot(&mut vault, &id, &ConfirmKnownLayout, &ConfirmKnownLayout)
+                .expect("synthetic verification succeeds");
+            assert_eq!(vault.slot(&id).unwrap().health, CredentialHealth::Valid);
+            assert!(vault.slot(&id).unwrap().last_verified_at > 0);
+        }
+        let original = vault.slot(&id).unwrap().token_payload.clone();
+        let mut row = entry("other", false);
+        row.agy_version = Some("1.6.4".into());
+        let query = run_isolated_usage(&store, &vault, &binary, 5, &id, &mut row).unwrap();
+        let profile = query.dir.path().to_owned();
+        assert!(profile.join(UnixLayout::Legacy.cli()).is_file());
+        assert!(!profile.join(UnixLayout::Unified.cli()).exists());
+        let result = persist_usage(&store, &mut vault, query);
+        let saved = store.load().unwrap();
+        if mode == "success" {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(
+                saved.slot(&id).unwrap().token_payload.token.refresh_token,
+                "rotated-other"
+            );
+            assert!(!profile.exists());
+        } else {
+            let error = result.expect_err("unconfirmed alternate must fail");
+            if mode == "imported-unverified-subject" {
+                assert!(matches!(error, CoreError::RecoveryRequired(_)));
+                assert!(error
+                    .to_string()
+                    .contains("previously verified authorization"));
+            }
+            assert_eq!(saved.slot(&id).unwrap().token_payload, original);
+            assert!(profile.exists());
+        }
+        assert!(store.acquire_grant(&original).is_err());
+    }
 }

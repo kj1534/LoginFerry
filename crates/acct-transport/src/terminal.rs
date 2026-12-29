@@ -8,7 +8,10 @@ use std::{
     path::Path,
 };
 
-use acct_protocol::{AccountProvider, AccountScope};
+use acct_protocol::{
+    valid_agy_credential_identity, AccountProvider, AccountScope, AgyLoginBilling,
+    SharedLoginIntent,
+};
 
 use crate::{
     client::{provider_name, scope_name},
@@ -21,11 +24,21 @@ use crate::{
 /// What the new terminal should run once it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAction {
+    /// Start a previously reviewed Host in its own current-user foreground terminal.
+    HostRun {
+        host_id: String,
+        endpoint: std::net::SocketAddr,
+        discoverable: bool,
+    },
+    /// Run the locally enrolled Agent in a current-user foreground terminal.
+    AgentRun { binding: acct_peer::AgentBinding },
     /// Guide the user through `acct accounts login <provider> <alias> [--scope <scope>]`.
     LoginAccount {
         provider: AccountProvider,
         alias: String,
         scope: Option<AccountScope>,
+        intent: Option<acct_protocol::SharedLoginIntent>,
+        agy_attempt: Option<String>,
     },
 }
 
@@ -35,19 +48,115 @@ impl TerminalAction {
         alias: impl Into<String>,
         scope: Option<AccountScope>,
     ) -> Self {
+        Self::login_bound(provider, alias, scope, None)
+    }
+    pub fn login_bound(
+        provider: AccountProvider,
+        alias: impl Into<String>,
+        scope: Option<AccountScope>,
+        intent: Option<acct_protocol::SharedLoginIntent>,
+    ) -> Self {
+        Self::login_with_attempt(provider, alias, scope, intent, None)
+    }
+    pub fn login_with_attempt(
+        provider: AccountProvider,
+        alias: impl Into<String>,
+        scope: Option<AccountScope>,
+        intent: Option<SharedLoginIntent>,
+        agy_attempt: Option<String>,
+    ) -> Self {
         Self::LoginAccount {
             provider,
             alias: alias.into(),
             scope,
+            intent,
+            agy_attempt,
         }
+    }
+
+    /// The SSH terminal uses the documented AGY device-code/manual browser
+    /// route only for subscription or unbound AGY login. Local and explicitly
+    /// selected WSL terminals keep their existing browser behavior; GCP billing
+    /// and region transitions have distinct interactive login semantics.
+    fn acct_args_for_target(&self, target: &NodeTarget) -> Result<Vec<String>, TransportError> {
+        let mut args = self.acct_args()?;
+        if matches!(target, NodeTarget::Ssh { .. })
+            && matches!(
+                self,
+                Self::LoginAccount {
+                    provider: AccountProvider::Agy,
+                    intent: None
+                        | Some(SharedLoginIntent::Agy {
+                            billing: AgyLoginBilling::Subscription,
+                            ..
+                        }),
+                    ..
+                }
+            )
+        {
+            args.push("--no-browser".into());
+        }
+        Ok(args)
     }
 
     fn acct_args(&self) -> Result<Vec<String>, TransportError> {
         match self {
+            Self::AgentRun { binding } => {
+                if [
+                    &binding.device_id,
+                    &binding.host_id,
+                    &binding.host_fingerprint,
+                    &binding.client_fingerprint,
+                ]
+                .into_iter()
+                .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(TransportError::invalid_target(
+                        "invalid Agent enrollment identity",
+                    ));
+                }
+                Ok(vec![
+                    "agent".into(),
+                    "run".into(),
+                    "--expect-device-id".into(),
+                    binding.device_id.clone(),
+                    "--expect-host-id".into(),
+                    binding.host_id.clone(),
+                    "--expect-endpoint".into(),
+                    binding.endpoint.to_string(),
+                    "--expect-host-pin".into(),
+                    binding.host_fingerprint.clone(),
+                    "--expect-client-fingerprint".into(),
+                    binding.client_fingerprint.clone(),
+                ])
+            }
+            Self::HostRun {
+                host_id,
+                endpoint,
+                discoverable,
+            } => {
+                if host_id.len() != 64 || !host_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(TransportError::invalid_target("invalid Host identity"));
+                }
+                let mut args = vec![
+                    "host".into(),
+                    "run".into(),
+                    "--expect-host-id".into(),
+                    host_id.clone(),
+                    "--expect-listen".into(),
+                    endpoint.to_string(),
+                ];
+                if *discoverable {
+                    args.push("--discoverable".into());
+                }
+                Ok(args)
+            }
             Self::LoginAccount {
                 provider,
                 alias,
                 scope,
+                intent,
+                agy_attempt,
             } => {
                 let alias = validate_alias(alias)?;
                 let mut args = vec![
@@ -60,12 +169,148 @@ impl TerminalAction {
                     args.push("--scope".to_owned());
                     args.push(scope_name(*scope).to_owned());
                 }
+                args.extend(login_intent_args(*provider, *scope, intent.as_ref(), true)?);
+                args.extend(login_attempt_args(
+                    *provider,
+                    *scope,
+                    intent.as_ref(),
+                    agy_attempt.as_deref(),
+                )?);
                 Ok(args)
             }
         }
     }
 }
 
+/// Build the same explicit login preconditions for both JSON and terminal
+/// calls; never silently fall back to unbound login when a peer is too old.
+pub(crate) fn login_intent_args(
+    provider: AccountProvider,
+    scope: Option<AccountScope>,
+    intent: Option<&SharedLoginIntent>,
+    interactive: bool,
+) -> Result<Vec<String>, TransportError> {
+    let shared = scope.is_none_or(|scope| scope == AccountScope::Desktop);
+    let args = match intent {
+        None => vec![],
+        Some(SharedLoginIntent::New | SharedLoginIntent::Reauthorize(_))
+            if provider != AccountProvider::Codex || !shared =>
+        {
+            return Err(TransportError::invalid_target(
+                "bound Codex login requires the shared Codex scope",
+            ));
+        }
+        Some(SharedLoginIntent::New) => vec!["--expect-new".into()],
+        Some(SharedLoginIntent::Reauthorize(owner)) => {
+            if owner.len() != 64 || !owner.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(TransportError::invalid_target(
+                    "invalid expected Codex owner",
+                ));
+            }
+            vec!["--expected-owner".into(), owner.clone()]
+        }
+        Some(SharedLoginIntent::AgyRegion {
+            billing,
+            source_identity,
+        }) => {
+            if !matches!(
+                billing,
+                AgyLoginBilling::Gcp {
+                    location: Some(_),
+                    ..
+                }
+            ) || !valid_agy_credential_identity(source_identity)
+            {
+                return Err(TransportError::invalid_target(
+                    "invalid AGY source credential or destination region",
+                ));
+            }
+            let mut args = agy_billing_args(provider, scope, billing, None, interactive)?;
+            args.extend(["--agy-region-from".into(), source_identity.clone()]);
+            args
+        }
+        Some(SharedLoginIntent::Agy {
+            billing,
+            expected_identity,
+        }) => agy_billing_args(
+            provider,
+            scope,
+            billing,
+            expected_identity.as_deref(),
+            interactive,
+        )?,
+    };
+    Ok(args)
+}
+
+fn agy_billing_args(
+    provider: AccountProvider,
+    scope: Option<AccountScope>,
+    billing: &AgyLoginBilling,
+    expected_identity: Option<&str>,
+    interactive: bool,
+) -> Result<Vec<String>, TransportError> {
+    if provider != AccountProvider::Agy || scope == Some(AccountScope::Headless) {
+        return Err(TransportError::invalid_target(
+            "AGY billing options require the shared AGY login",
+        ));
+    }
+    if !billing.is_valid() || expected_identity.is_some_and(|v| !valid_agy_credential_identity(v)) {
+        return Err(TransportError::invalid_target(
+            "invalid AGY billing route or credential identity",
+        ));
+    }
+    let mut args = match billing {
+        AgyLoginBilling::Subscription => {
+            vec!["--agy-billing".into(), "subscription".into()]
+        }
+        AgyLoginBilling::Gcp {
+            project_id,
+            location,
+        } => {
+            if !interactive {
+                return Err(TransportError::invalid_target(
+                    "AGY GCP billing login requires an interactive terminal",
+                ));
+            }
+            let mut args = vec![
+                "--agy-billing".into(),
+                "gcp".into(),
+                "--agy-project".into(),
+                project_id.clone(),
+            ];
+            if let Some(region) = location {
+                args.extend(["--agy-location".into(), region.clone()]);
+            }
+            args
+        }
+    };
+    if let Some(identity) = expected_identity {
+        args.extend(["--agy-expected-identity".into(), identity.to_owned()]);
+    }
+    Ok(args)
+}
+pub(crate) fn login_attempt_args(
+    provider: AccountProvider,
+    scope: Option<AccountScope>,
+    intent: Option<&SharedLoginIntent>,
+    attempt: Option<&str>,
+) -> Result<Vec<String>, TransportError> {
+    let Some(id) = attempt else { return Ok(vec![]) };
+    if provider != AccountProvider::Agy
+        || scope == Some(AccountScope::Headless)
+        || !matches!(
+            intent,
+            Some(SharedLoginIntent::Agy { .. } | SharedLoginIntent::AgyRegion { .. })
+        )
+        || !valid_agy_credential_identity(id)
+    {
+        return Err(TransportError::invalid_target(
+            "an AGY login attempt requires a valid explicit AGY billing selection",
+        ));
+    }
+    Ok(vec!["--agy-attempt".into(), id.into()])
+}
 /// Accept an account alias that is safe to pass as one argument on every platform.
 ///
 /// Desktop slots are user-named, so spaces and non-ASCII text are allowed; the value is always
@@ -99,7 +344,18 @@ pub fn terminal_command(
     action: Option<&TerminalAction>,
     local_acct_bin: Option<&Path>,
 ) -> Result<(OsString, Vec<OsString>), TransportError> {
-    let login = action.map(TerminalAction::acct_args).transpose()?;
+    if matches!(
+        action,
+        Some(TerminalAction::HostRun { .. } | TerminalAction::AgentRun { .. })
+    ) && !matches!(node.target, NodeTarget::Local)
+    {
+        return Err(TransportError::invalid_target(
+            "Host launch requires this local device",
+        ));
+    }
+    let login = action
+        .map(|action| action.acct_args_for_target(&node.target))
+        .transpose()?;
     match &node.target {
         NodeTarget::Local => {
             let shell = process::system_program("cmd.exe", "cmd.exe").into_os_string();
@@ -166,17 +422,44 @@ pub fn open_node_terminal(
     node: &ManagedNode,
     action: Option<&TerminalAction>,
     local_acct_bin: Option<&Path>,
-) -> Result<(), TransportError> {
+) -> Result<TerminalSession, TransportError> {
     let (program, args) = terminal_command(node, action, local_acct_bin)?;
     open_process(&program, &args)
 }
 
+/// A dropped observation handle never terminates the user's console.
+#[derive(Clone)]
+pub struct TerminalSession {
+    #[cfg(windows)]
+    process: std::sync::Arc<std::os::windows::io::OwnedHandle>,
+}
+impl std::fmt::Debug for TerminalSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TerminalSession")
+    }
+}
+impl TerminalSession {
+    pub fn exited(&self) -> Result<bool, TransportError> {
+        #[cfg(windows)]
+        {
+            process::console_exited(&self.process).map_err(|_| {
+                TransportError::terminal_failed("Could not check the terminal process")
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(TransportError::UnsupportedTarget)
+        }
+    }
+}
+
 /// Launch the executable in a new Windows console (using the system's default terminal host).
-pub fn open_process(program: &OsStr, args: &[OsString]) -> Result<(), TransportError> {
+pub fn open_process(program: &OsStr, args: &[OsString]) -> Result<TerminalSession, TransportError> {
     #[cfg(windows)]
     {
-        process::spawn_console(program, args)?;
-        Ok(())
+        Ok(TerminalSession {
+            process: std::sync::Arc::new(process::spawn_console(program, args)?),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -211,6 +494,217 @@ mod tests {
         args.iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn terminal_shared_login_preserves_explicit_bound_intent() {
+        let a = TerminalAction::login_bound(
+            AccountProvider::Codex,
+            "new slot",
+            Some(AccountScope::Desktop),
+            Some(acct_protocol::SharedLoginIntent::New),
+        );
+        assert_eq!(
+            a.acct_args().unwrap(),
+            [
+                "accounts",
+                "login",
+                "codex",
+                "new slot",
+                "--scope",
+                "desktop",
+                "--expect-new"
+            ]
+        );
+        let owner = "a".repeat(64);
+        let b = TerminalAction::login_bound(
+            AccountProvider::Codex,
+            "existing",
+            Some(AccountScope::Desktop),
+            Some(acct_protocol::SharedLoginIntent::Reauthorize(owner.clone())),
+        );
+        assert_eq!(
+            &b.acct_args().unwrap()[6..],
+            ["--expected-owner", owner.as_str()]
+        );
+        let unsafe_arg = TerminalAction::login_bound(
+            AccountProvider::Codex,
+            "existing",
+            Some(AccountScope::Desktop),
+            Some(acct_protocol::SharedLoginIntent::Reauthorize(
+                "not-a-hash".into(),
+            )),
+        );
+        assert!(unsafe_arg.acct_args().is_err());
+    }
+
+    #[test]
+    fn agy_terminal_login_keeps_selected_billing_route_and_original_identity() {
+        let id = "12345678-1234-4321-abcd-1234567890ab".to_owned();
+        let intent = SharedLoginIntent::Agy {
+            billing: AgyLoginBilling::Gcp {
+                project_id: "test-project".into(),
+                location: Some("eu".into()),
+            },
+            expected_identity: Some(id.clone()),
+        };
+        let action = TerminalAction::login_bound(
+            AccountProvider::Agy,
+            "fixture",
+            None,
+            Some(intent.clone()),
+        );
+        assert_eq!(
+            action.acct_args().unwrap(),
+            [
+                "accounts",
+                "login",
+                "agy",
+                "fixture",
+                "--agy-billing",
+                "gcp",
+                "--agy-project",
+                "test-project",
+                "--agy-location",
+                "eu",
+                "--agy-expected-identity",
+                &id
+            ]
+        );
+        let (_, args) = terminal_command(&node(wsl_target()), Some(&action), None).unwrap();
+        let command = strings(&args).join(" ");
+        assert!(
+            command.contains("--agy-billing")
+                && command.contains("test-project")
+                && command.contains(&id)
+        );
+        for (provider, scope, bad) in [
+            (AccountProvider::Codex, None, intent.clone()),
+            (AccountProvider::Agy, Some(AccountScope::Headless), intent),
+            (
+                AccountProvider::Agy,
+                None,
+                SharedLoginIntent::Agy {
+                    billing: AgyLoginBilling::Gcp {
+                        project_id: "--bad".into(),
+                        location: None,
+                    },
+                    expected_identity: None,
+                },
+            ),
+            (
+                AccountProvider::Agy,
+                None,
+                SharedLoginIntent::Agy {
+                    billing: AgyLoginBilling::Subscription,
+                    expected_identity: Some("not-an-id".into()),
+                },
+            ),
+        ] {
+            assert!(
+                TerminalAction::login_bound(provider, "fixture", scope, Some(bad))
+                    .acct_args()
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            TerminalAction::login_bound(
+                AccountProvider::Agy,
+                "fixture",
+                None,
+                Some(SharedLoginIntent::Agy {
+                    billing: AgyLoginBilling::Subscription,
+                    expected_identity: None
+                })
+            )
+            .acct_args()
+            .unwrap(),
+            [
+                "accounts",
+                "login",
+                "agy",
+                "fixture",
+                "--agy-billing",
+                "subscription"
+            ]
+        );
+        assert_eq!(
+            TerminalAction::login(AccountProvider::Agy, "fixture", None)
+                .acct_args()
+                .unwrap(),
+            ["accounts", "login", "agy", "fixture"]
+        );
+    }
+
+    #[test]
+    fn region_terminal_passes_source_uuid_and_exact_attempt_without_legacy_fallback() {
+        let source = "12345678-1234-4321-abcd-1234567890ab";
+        let attempt = "11111111-1111-4111-abcd-111111111111";
+        let intent = SharedLoginIntent::AgyRegion {
+            billing: AgyLoginBilling::Gcp {
+                project_id: "test-project".into(),
+                location: Some("eu".into()),
+            },
+            source_identity: source.into(),
+        };
+        let action = TerminalAction::login_with_attempt(
+            AccountProvider::Agy,
+            "new-eu",
+            None,
+            Some(intent.clone()),
+            Some(attempt.into()),
+        );
+        assert_eq!(
+            action.acct_args().unwrap(),
+            [
+                "accounts",
+                "login",
+                "agy",
+                "new-eu",
+                "--agy-billing",
+                "gcp",
+                "--agy-project",
+                "test-project",
+                "--agy-location",
+                "eu",
+                "--agy-region-from",
+                source,
+                "--agy-attempt",
+                attempt
+            ]
+        );
+        let (_, args) = terminal_command(&node(wsl_target()), Some(&action), None).unwrap();
+        let text = strings(&args).join(" ");
+        assert!(
+            text.contains(source) && text.contains(attempt) && text.contains("--agy-region-from")
+        );
+        assert!(TerminalAction::login_with_attempt(
+            AccountProvider::Codex,
+            "new",
+            None,
+            Some(intent.clone()),
+            Some(attempt.into())
+        )
+        .acct_args()
+        .is_err());
+        assert!(TerminalAction::login_with_attempt(
+            AccountProvider::Agy,
+            "new",
+            None,
+            Some(intent),
+            Some("bad".into())
+        )
+        .acct_args()
+        .is_err());
+        assert!(TerminalAction::login_with_attempt(
+            AccountProvider::Agy,
+            "legacy",
+            None,
+            None,
+            Some(attempt.into())
+        )
+        .acct_args()
+        .is_err());
     }
 
     #[test]
@@ -366,6 +860,111 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with("powershell.exe -NoLogo -NoProfile -NoExit -EncodedCommand "));
+    }
+
+    #[test]
+    fn ssh_agy_manual_browser_flag_is_target_and_billing_specific() {
+        let id = "12345678-1234-4321-abcd-1234567890ab";
+        let subscription = TerminalAction::login_bound(
+            AccountProvider::Agy,
+            "fixture",
+            None,
+            Some(SharedLoginIntent::Agy {
+                billing: AgyLoginBilling::Subscription,
+                expected_identity: Some(id.into()),
+            }),
+        );
+        let unbound = TerminalAction::login(AccountProvider::Agy, "fixture", None);
+        let gcp = TerminalAction::login_bound(
+            AccountProvider::Agy,
+            "fixture",
+            None,
+            Some(SharedLoginIntent::Agy {
+                billing: AgyLoginBilling::Gcp {
+                    project_id: "fixture-project".into(),
+                    location: Some("eu".into()),
+                },
+                expected_identity: Some(id.into()),
+            }),
+        );
+        let region = TerminalAction::login_bound(
+            AccountProvider::Agy,
+            "fixture",
+            None,
+            Some(SharedLoginIntent::AgyRegion {
+                billing: AgyLoginBilling::Gcp {
+                    project_id: "fixture-project".into(),
+                    location: Some("us".into()),
+                },
+                source_identity: id.into(),
+            }),
+        );
+        let codex = TerminalAction::login(AccountProvider::Codex, "fixture", None);
+        for (action, manual) in [
+            (&subscription, true),
+            (&unbound, true),
+            (&gcp, false),
+            (&region, false),
+            (&codex, false),
+        ] {
+            let original = action.acct_args().unwrap();
+            let mut expected = original.clone();
+            if manual {
+                expected.push("--no-browser".into());
+            }
+            assert_eq!(
+                action.acct_args_for_target(&ssh_target()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                action.acct_args_for_target(&NodeTarget::Local).unwrap(),
+                original
+            );
+            assert_eq!(
+                action.acct_args_for_target(&wsl_target()).unwrap(),
+                original
+            );
+            let mut remote = node(ssh_target());
+            let (_, args) = terminal_command(&remote, Some(action), None).unwrap();
+            // Exactly one acct attempt, then the shell stays open. An old CLI
+            // rejecting the new flag never retries without it.
+            let script = login_script("acct", &expected);
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                process::posix_remote_script(&script)
+            );
+            assert_eq!(script.matches("'accounts' 'login'").count(), 1);
+            remote.os_hint = Some("windows".into());
+            let (_, args) = terminal_command(&remote, Some(action), None).unwrap();
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                windows_remote_launch("acct.exe", &expected, true)
+            );
+            remote.os_hint = Some("wsl-windows".into());
+            let (_, args) = terminal_command(&remote, Some(action), None).unwrap();
+            assert_eq!(
+                args.last().unwrap().to_string_lossy(),
+                crate::windows_via_wsl(&windows_remote_launch("acct.exe", &expected, true))
+            );
+        }
+        assert_eq!(
+            unbound.acct_args_for_target(&ssh_target()).unwrap(),
+            ["accounts", "login", "agy", "fixture", "--no-browser"]
+        );
+        assert_eq!(
+            subscription.acct_args_for_target(&ssh_target()).unwrap(),
+            [
+                "accounts",
+                "login",
+                "agy",
+                "fixture",
+                "--agy-billing",
+                "subscription",
+                "--agy-expected-identity",
+                id,
+                "--no-browser"
+            ]
+        );
     }
 
     #[test]

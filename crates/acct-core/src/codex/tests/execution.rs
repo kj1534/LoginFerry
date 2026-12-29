@@ -17,7 +17,7 @@ use super::*;
 use crate::{
     codex::{
         headless::{
-            bind_job_entries, build_wakeup_plan_from, build_wakeup_plan_with_job_agy,
+            bind_job_entries_with_owner, build_wakeup_plan_from, build_wakeup_plan_with_job_agy,
             is_safe_session_id, jobs_resume, list_jobs, restart_hint, resume_command,
             validate_alias, wakeup_plan, Headless, RunTarget,
         },
@@ -29,6 +29,18 @@ use crate::{
 const MOCK: &str = r####"
 use std::{env, fs, io::{self, BufRead, Write}, path::PathBuf, thread, time::Duration};
 
+fn fail_helper() {
+    let mut child = std::process::Command::new(env::current_exe().unwrap());
+    child.arg("probe-helper-fail").stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child.process_group(0);
+    }
+    child.spawn().unwrap();
+}
+
 fn main() {
     for var in ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"] {
         assert!(env::var_os(var).is_none());
@@ -37,6 +49,8 @@ fn main() {
     assert!(home.is_dir());
     let args: Vec<_> = env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "app-server") {
+        if home.join("record-probes").exists() { fs::write(home.join("quota-called"), b"synthetic").unwrap(); }
+
         if home.join("stall").exists() {
             let mut child = std::process::Command::new(env::current_exe().unwrap()).arg("descendant").spawn().unwrap();
             fs::write(home.join("child-pid"), child.id().to_string()).unwrap();
@@ -62,9 +76,27 @@ fn main() {
         assert!(request.contains(r#""id":2"#) && request.contains("account/rateLimits/read"));
         writeln!(out, "{}", r#"{"id":2,"result":{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":1}},"rateLimitsByLimitId":{"codex":{"planType":"plus","primary":{"windowDurationMins":10080,"usedPercent":130},"weekly":{"window_minutes":300,"used_percent":18,"resets_at":4102444800}}}}}"#).unwrap();
         out.flush().unwrap();
+        if home.join("quota-helper-fail").exists() { fail_helper(); }
         return;
     }
     match args[0].as_str() {
+        "exec" => {
+            assert!(args.iter().any(|arg| arg == "--json"));
+            assert!(args.iter().any(|arg| arg == r#"cli_auth_credentials_store="file""#));
+            assert!(args.ends_with(&["read-only".into(), "Reply OK".into()]));
+            let mode = fs::read_to_string(home.join("warmup-mode")).unwrap_or_else(|_| "good".into());
+            fs::write(home.join("warmup-called"), b"synthetic").unwrap();
+            if mode == "text-only" { println!("OK"); return; }
+            println!("{}",r#"{"type":"thread.started","thread_id":"synthetic-thread"}"#);
+            println!("{}",r#"{"type":"turn.started"}"#);
+            println!("{}",r#"{"type":"item.completed","item":{"type":"agent_message","text":"sensitive-shaped-synthetic-text"}}"#);
+            if mode == "partial" {return;}
+            if mode == "turn-fail" {println!("{}",r#"{"type":"turn.failed","error":{"message":"synthetic failure"}}"#);return;}
+            println!("{}",r#"{"type":"turn.completed","usage":{"input_tokens":4,"cached_input_tokens":0,"output_tokens":2}}"#);
+            if mode == "root-fail" {std::process::exit(17);}
+            if mode == "helper-fail" {fail_helper();}
+        }
+        "probe-helper-fail" => { thread::sleep(Duration::from_millis(180)); std::process::exit(17); }
         "descendant" => thread::sleep(Duration::from_secs(60)),
         "login" => {
             assert_eq!(&args[1..], ["-c", r#"cli_auth_credentials_store="file""#]);
@@ -114,6 +146,154 @@ fn mock_binary(tmp: &TempDir) -> PathBuf {
     path
 }
 
+#[test]
+fn warmup_requires_this_turn_and_natural_tree_completion() {
+    let tmp = tempdir();
+    let h = headless(&tmp);
+    let home = h.init_headless_dir("slot").unwrap();
+    let options = QuotaOptions {
+        binary: Some(mock_binary(&tmp)),
+        timeout_secs: 5,
+        ..Default::default()
+    };
+    fs::write(home.join("record-probes"), b"synthetic").unwrap();
+    let aliases = ["slot".to_owned()];
+    fs::write(home.join("auth.json"), auth("slot", 70)).unwrap();
+    for _ in 0..2 {
+        let row = h.warmup(&aliases, &options).results.remove(0);
+        assert!(row.error.is_none(), "{row:?}");
+        assert!(home.join("quota-called").exists());
+        fs::remove_file(home.join("quota-called")).unwrap();
+    }
+    for (index, mode) in [
+        "text-only",
+        "partial",
+        "turn-fail",
+        "root-fail",
+        "helper-fail",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let raw = auth("slot", 71 + index as u8);
+        fs::write(home.join("auth.json"), &raw).unwrap();
+        fs::write(home.join("warmup-mode"), mode).unwrap();
+        let row = h.warmup(&aliases, &options).results.remove(0);
+        let error = row.error.expect(mode);
+        assert_eq!(error.code, "RECOVERY_REQUIRED", "{mode}: {error:?}");
+        assert!(!error.message.contains("sensitive-shaped-synthetic-text"));
+        assert!(
+            !home.join("quota-called").exists(),
+            "{mode} launched a second provider request"
+        );
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), raw);
+        fs::write(home.join("warmup-mode"), "good").unwrap();
+        fs::remove_file(home.join("warmup-called")).unwrap();
+        assert_eq!(
+            h.warmup(&aliases, &options)
+                .results
+                .remove(0)
+                .error
+                .unwrap()
+                .code,
+            "RECOVERY_REQUIRED"
+        );
+        assert!(
+            !home.join("warmup-called").exists(),
+            "uncertain grant was dispatched again"
+        );
+    }
+}
+
+#[test]
+fn bounded_warmup_cancels_only_definite_no_dispatch() {
+    let tmp = tempdir();
+    let h = headless(&tmp);
+    let home = h.init_headless_dir("slot").unwrap();
+    fs::write(home.join("auth.json"), auth("slot", 89)).unwrap();
+    let aliases = ["slot".to_owned()];
+    let run = |unknown| {
+        h.warmup_with(
+            &aliases,
+            |_| {
+                if unknown {
+                    return Err(CoreError::RecoveryRequired(
+                        "synthetic unconfirmed process outcome".into(),
+                    ));
+                }
+                crate::process::output_with_stderr_evidenced(
+                    &mut Command::new(tmp.path().join("missing")),
+                    "synthetic",
+                    3,
+                )
+                .map(|_| ())
+            },
+            |_, _| panic!("unstarted or failed warmup reached follow-up provider request"),
+        )
+    };
+    for _ in 0..2 {
+        let error = run(false).results.remove(0).error.unwrap();
+        assert_eq!(error.code, "PREFLIGHT_BLOCKED");
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({"provider_not_started":true}))
+        );
+    }
+    assert_eq!(
+        run(true).results.remove(0).error.unwrap().code,
+        "RECOVERY_REQUIRED"
+    );
+    assert_eq!(
+        run(false).results.remove(0).error.unwrap().code,
+        "RECOVERY_REQUIRED"
+    );
+}
+
+#[test]
+fn valid_rpc_without_natural_tree_completion_never_clears_grant() {
+    let tmp = tempdir();
+    let h = headless(&tmp);
+    let home = h.init_headless_dir("slot").unwrap();
+    let options = QuotaOptions {
+        binary: Some(mock_binary(&tmp)),
+        timeout_secs: 5,
+        ..Default::default()
+    };
+    fs::write(home.join("auth.json"), auth("slot", 95)).unwrap();
+    let request = || {
+        h.query_native_with("slot", &home, |actual| {
+            quota::query("slot", AccountScope::Headless, actual, &options)
+        })
+    };
+    for _ in 0..2 {
+        let row = request().unwrap();
+        assert_eq!(row.source, CodexQuotaSource::LiveRpc);
+        assert!(row.error.is_none(), "{row:?}");
+    }
+    fs::write(home.join("quota-helper-fail"), b"synthetic").unwrap();
+    let row = request().unwrap();
+    assert_ne!(row.source, CodexQuotaSource::LiveRpc);
+    assert_eq!(row.error.unwrap().code, "RECOVERY_REQUIRED");
+    fs::remove_file(home.join("quota-helper-fail")).unwrap();
+    assert!(matches!(request(), Err(CoreError::RecoveryRequired(_))));
+}
+
+fn bind_job_entries(
+    data: &Path,
+    provider: AccountProvider,
+    alias: &str,
+    home: &Path,
+    identity: Option<(Option<&str>, &str)>,
+    ids: BTreeSet<String>,
+) -> Result<(), CoreError> {
+    let owner =
+        (provider == AccountProvider::Codex).then(|| parse_auth(&auth(alias, 1)).unwrap().owner());
+    if provider == AccountProvider::Codex && !home.join("auth.json").exists() {
+        fs::write(home.join("auth.json"), auth(alias, 1)).unwrap();
+    }
+    bind_job_entries_with_owner(data, provider, alias, home, identity, owner.as_deref(), ids)
+}
+
 fn headless(tmp: &TempDir) -> Headless {
     Headless::new(
         &tmp.path().join("accounts"),
@@ -147,7 +327,7 @@ fn app_server_rpc_uses_real_stdio_and_normalizes_windows() {
         assert_eq!(five.remaining_pct, 82.0);
         assert_eq!(five.reset_at.as_deref(), Some("2100-01-01T00:00:00Z"));
         assert!(five.reset_in_secs.is_some());
-        assert_eq!(entry.windows.seven_day.unwrap().remaining_pct, 0.0);
+        assert!(entry.windows.seven_day.is_none()); // malformed 130% is unknown
     }
 }
 
@@ -240,7 +420,7 @@ fn rollout_is_sorted_by_mtime_then_selects_latest_valid_event() {
         assert_eq!(entry.plan.as_deref(), Some("business"));
         assert_eq!(entry.ordinary_usage_allowed, Some(true));
         assert_eq!(entry.windows.five_hour.unwrap().remaining_pct, 81.0);
-        assert_eq!(entry.windows.seven_day.unwrap().remaining_pct, 100.0);
+        assert!(entry.windows.seven_day.is_none()); // malformed negative percent is unknown
         assert!(entry.fallback_reason.is_some());
     }
 }
@@ -262,7 +442,15 @@ fn unavailable_quota_keeps_the_rollout_source_and_failure_details() {
         assert_eq!(entry.source, CodexQuotaSource::RolloutCache);
         assert!(entry.snapshot_at.is_none());
         assert!(entry.fallback_reason.is_some());
-        assert_eq!(entry.error.unwrap().code, "COMMAND_FAILED");
+        assert_eq!(quota::definitely_not_dispatched(&entry), !offline);
+        assert_eq!(
+            entry.error.unwrap().code,
+            if offline {
+                "COMMAND_FAILED"
+            } else {
+                "PREFLIGHT_BLOCKED"
+            }
+        );
     }
 }
 
@@ -356,6 +544,43 @@ fn rpc_times_out_kills_the_server_tree_and_falls_back() {
 }
 
 #[test]
+fn headless_reauthorization_rejects_wrong_identity_and_shared_grant_without_replacing_slot() {
+    let tmp = tempdir();
+    let desktop = tmp.path().join("desktop-auth");
+    fs::create_dir_all(&desktop).unwrap();
+    let headless = Headless::new(
+        &tmp.path().join("slots"),
+        &tmp.path().join("vault"),
+        &desktop,
+    )
+    .unwrap();
+    let home = headless.init_headless_dir("test-slot").unwrap();
+    let old = auth("same-account", 1);
+    fs::write(home.join("auth.json"), &old).unwrap();
+    headless.save("test-slot").unwrap();
+    let staged =
+        |raw: Vec<u8>| move |dir: &Path| crate::vault::atomic_write(&dir.join("auth.json"), &raw);
+    assert!(matches!(
+        headless.login_with("test-slot", staged(auth("other", 2))),
+        Err(CoreError::CredentialInvalid(_))
+    ));
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), old);
+    let shared = auth("same-account", 2);
+    fs::write(desktop.join("auth.json"), &shared).unwrap();
+    assert!(matches!(
+        headless.login_with("test-slot", staged(shared.clone())),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), old);
+    let fresh = auth("same-account", 3);
+    headless
+        .login_with("test-slot", staged(fresh.clone()))
+        .unwrap();
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), fresh);
+    assert_eq!(fs::read(desktop.join("auth.json")).unwrap(), shared);
+}
+
+#[test]
 fn headless_login_save_import_verify_and_remove_stay_isolated() {
     let tmp = tempdir();
     let binary = mock_binary(&tmp);
@@ -422,7 +647,8 @@ fn run_forwards_raw_streams_exit_and_environment_and_binds_jobs() {
     let tmp = tempdir();
     let binary = mock_binary(&tmp);
     let launcher = headless(&tmp);
-    launcher.init_headless_dir("slot").unwrap();
+    let home = launcher.init_headless_dir("slot").unwrap();
+    fs::write(home.join("auth.json"), auth("slot", 1)).unwrap();
     let data = tmp.path().join("data");
     let launch = |target, alias| {
         let mut cmd = Command::new(&binary);
@@ -442,6 +668,10 @@ fn run_forwards_raw_streams_exit_and_environment_and_binds_jobs() {
             .unwrap();
         assert_eq!(result.exit_code, 37);
         assert!(result.binding_error.is_none());
+        assert!(
+            result.token_persistence_error.is_some(),
+            "nonzero provider result preserves its old grant fence"
+        );
         assert_eq!(out, b"{\"job_id\":\"json-id\"}\r\n[cospan] job start-id started\r\nRestarted old-id as new job new-id\nstdout\xff");
         assert_eq!(err, b"stderr\xfe\r\n");
     };
@@ -457,12 +687,28 @@ fn run_forwards_raw_streams_exit_and_environment_and_binds_jobs() {
     assert!(jobs.bindings.iter().all(|binding| binding.alias == "slot"));
     assert_eq!(list_jobs(&data, Some(1)).unwrap().bindings.len(), 1);
     launcher.rename("slot", "renamed").unwrap();
+    let renamed_home = launcher.home("renamed").unwrap();
+    // The first synthetic nonzero child has an unresolved grant. A copied
+    // or renamed stale grant must not launch again; model a new independent
+    // authorization from the same account before testing job routing.
+    let mut old = Command::new(&binary);
+    old.args(["stream", "renamed"]);
+    assert!(launcher
+        .run_with_output(
+            RunTarget::ForJob("new-id"),
+            &mut old,
+            Vec::new(),
+            Vec::new()
+        )
+        .is_err());
+    fs::write(renamed_home.join("auth.json"), auth("slot", 2)).unwrap();
     launch(RunTarget::ForJob("new-id"), "renamed");
     assert!(list_jobs(&data, None)
         .unwrap()
         .bindings
         .iter()
         .all(|job| job.alias == "renamed"));
+    fs::write(renamed_home.join("auth.json"), auth("slot", 3)).unwrap();
     let args = [binary.into_os_string(), OsString::from("noop")];
     assert_eq!(
         launcher
@@ -482,7 +728,8 @@ fn run_binds_jobs_announced_on_stderr() {
     let tmp = tempdir();
     let binary = mock_binary(&tmp);
     let launcher = headless(&tmp);
-    launcher.init_headless_dir("slot").unwrap();
+    let home = launcher.init_headless_dir("slot").unwrap();
+    fs::write(home.join("auth.json"), auth("slot", 1)).unwrap();
     let mut cmd = Command::new(&binary);
     cmd.arg("stderr-stream");
     let mut out = Vec::new();
@@ -544,11 +791,13 @@ fn job_bindings_accept_legacy_entries_and_reject_other_providers() {
         alias: "slot".into(),
         credential_id: None,
         sub: None,
+        codex_owner: (provider != "agy").then(|| parse_auth(&auth("slot", 1)).unwrap().owner()),
         home_dir: home.into(),
         created_at: "2026-12-11T00:00:00Z".into(),
         resume_command: None,
         restart_hint: None,
     };
+    fs::write(home.join("auth.json"), auth("slot", 1)).unwrap();
     let mixed = json!({
         "codex-job": binding("codex-job", "codex", &home_dir),
         "agy-job": binding("agy-job", "agy", &home_dir),
@@ -593,6 +842,7 @@ fn warmup_executes_slots_in_parallel_and_keeps_partial_results() {
         },
         |alias, path| CodexQuotaEntry {
             alias: alias.into(),
+            quota_identity: None,
             scope: AccountScope::Headless,
             codex_home: path.display().to_string(),
             email: None,
@@ -637,6 +887,8 @@ fn job(job_id: &str, provider: AccountProvider, alias: &str, home: &str, at: &st
         home_dir: home.into(),
         sub: None,
         credential_id: None,
+        codex_owner: (provider == AccountProvider::Codex)
+            .then(|| parse_auth(&auth(alias, 1)).unwrap().owner()),
         created_at: at.into(),
         resume_command: None,
         restart_hint: None,
@@ -919,6 +1171,71 @@ fn jobs_resume_reads_the_bound_provider_and_plans_the_next_account() {
 }
 
 #[test]
+fn live_job_plan_gates_the_loaded_binding_only_and_offline_plan_never_takes_provider_gate() {
+    use acct_protocol::maintenance_cli::CliTool;
+    let tmp = tempdir();
+    let paths = Paths::from_dirs(tmp.path().to_owned(), tmp.path().join("data"), None, None);
+    let binding = |name: &str, provider: AccountProvider| JobBinding {
+        job_id: name.into(),
+        provider,
+        alias: "synthetic-unbound".into(),
+        home_dir: String::new(),
+        codex_owner: None,
+        sub: None,
+        credential_id: None,
+        created_at: "2026-12-01T00:00:00Z".into(),
+        resume_command: None,
+        restart_hint: None,
+    };
+    crate::codex::headless::store_jobs(
+        &paths.data_dir,
+        &BTreeMap::from([
+            (
+                "codex-fixture".to_string(),
+                binding("codex-fixture", AccountProvider::Codex),
+            ),
+            (
+                "agy-fixture".to_string(),
+                binding("agy-fixture", AccountProvider::Agy),
+            ),
+        ]),
+    )
+    .unwrap();
+    let exclusive = |tool: CliTool| {
+        drop(crate::maintenance_cli::managed_run_guard(&paths, tool).unwrap());
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(
+                tmp.path()
+                    .join(".loginferry-maintenance")
+                    .join(format!("{}.lock", tool.as_str())),
+            )
+            .unwrap();
+        file.try_lock().unwrap();
+        file
+    };
+    let codex_gate = exclusive(CliTool::Codex);
+    assert!(matches!(
+        jobs_resume(&paths, "codex-fixture", false, 1),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    // Unbound fixture deliberately has no credential/home, so even the live
+    // query path can produce its unavailable plan without launching Codex.
+    assert!(jobs_resume(&paths, "codex-fixture", true, 1).is_ok());
+    drop(codex_gate);
+    let agy_gate = exclusive(CliTool::Agy);
+    assert!(matches!(
+        jobs_resume(&paths, "agy-fixture", false, 1),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    let plan = jobs_resume(&paths, "codex-fixture", false, 1).unwrap();
+    assert_eq!(plan.provider, AccountProvider::Codex);
+    assert!(!plan.slot_available);
+    drop(agy_gate);
+}
+
+#[test]
 fn unsafe_session_ids_get_no_synthesized_commands() {
     for id in [
         "",
@@ -1078,15 +1395,9 @@ fn jobs_resume_reports_a_moved_binding_as_unavailable() {
     // The alias now resolves to a different home, so its quota says nothing about the job.
     assert!(!plan.slot_available);
     assert_eq!(plan.remaining_pct, None);
-    assert_eq!(plan.alternative_alias.as_deref(), Some("other"));
-    assert_eq!(
-        plan.restart_hint.as_deref(),
-        Some("acct run codex other -- cospan restart job-moved")
-    );
-    assert_eq!(
-        plan.resume_command,
-        "acct run codex --for-job job-moved -- cospan continue --id job-moved --wait --prompt \"Continue\""
-    );
+    assert!(plan.alternative_alias.is_none());
+    assert!(plan.restart_hint.is_none());
+    assert!(plan.resume_command.is_empty());
     // A moved binding has no trustworthy reset: another slot's window says nothing about
     // when this job's own home frees up again.
     assert_eq!(plan.wait_secs, None);
@@ -1356,4 +1667,418 @@ fn offline_wakeup_plan_never_locks_the_agy_vault() {
         .collect();
     entries.sort();
     assert_eq!(entries, ["jobs.json"]);
+}
+
+#[test]
+fn headless_run_and_warmup_refuse_archived_desktop_grant_even_with_changed_owner() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    let home = launcher.init_headless_dir("slot").unwrap();
+    let crypto = crate::vault::PlatformCrypto::default();
+    let store = crate::vault::VaultStore::new(&tmp.path().join("data"), &crypto);
+    let mut vault = store.load().unwrap();
+    let archived = auth("desktop-archived", 1);
+    vault.put_account(&archived, "Desktop", false).unwrap();
+    store.save(&vault).unwrap();
+    let mut other: Value = serde_json::from_slice(&auth("other", 2)).unwrap();
+    let archived: Value = serde_json::from_slice(&archived).unwrap();
+    other["tokens"]["refresh_token"] = archived["tokens"]["refresh_token"].clone();
+    let raw = encode_json(&other).unwrap();
+    fs::write(home.join("auth.json"), &raw).unwrap();
+    let binary = mock_binary(&tmp);
+    assert!(matches!(
+        launcher.run(RunTarget::Alias("slot"), true, &[binary.into_os_string()]),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    let result = launcher.warmup_with(
+        &["slot".into()],
+        |_| panic!("shared grant must not warm up"),
+        |_, _| panic!("shared grant must not query"),
+    );
+    assert_eq!(
+        result.results[0].error.as_ref().unwrap().code,
+        "PREFLIGHT_BLOCKED"
+    );
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), raw);
+}
+
+#[test]
+fn scheduled_usage_requires_the_exact_physical_and_data_slot_lease() {
+    use crate::codex::headless::SlotGuard;
+    use crate::codex::quota::direct::{scheduled_usage_with, ScheduledUsageFilter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    for alias in ["slot", "other"] {
+        let home = launcher.init_headless_dir(alias).unwrap();
+        fs::write(home.join("auth.json"), auth(alias, 1)).unwrap();
+    }
+    // Different data directory but the very same canonical managed home.
+    let alternate_data = Headless::new(
+        &tmp.path().join("accounts"),
+        &tmp.path().join("other-data"),
+        &tmp.path().join("desktop"),
+    )
+    .unwrap();
+    let other_root = tempdir();
+    let other = headless(&other_root);
+    let home = other.init_headless_dir("slot").unwrap();
+    fs::write(home.join("auth.json"), auth("slot", 1)).unwrap();
+
+    let calls = AtomicUsize::new(0);
+    let read = |headless: &Headless, lease: &SlotGuard| {
+        scheduled_usage_with(
+            headless,
+            ScheduledUsageFilter {
+                aliases: &["slot".into()],
+                skip: &BTreeSet::new(),
+                cursor: "",
+                limit: 1,
+                already_locked_slot: Some(lease),
+            },
+            std::time::Duration::from_secs(1),
+            |_, _, _| true,
+            |url, _, _, _| {
+                assert!(url.ends_with("/usage"));
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(serde_json::json!({
+                    "rate_limit": {
+                        "allowed": true,
+                        "primary_window": {"used_percent":20,"limit_window_seconds":18000,"reset_after_seconds":600},
+                        "secondary_window": {"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":20000}
+                    }
+                }))
+            },
+        )
+    };
+    let lease = launcher.slot_lock("slot").unwrap();
+    assert!(lease.covers_alias(&launcher, "slot"));
+    assert!(!lease.covers_alias(&launcher, "other"));
+    assert!(!lease.covers_alias(&alternate_data, "slot"));
+    assert!(!lease.covers_alias(&other, "slot"));
+    assert!(read(&alternate_data, &lease).is_err());
+    assert!(read(&other, &lease).is_err());
+    let wrong = launcher.slot_lock("other").unwrap();
+    assert!(read(&launcher, &wrong).is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let sample = read(&launcher, &lease).unwrap();
+    assert_eq!(sample.rows.len(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(launcher.slot_lock("slot").is_err());
+}
+
+#[test]
+fn reset_warmup_admission_holds_slot_lock_and_refuses_changed_credential() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    let home = launcher.init_headless_dir("slot").unwrap();
+    let original = auth("owner", 1);
+    fs::write(home.join("auth.json"), &original).unwrap();
+    let owner = parse_auth(&original).unwrap().owner();
+    let result = launcher
+        .warmup_reset_with(
+            "slot",
+            |id, path, slot| {
+                assert!(slot.covers_alias(&launcher, "slot"));
+                assert_eq!(id, owner);
+                assert_eq!(path, crate::journal::home_string(&home));
+                assert!(launcher.slot_lock("slot").is_err());
+                Ok(false)
+            },
+            |_| panic!("not admitted"),
+            |_, _| panic!("not admitted"),
+        )
+        .unwrap();
+    assert!(result.is_none());
+    let result = launcher.warmup_reset_with(
+        "slot",
+        |_, _, _slot| {
+            fs::write(home.join("auth.json"), auth("owner", 2)).unwrap();
+            Ok(true)
+        },
+        |_| panic!("changed login must not run"),
+        |_, _| panic!("changed login must not query"),
+    );
+    assert!(matches!(result, Err(CoreError::PreflightBlocked { .. })));
+    let calls = std::cell::Cell::new(0);
+    let admitted = launcher
+        .warmup_reset_with(
+            "slot",
+            |_, _, _slot| Ok(true),
+            |_| {
+                assert!(launcher.slot_lock("slot").is_err());
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            |alias, path| {
+                assert!(launcher.slot_lock("slot").is_err());
+                Some(CodexQuotaEntry {
+                    alias: alias.into(),
+                    quota_identity: Some(owner.clone()),
+                    scope: AccountScope::Headless,
+                    codex_home: crate::journal::home_string(path),
+                    email: None,
+                    plan: None,
+                    source: CodexQuotaSource::LiveRpc,
+                    snapshot_at: None,
+                    ordinary_usage_allowed: None,
+                    rate_limit_reset_credits: None,
+                    windows: Default::default(),
+                    fallback_reason: None,
+                    error: None,
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(admitted.error.is_none());
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn native_quota_duplicate_is_blocked_before_runner() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    let home = launcher.init_headless_dir("one").unwrap();
+    let sibling = launcher.init_headless_dir("two").unwrap();
+    let raw = auth("one", 1);
+    fs::write(home.join("auth.json"), &raw).unwrap();
+    let mut duplicate: Value = serde_json::from_slice(&auth("two", 2)).unwrap();
+    let source: Value = serde_json::from_slice(&raw).unwrap();
+    duplicate["tokens"]["refresh_token"] = source["tokens"]["refresh_token"].clone();
+    fs::write(sibling.join("auth.json"), encode_json(&duplicate).unwrap()).unwrap();
+    assert!(matches!(
+        launcher.query_native_with("one", &home, |_| panic!(
+            "duplicate quota runner must not start"
+        )),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+}
+
+#[test]
+fn bound_codex_job_refuses_same_home_changed_or_missing_owner_and_legacy_binding() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    let home = launcher.init_headless_dir("slot").unwrap();
+    let data = tmp.path().join("data");
+    let raw = auth("slot", 1);
+    fs::write(home.join("auth.json"), &raw).unwrap();
+    let owner = parse_auth(&raw).unwrap().owner();
+    bind_job_entries_with_owner(
+        &data,
+        AccountProvider::Codex,
+        "slot",
+        &home,
+        None,
+        Some(&owner),
+        BTreeSet::from(["bound".into()]),
+    )
+    .unwrap();
+    let bin = mock_binary(&tmp);
+    let args = [bin.into_os_string(), OsString::from("noop")];
+    assert_eq!(
+        launcher
+            .run(RunTarget::ForJob("bound"), true, &args)
+            .unwrap()
+            .exit_code,
+        29
+    );
+    fs::write(home.join("auth.json"), auth("new-owner", 2)).unwrap();
+    assert!(matches!(
+        launcher.run(RunTarget::ForJob("bound"), true, &args),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    fs::remove_file(home.join("auth.json")).unwrap();
+    assert!(matches!(
+        launcher.run(RunTarget::ForJob("bound"), true, &args),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    fs::write(home.join("auth.json"), raw).unwrap();
+    let mut jobs = crate::codex::headless::load_jobs(&data).unwrap();
+    let entry = jobs.get_mut("bound").unwrap();
+    entry.codex_owner = None;
+    crate::codex::headless::store_jobs(&data, &jobs).unwrap();
+    assert!(matches!(
+        launcher.run(RunTarget::ForJob("bound"), true, &args),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    assert!(list_jobs(&data, None).unwrap().bindings[0]
+        .resume_command
+        .is_none());
+}
+
+#[test]
+fn ownerless_explicit_run_can_execute_but_cannot_bind_cospan_jobs() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    launcher.init_headless_dir("slot").unwrap();
+    let binary = mock_binary(&tmp);
+    let mut cmd = Command::new(binary);
+    cmd.arg("stderr-stream");
+    let result = launcher
+        .run_with_output(RunTarget::Alias("slot"), &mut cmd, Vec::new(), Vec::new())
+        .unwrap();
+    assert_eq!(result.exit_code, 5);
+    assert!(result.binding_error.is_some());
+    assert!(list_jobs(&tmp.path().join("data"), None)
+        .unwrap()
+        .bindings
+        .is_empty());
+}
+
+#[test]
+fn managed_headless_native_quota_never_assigns_current_owner_to_rollout_cache() {
+    let tmp = tempdir();
+    let launcher = headless(&tmp);
+    let home = launcher.init_headless_dir("one").unwrap();
+    let raw = auth("one", 1);
+    fs::write(home.join("auth.json"), &raw).unwrap();
+    let row = codex_entry("one", 75.0, "2100-01-01T00:00:00Z", 60);
+    let cached = launcher
+        .query_native_with("one", &home, |_| row.clone())
+        .unwrap();
+    assert_eq!(cached.source, CodexQuotaSource::RolloutCache);
+    assert!(cached.quota_identity.is_none());
+    assert_eq!(cached.error.unwrap().code, "RECOVERY_REQUIRED");
+    assert!(launcher
+        .query_native_with("one", &home, |_| panic!("cache is not live completion"))
+        .is_err());
+    fs::write(home.join("auth.json"), auth("one", 2)).unwrap();
+    let live = launcher
+        .query_native_with("one", &home, |_| CodexQuotaEntry {
+            source: CodexQuotaSource::LiveRpc,
+            ..row
+        })
+        .unwrap();
+    assert_eq!(live.quota_identity, Some(parse_auth(&raw).unwrap().owner()));
+}
+
+#[test]
+fn managed_codex_quota_uses_same_grant_lock_across_distinct_data_and_home_roots() {
+    let d = tempdir();
+    let other = Headless::new(
+        &d.path().join("accounts-alt"),
+        &d.path().join("data-alt"),
+        &d.path().join("desktop-alt"),
+    )
+    .unwrap();
+    let first = headless(&d);
+    let a = first.init_headless_dir("slot").unwrap();
+    let b = other.init_headless_dir("copy").unwrap();
+    let raw = auth("fixture-owner", 1);
+    fs::write(a.join("auth.json"), &raw).unwrap();
+    fs::write(b.join("auth.json"), &raw).unwrap();
+    let mut row = codex_entry("slot", 75.0, "2100-01-01T00:00:00Z", 60);
+    row.source = CodexQuotaSource::LiveRpc;
+    first
+        .query_native_with("slot", &a, |actual| {
+            assert!(other
+                .query_native_with("copy", &b, |_| panic!(
+                    "same grant reached another managed invocation"
+                ))
+                .is_err());
+            assert_eq!(actual, &a);
+            fs::write(a.join("auth.json"), auth("fixture-owner", 2)).unwrap();
+            row.clone()
+        })
+        .unwrap();
+    // The native provider rotated the first profile. A stale copied grant
+    // cannot be dispatched later, even after the original process/lock exits.
+    assert!(other
+        .query_native_with("copy", &b, |_| panic!("superseded grant reused"))
+        .is_err());
+    assert!(first.query_native_with("slot", &a, |_| row.clone()).is_ok());
+}
+
+#[test]
+fn uncertain_managed_codex_native_read_fences_previous_grant_without_faking_success() {
+    let d = tempdir();
+    let first = headless(&d);
+    let a = first.init_headless_dir("slot").unwrap();
+    fs::write(a.join("auth.json"), auth("fixture-owner", 1)).unwrap();
+    let mut cached = codex_entry("slot", 75.0, "2100-01-01T00:00:00Z", 60);
+    cached.fallback_reason = Some("synthetic native response lost".into());
+    let actual = first
+        .query_native_with("slot", &a, |_| cached.clone())
+        .unwrap();
+    assert_eq!(actual.error.unwrap().code, "RECOVERY_REQUIRED");
+    assert!(first
+        .query_native_with("slot", &a, |_| panic!("uncertain grant reused"))
+        .is_err());
+}
+
+#[test]
+fn direct_known_no_spawn_clears_only_this_use_and_nonzero_child_fences_old_grant() {
+    let d = tempdir();
+    let other = Headless::new(
+        &d.path().join("alt-accounts"),
+        &d.path().join("alt-data"),
+        &d.path().join("alt-desktop"),
+    )
+    .unwrap();
+    let first = headless(&d);
+    let a = first.init_headless_dir("slot").unwrap();
+    let b = other.init_headless_dir("copy").unwrap();
+    let raw = auth("fixture-owner", 1);
+    fs::write(a.join("auth.json"), &raw).unwrap();
+    fs::write(b.join("auth.json"), &raw).unwrap();
+    let missing = d.path().join("missing-fixture-executable").into_os_string();
+    assert!(first
+        .run(RunTarget::Alias("slot"), true, &[missing])
+        .is_err());
+    let mut row = codex_entry("copy", 75.0, "2100-01-01T00:00:00Z", 60);
+    row.source = CodexQuotaSource::LiveRpc;
+    assert!(other.query_native_with("copy", &b, |_| row.clone()).is_ok());
+    let command = mock_binary(&d);
+    let result = first
+        .run(
+            RunTarget::Alias("slot"),
+            true,
+            &[command.into_os_string(), OsString::from("noop")],
+        )
+        .unwrap();
+    assert_ne!(result.exit_code, 0);
+    assert!(result.token_persistence_error.is_some());
+    assert!(other
+        .query_native_with("copy", &b, |_| panic!(
+            "nonzero prior child permits no stale grant request"
+        ))
+        .is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wrapped_run_preserves_root_exit_but_fences_grant_on_observed_descendant_failure() {
+    // A real shell wrapper emits a successful root exit while an adopted
+    // synthetic descendant exits later. No original provider is invoked.
+    let d = tempdir();
+    let managed = headless(&d);
+    for (alias, no_job_bind) in [("plain", true), ("capture", false)] {
+        let home = managed.init_headless_dir(alias).unwrap();
+        fs::write(home.join("auth.json"), auth(alias, 1)).unwrap();
+        let call = |code: i32| {
+            managed.run(
+                RunTarget::Alias(alias),
+                no_job_bind,
+                &[
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from(format!(
+                        "(/bin/sleep 0.2; exit {code}) >/dev/null 2>&1 & exit 0"
+                    )),
+                ],
+            )
+        };
+        let good = call(0).unwrap();
+        assert_eq!(good.exit_code, 0);
+        assert!(good.token_persistence_error.is_none());
+        let bad = call(23).unwrap();
+        assert_eq!(bad.exit_code, 0, "preserve the caller's root exit contract");
+        assert!(bad.token_persistence_error.is_some());
+        assert!(
+            call(0).is_err(),
+            "the uncertain prior grant must remain fenced"
+        );
+    }
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>账号管理 · LoginFerry（号渡）</title>
+  <title>账号管理 · LoginFerry</title>
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/app.js"></script>
@@ -12,7 +12,7 @@
 <body>
   <header>
     <img src="/icon.svg" width="32" height="32" alt="">
-    <strong>LoginFerry（号渡）</strong>
+    <strong>LoginFerry</strong>
     <button id="end" class="quiet" hidden>断开</button>
   </header>
   <main>
@@ -22,15 +22,28 @@
       <form id="pair-form" autocomplete="off">
         <label for="code">配对码</label>
         <input id="code" required autocapitalize="characters" spellcheck="false" autocorrect="off" maxlength="24" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="pair-note">
-        <small id="pair-note">配对码 2 分钟内有效。连接后可查看额度和切换电脑上的账号。</small>
+        <small id="pair-note">配对码 2 分钟内有效。连接后可管理本机账号，电脑启用纳管视图时也可查看已上报的设备状态。</small>
         <button type="submit" class="primary" id="connect">连接电脑</button>
       </form>
     </section>
-    <section id="roster" hidden>
-      <div class="top"><h1 tabindex="-1" id="title">电脑上的账号</h1><button class="quiet" id="refresh">刷新列表</button></div>
+    <div id="connected" hidden>
       <p id="time"></p>
-      <div id="rows"></div>
-    </section>
+      <nav id="mode" aria-label="查看范围" hidden>
+        <button id="view-host" class="outline" aria-pressed="true">纳管设备</button>
+        <button id="view-local" class="outline" aria-pressed="false">本机账号</button>
+      </nav>
+      <section id="roster" hidden>
+        <div class="top"><h1 tabindex="-1" id="title">本机账号</h1><button class="quiet" id="refresh">刷新列表</button></div>
+        <p>查询额度或切换只影响运行本网页服务的电脑。</p>
+        <div id="rows"></div>
+      </section>
+      <section id="host-overview" hidden>
+        <div class="top"><h1 tabindex="-1" id="host-title">纳管设备</h1><button class="quiet" id="refresh-host">刷新状态</button></div>
+        <p>只读查看已配对设备上报的账号与活动状态，不支持远程查额或切换账号。进程存在不等于任务正在执行；未见忙碌不代表没有外部任务。</p>
+        <div id="host-summary" class="host-summary" aria-live="polite"></div>
+        <div id="host-rows"></div>
+      </section>
+    </div>
     <p id="message" role="status" aria-live="polite"></p>
   </main>
   <dialog id="confirm" aria-labelledby="heading" aria-describedby="impact">

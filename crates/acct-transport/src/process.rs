@@ -3,7 +3,8 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, Read, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -20,10 +21,10 @@ mod windows;
 use unix as platform;
 #[cfg(windows)]
 use windows as platform;
-#[cfg(windows)]
-pub(crate) use windows::spawn_console;
 #[cfg(all(test, windows))]
 pub(crate) use windows::wait_for_console;
+#[cfg(windows)]
+pub(crate) use windows::{console_exited, spawn_console};
 
 /// Timeout used when a request names none.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -58,7 +59,19 @@ pub fn configure_background(command: &mut Command) {
 ///
 /// Only read ready pipes, so inherited handles cannot strand a reader after the deadline.
 pub fn run(command: Command, timeout_secs: u64) -> Result<ExecOutput, TransportError> {
-    run_with_input(command, None, timeout_secs)
+    run_with_input(command, None, None, timeout_secs, false)
+}
+
+/// Only a user-requested, typed local start/resume command may ask its exact
+/// child to leave the private bounded job. The root and all other descendants
+/// remain supervised; no ordinary query, terminal, SSH or stdin command can
+/// take this path.
+pub(crate) fn run_with_local_handoff(
+    mut command: Command,
+    timeout_secs: u64,
+) -> Result<ExecOutput, TransportError> {
+    command.env("LOGIN_FERRY_LOCAL_HANDOFF", "1");
+    run_with_input(command, None, None, timeout_secs, true)
 }
 
 /// Run `command` and write `stdin_bytes` to its standard input before it exits.
@@ -70,17 +83,295 @@ pub fn run_with_stdin(
     stdin_bytes: &[u8],
     timeout_secs: u64,
 ) -> Result<ExecOutput, TransportError> {
-    run_with_input(command, Some(stdin_bytes), timeout_secs)
+    run_with_input(command, Some(stdin_bytes), None, timeout_secs, false)
+}
+
+/// OpenSSH's main client writes its authentication diagnostics via `-E` into
+/// this exclusive, current-user-only directory. Remote stderr and ProxyJump
+/// stderr never become authentication evidence. The retained file handle makes
+/// a replacement pathname useless as evidence; only the exact file and empty
+/// directory are removed, never a recursive tree.
+pub(crate) struct SshKeyTrace {
+    dir: PathBuf,
+    verified_dir: acct_peer::PrivateTraceDir,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl SshKeyTrace {
+    pub(crate) fn new() -> Result<Self, TransportError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| TransportError::invalid_target("Could not create private SSH trace"))?;
+        let suffix = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let dir =
+            std::path::absolute(env::temp_dir())?.join(format!("loginferry-ssh-trace-{suffix}"));
+        let verified_dir = acct_peer::PrivateTraceDir::create(&dir).map_err(|_| {
+            TransportError::invalid_target("Could not create private SSH trace directory")
+        })?;
+        let path = dir.join("ssh-client.log");
+        let result = (|| {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let created = opts.open(&path)?;
+            verified_dir
+                .check_file(&path, &created)
+                .map_err(|_| io::Error::other("private file identity"))?;
+            // Keep a read-only handle: Windows OpenSSH's append handle may
+            // permit shared reads but not an already-open writer.
+            let file = File::open(&path)?;
+            verified_dir
+                .check_file(&path, &file)
+                .map_err(|_| io::Error::other("private file identity"))?;
+            Ok::<_, io::Error>(file)
+        })();
+        match result {
+            Ok(file) => {
+                let trace = Self {
+                    dir,
+                    verified_dir,
+                    path,
+                    file: Some(file),
+                };
+                trace
+                    .verified_dir
+                    .check_file(&trace.path, trace.file())
+                    .map_err(|_| {
+                        TransportError::invalid_target(
+                            "Could not verify the private SSH trace file",
+                        )
+                    })?;
+                Ok(trace)
+            }
+            Err(_) => {
+                if verified_dir.check().is_ok() {
+                    let _ = fs::remove_dir(&dir);
+                }
+                Err(TransportError::invalid_target(
+                    "Could not open private SSH trace file",
+                ))
+            }
+        }
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(crate) fn file(&self) -> &File {
+        self.file.as_ref().expect("trace file held until drop")
+    }
+    pub(crate) fn host_keys(&self) -> Option<Vec<String>> {
+        self.verified_dir.check_file(&self.path, self.file()).ok()?;
+        read_ssh_host_keys(self.file())
+    }
+}
+
+impl Drop for SshKeyTrace {
+    fn drop(&mut self) {
+        let same = self.path.parent() == Some(self.dir.as_path())
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| self.verified_dir.check_file(&self.path, file).is_ok());
+        drop(self.file.take());
+        // Only remove the verified exact file and now-empty verified directory.
+        // On ambiguity retain protected diagnostics; never recursively delete.
+        if same
+            && self.verified_dir.check().is_ok()
+            && fs::remove_file(&self.path).is_ok()
+            && self.verified_dir.check().is_ok()
+        {
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TraceEvidence<'a> {
+    Local(&'a SshKeyTrace),
+    #[cfg(all(test, windows))]
+    Fixture(&'a File),
+}
+
+impl TraceEvidence<'_> {
+    fn host_keys(self) -> Option<Vec<String>> {
+        match self {
+            Self::Local(trace) => trace.host_keys(),
+            #[cfg(all(test, windows))]
+            Self::Fixture(file) => read_ssh_host_keys(file),
+        }
+    }
+}
+
+fn read_ssh_host_keys(file: &File) -> Option<Vec<String>> {
+    const LIMIT: u64 = 256 * 1024;
+    if file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut reader = file.try_clone().ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    ssh_host_keys(&bytes)
+}
+
+/// Wait for the exact first readiness line from this same child before moving
+/// any payload into its stdin pipe. Mismatch, EOF, or timeout never starts a writer.
+pub(crate) fn run_after_ready(
+    command: Command,
+    ready: &str,
+    host_keys: &[String],
+    local_trace: Option<TraceEvidence<'_>>,
+    stdin_bytes: &[u8],
+    timeout_secs: u64,
+) -> Result<ExecOutput, TransportError> {
+    run_with_input(
+        command,
+        Some(stdin_bytes),
+        Some((ready, host_keys, local_trace)),
+        timeout_secs,
+        false,
+    )
+}
+
+/// Parse only the main client's isolated local `-E` trace, never stderr.
+/// Require a single negotiated key; certificate-host traces fail closed.
+fn ssh_host_keys(local_trace: &[u8]) -> Option<Vec<String>> {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    let text = String::from_utf8_lossy(local_trace);
+    let text = text
+        .rsplit_once('\n')
+        .map(|(complete, _)| complete)
+        .unwrap_or("");
+    let mut keys = Vec::new();
+    for line in text.split_terminator('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("debug1: Server host certificate:") {
+            return None;
+        }
+        if let Some(reported) = line.strip_prefix("debug1: Server host key: ") {
+            let mut words = reported.split_ascii_whitespace();
+            let kind = words.next()?;
+            let fingerprint = words.next()?;
+            if words.next().is_some()
+                || kind.is_empty()
+                || !kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+                || STANDARD_NO_PAD
+                    .decode(fingerprint.strip_prefix("SHA256:")?)
+                    .ok()?
+                    .len()
+                    != 32
+                || !keys.is_empty()
+            {
+                return None;
+            }
+            keys.push(format!("{kind} {fingerprint}"));
+        }
+    }
+    Some(keys)
+}
+
+fn ready_failure() -> TransportError {
+    TransportError::CommandFailed {
+        message: "The verified SSH session did not confirm its scoped readiness".into(),
+        exit_code: Some(125),
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+fn wait_ready(
+    child: &mut Child,
+    expected: &str,
+    expected_host_keys: &[String],
+    trace: Option<TraceEvidence<'_>>,
+    start: Instant,
+    timeout: Duration,
+    timeout_secs: u64,
+) -> Result<(), TransportError> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut line = Vec::new();
+    let mut diagnostics = Vec::new();
+    loop {
+        if start.elapsed() >= timeout {
+            return Err(TransportError::Timeout(timeout_secs));
+        }
+        let mut progress = drain(&mut stdout, &mut line).map_err(|_| ready_failure())?;
+        // Drain ordinary stderr only to avoid pipe pressure. It is not an
+        // authentication source, even if it looks like OpenSSH debug output.
+        while drain(&mut stderr, &mut diagnostics).map_err(|_| ready_failure())? {
+            progress = true;
+            if diagnostics.len() > 64 * 1024 || start.elapsed() >= timeout {
+                return Err(ready_failure());
+            }
+        }
+        if diagnostics.len() > 64 * 1024 || line.len() > expected.len() + 2 {
+            return Err(ready_failure());
+        }
+        if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
+            if end + 1 != line.len()
+                || line[..end].strip_suffix(b"\r").unwrap_or(&line[..end]) != expected.as_bytes()
+            {
+                return Err(ready_failure());
+            }
+            let keys = match trace {
+                Some(trace) => trace.host_keys().ok_or_else(ready_failure)?,
+                None if cfg!(test) && expected_host_keys.is_empty() => Vec::new(),
+                None => return Err(ready_failure()),
+            };
+            if !expected_host_keys.starts_with(&keys) {
+                return Err(ready_failure());
+            }
+            if keys == expected_host_keys {
+                if start.elapsed() >= timeout {
+                    return Err(TransportError::Timeout(timeout_secs));
+                }
+                child.stdout = stdout;
+                child.stderr = stderr;
+                return Ok(());
+            }
+            // No local key trace yet: wait boundedly without sending GO or payload.
+        }
+        if stdout.is_none() || child.try_wait().map_err(|_| ready_failure())?.is_some() {
+            return Err(ready_failure());
+        }
+        if start.elapsed() >= timeout {
+            return Err(TransportError::Timeout(timeout_secs));
+        }
+        if !progress {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn run_with_input(
     mut command: Command,
     stdin_bytes: Option<&[u8]>,
+    ready: Option<(&str, &[String], Option<TraceEvidence<'_>>)>,
     timeout_secs: u64,
+    allow_handoff: bool,
 ) -> Result<ExecOutput, TransportError> {
     let timeout_secs = timeout_secs.max(1);
     let timeout = Duration::from_secs(timeout_secs);
     configure_background(&mut command);
+    if !allow_handoff {
+        command.env_remove("LOGIN_FERRY_LOCAL_HANDOFF");
+    }
     command
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -89,17 +380,40 @@ fn run_with_input(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, tree) = platform::spawn(&mut command)?;
+    let (mut child, tree) = platform::spawn(&mut command, allow_handoff)?;
+    let start = Instant::now();
+    if let Some((expected, host_keys, trace)) = ready {
+        if let Err(error) = wait_ready(
+            &mut child,
+            expected,
+            host_keys,
+            trace,
+            start,
+            timeout,
+            timeout_secs,
+        ) {
+            tree.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
     let stdin = child.stdin.take();
     thread::scope(|scope| {
         let writer = stdin_bytes.map(|bytes| {
             let mut pipe = stdin.expect("stdin is piped whenever bytes are supplied");
             scope.spawn(move || {
+                // Only after the same SSH child's READY and server keys matched.
+                // The remote reads exactly this fixed-length acknowledgment before
+                // any mutation, leaving subsequent payload bytes untouched.
+                if let Some((marker, _, _)) = ready {
+                    pipe.write_all(marker.as_bytes())?;
+                }
                 pipe.write_all(bytes)?;
                 pipe.flush()
             })
         });
-        let result = capture(&mut child, timeout, timeout_secs);
+        let result = capture(&mut child, start, timeout, timeout_secs);
         if result.is_err() {
             // Terminating the tree closes the child's end of the stdin pipe, so the writer
             // below can never block on a full pipe buffer.
@@ -138,10 +452,10 @@ fn run_with_input(
 
 fn capture(
     child: &mut Child,
+    start: Instant,
     timeout: Duration,
     timeout_secs: u64,
 ) -> Result<ExecOutput, TransportError> {
-    let start = Instant::now();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let mut stdout = Vec::new();
@@ -442,22 +756,125 @@ pub fn executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn private_local_trace_uses_verified_handle_and_exact_cleanup() {
+        let trace = SshKeyTrace::new().unwrap();
+        let file = trace.path().to_owned();
+        let dir = file.parent().unwrap().to_owned();
+        let key = "ssh-ed25519 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(writer, "debug1: Server host key: {key}").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(trace.host_keys(), Some(vec![key.into()]));
+        drop(trace);
+        assert!(!file.exists() && !dir.exists());
+    }
+
+    #[test]
+    fn negotiated_key_trace_is_exact_and_complete() {
+        let key = "ssh-ed25519 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let trace = format!("debug1: Server host key: {key}\ndebug1: Authenticated to fixture\n");
+        assert_eq!(ssh_host_keys(trace.as_bytes()), Some(vec![key.into()]));
+        assert_eq!(
+            ssh_host_keys(trace.trim_end_matches('\n').as_bytes()),
+            Some(vec![key.into()])
+        );
+        assert_eq!(
+            ssh_host_keys(b"debug1: Server host key: incomplete"),
+            Some(vec![])
+        );
+        assert!(ssh_host_keys(b"debug1: Server host key: invalid\n").is_none());
+        assert!(ssh_host_keys(b"debug1: Server host certificate: ignored\n").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_process_waits_for_exact_ready_and_key_before_any_input() {
+        let marker = "ACCT_PEER_READY synthetic-readiness";
+        let key = "ssh-ed25519 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let payload = b"\0synthetic-only\r\n\xff";
+        let home = tempfile::tempdir().unwrap();
+        let sentinel = home.path().join("early-input");
+        let runner =
+            |reported: &str, trace_key: &str, stderr_text: &str, timeout: u64, emit: bool| {
+                let trace_path = tempfile::NamedTempFile::new_in(home.path())
+                    .unwrap()
+                    .into_temp_path();
+                let trace_file = File::open(&trace_path).unwrap();
+                let script = format!(
+                    r#"$ErrorActionPreference='Stop'
+$raw=[Console]::OpenStandardInput()
+$one=[byte[]]::new(1)
+$first=$raw.ReadAsync($one,0,1)
+if ($first.Wait(200)) {{ [IO.File]::WriteAllText({},'early'); exit 9 }}
+if ({}) {{
+    [IO.File]::AppendAllText({}, {}, [Text.Encoding]::ASCII)
+    [Console]::Error.WriteLine({})
+    [Console]::WriteLine({})
+}}
+$first.Wait()
+if ($first.Result -ne 1) {{ exit 8 }}
+$memory=[IO.MemoryStream]::new()
+$memory.WriteByte($one[0]); $raw.CopyTo($memory)
+$received=$memory.ToArray()
+$out=[Console]::OpenStandardOutput(); $out.Write($received,0,$received.Length); $out.Flush()
+"#,
+                    powershell_single_quote(sentinel.to_str().unwrap()),
+                    if emit { "$true" } else { "$false" },
+                    powershell_single_quote(trace_path.to_str().unwrap()),
+                    powershell_single_quote(&format!("debug1: Server host key: {trace_key}\n")),
+                    powershell_single_quote(stderr_text),
+                    powershell_single_quote(reported)
+                );
+                let mut command = hidden_command("powershell.exe");
+                command.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &powershell_encode(&script),
+                ]);
+                run_after_ready(
+                    command,
+                    marker,
+                    &[key.to_owned()],
+                    Some(TraceEvidence::Fixture(&trace_file)),
+                    payload,
+                    timeout,
+                )
+            };
+        let actual = runner(marker, key, "", 15, true).unwrap();
+        assert!(actual.success());
+        assert_eq!(actual.stdout, [marker.as_bytes(), payload].concat());
+        assert!(!sentinel.exists());
+        let wrong_key = "ssh-ed25519 SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        assert!(runner("ACCT_PEER_READY wrong", key, "", 15, true).is_err());
+        assert!(runner(marker, wrong_key, "", 15, true).is_err());
+        let spoof = format!(
+            "debug1: Server host key: {key}\n{}",
+            "synthetic spoof diagnostics ".repeat(600)
+        );
+        assert!(runner(marker, wrong_key, &spoof, 15, true).is_err());
+        assert!(matches!(
+            runner(marker, key, "", 2, false),
+            Err(TransportError::Timeout(_))
+        ));
+        assert!(!sentinel.exists());
+    }
+
     use super::*;
 
     #[cfg(windows)]
@@ -713,6 +1130,102 @@ mod tests {
         assert!(error.to_string().contains("pipes still open"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(15));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[allow(clippy::zombie_processes)] // This finite Windows fixture must exit before its child.
+fn local_handoff_process_fixture() {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows_sys::Win32::{
+        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
+        System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW},
+    };
+    let Ok(mode) = std::env::var("LOGIN_FERRY_HANDOFF_TEST_MODE") else {
+        return;
+    };
+    let marker = std::env::var_os("LOGIN_FERRY_HANDOFF_TEST_MARKER").expect("synthetic marker");
+    if mode == "child" {
+        // Finite no-provider fixture. If the transport kills the wrong Job
+        // tree this late marker cannot be created.
+        std::thread::sleep(Duration::from_millis(1700));
+        std::fs::write(marker, b"completed").unwrap();
+        return;
+    }
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            assert_ne!(
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) },
+                0
+            );
+        }
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "process::local_handoff_process_fixture",
+            "--nocapture",
+        ])
+        .env("LOGIN_FERRY_HANDOFF_TEST_MODE", "child")
+        .env("LOGIN_FERRY_HANDOFF_TEST_MARKER", &marker)
+        .env_remove("LOGIN_FERRY_LOCAL_HANDOFF")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if mode == "escape" {
+        assert_eq!(
+            std::env::var_os("LOGIN_FERRY_LOCAL_HANDOFF").as_deref(),
+            Some(OsStr::new("1"))
+        );
+        child.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+    } else {
+        child.creation_flags(CREATE_NO_WINDOW);
+    }
+    child.spawn().expect("finite synthetic child");
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn bounded_query_reaps_child_and_explicit_local_handoff_survives_parent_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("completion.marker");
+    let fixture = |mode: &str| {
+        let mut cmd = hidden_command(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "process::local_handoff_process_fixture",
+            "--nocapture",
+        ])
+        .env("LOGIN_FERRY_HANDOFF_TEST_MODE", mode)
+        .env("LOGIN_FERRY_HANDOFF_TEST_MARKER", &marker);
+        cmd
+    };
+    // Even a helper with its stdout and stderr closed stays inside a normal
+    // query Job and must not survive the request.
+    assert!(run(fixture("bounded"), 10).unwrap().success());
+    std::thread::sleep(Duration::from_millis(2050));
+    assert!(
+        !marker.exists(),
+        "bounded query left a child outside supervision"
+    );
+    // Only an expressly authorized task can leave the bounded Job and finish
+    // after the short-lived acct-like root process already returned.
+    let reply = run_with_local_handoff(fixture("escape"), 10).unwrap();
+    assert!(
+        reply.success(),
+        "synthetic launch was not confirmed: {}",
+        reply.stderr_text()
+    );
+    let start = Instant::now();
+    while !marker.exists() && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(marker).unwrap(), b"completed");
 }
 
 #[cfg(all(test, unix))]

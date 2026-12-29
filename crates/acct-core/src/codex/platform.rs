@@ -58,7 +58,7 @@ fn inspect_error(pid: u32, error: impl std::fmt::Display) -> CoreError {
 
 pub fn start_codex_desktop() -> Result<(), CoreError> {
     let mut command = desktop_command()?;
-    process::background(&mut command);
+    process::background_handoff(&mut command)?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -582,6 +582,8 @@ fn terminate_codex_processes() -> Result<Vec<u32>, CoreError> {
 
 #[cfg(windows)]
 pub use windows::codex_processes;
+#[cfg(windows)]
+pub(crate) use windows::effective_sid;
 #[cfg(all(windows, test))]
 pub(super) use windows::is_desktop_image;
 #[cfg(windows)]
@@ -731,6 +733,21 @@ mod windows {
                 ));
             }
             Ok(buffer)
+        }
+    }
+
+    /// Query only the OS identity of this process, never another user's credentials.
+    pub(crate) fn effective_sid() -> Result<Vec<u8>, CoreError> {
+        use windows_sys::Win32::Security::{GetLengthSid, IsValidSid};
+        // SAFETY: token_user returns an aligned owned TOKEN_USER buffer; its SID
+        // remains valid until copied, and the call uses our own process handle.
+        unsafe {
+            let user = token_user(GetCurrentProcess())?;
+            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            if IsValidSid(sid) == 0 {
+                return Err(CoreError::blocked("Cannot verify current Windows user"));
+            }
+            Ok(std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec())
         }
     }
 

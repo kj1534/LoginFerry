@@ -3,6 +3,329 @@ use crate::{codex::service::service_codex, paths::Paths};
 use acct_protocol::ServiceAction;
 
 #[test]
+fn checked_shared_capture_distinguishes_saved_new_stale_and_account_swap() {
+    use acct_protocol::LoginSaveState::*;
+    let f = Fixture::new(StateBackend::Json);
+    let live = f.service.home.join("auth.json");
+    let current = || {
+        f.service
+            .list_accounts(None)
+            .unwrap()
+            .accounts
+            .into_iter()
+            .find(|a| a.active)
+            .unwrap()
+    };
+    assert_eq!(current().login_save_state, Some(Saved));
+    fs::write(&live, auth("gamma", 2)).unwrap();
+    let fresh = current();
+    assert_eq!(fresh.login_save_state, Some(Unsaved));
+    let expected = fresh.login_save_binding.unwrap();
+    fs::write(&live, auth("gamma", 3)).unwrap();
+    assert!(f.service.save_current_checked("G", &expected).is_err());
+    let other = Fixture::new(StateBackend::Json);
+    fs::write(other.service.home.join("auth.json"), auth("gamma", 2)).unwrap();
+    assert!(other.service.save_current_checked("G", &expected).is_err());
+    fs::write(&live, auth("delta", 2)).unwrap();
+    assert!(f.service.save_current_checked("G", &expected).is_err());
+    fs::write(&live, auth("gamma", 2)).unwrap();
+    f.service.save_current_checked("G", &expected).unwrap();
+    assert_eq!(current().login_save_state, Some(Saved));
+    assert!(f.service.save_current_checked("G", &expected).is_err());
+    fs::write(&live, auth("gamma", 1)).unwrap();
+    assert_eq!(current().login_save_state, Some(AccountOnly));
+    fs::write(&live, auth("gamma", 3)).unwrap();
+    assert_eq!(current().login_save_state, Some(AccountOnly));
+    assert_eq!(f.service.save_if_new().unwrap(), None);
+    let old = auth("gamma", 2);
+    assert_eq!(
+        f.service.store().load().unwrap().accounts[&parse_auth(&old).unwrap().owner()]
+            .raw()
+            .unwrap(),
+        old
+    );
+    let mut later: Value = serde_json::from_slice(&auth("gamma", 3)).unwrap();
+    later["tokens"]["refresh_token"] =
+        serde_json::from_slice::<Value>(&old).unwrap()["tokens"]["refresh_token"].clone();
+    fs::write(&live, encode_json(&later).unwrap()).unwrap();
+    let changed = current();
+    assert_eq!(changed.login_save_state, Some(Changed));
+    let binding = changed.login_save_binding.unwrap();
+    assert!(f.service.save_current_checked("rename", &binding).is_err());
+    let mut later_again = later.clone();
+    later_again["tokens"]["access_token"] = json!("fixture-updated-again");
+    fs::write(&live, encode_json(&later_again).unwrap()).unwrap();
+    assert_eq!(current().login_save_state, Some(Changed));
+    assert!(f.service.save_current_checked("G", &binding).is_err());
+    fs::write(&live, encode_json(&later).unwrap()).unwrap();
+    f.service.save_current_checked("G", &binding).unwrap();
+    assert_eq!(current().login_save_state, Some(Saved));
+}
+
+#[test]
+fn new_shared_slot_can_be_saved_while_current_client_is_running_and_rotating_same_owner() {
+    let f = Fixture::new(StateBackend::Json);
+    let service = f.restart(StateBackend::Json, || {
+        Err(CoreError::blocked(
+            "Codex processes are still running. Close them before switching accounts",
+        ))
+    });
+    let old_vault = service.store().load().unwrap();
+    let state = f.state();
+    let path = service.home.join("auth.json");
+    let external_rotation = auth("alpha", 3);
+    let grant = auth("gamma", 2);
+    let owner = service
+        .login_desktop_checked("Gamma", true, None, |stage| {
+            assert_ne!(stage, service.home.as_path());
+            assert!(stage.starts_with(&service.data));
+            // A native client may independently rotate its own grant during login.
+            crate::vault::atomic_write(&path, &external_rotation)?;
+            crate::vault::atomic_write(&stage.join("auth.json"), &grant)
+        })
+        .unwrap();
+    assert_eq!(owner, parse_auth(&grant).unwrap().owner());
+    assert_eq!(fs::read(&path).unwrap(), external_rotation);
+    assert_eq!(f.state(), state);
+    let new_vault = service.store().load().unwrap();
+    assert_eq!(new_vault.accounts.len(), old_vault.accounts.len() + 1);
+    for (owner, old) in old_vault.accounts {
+        let new = &new_vault.accounts[&owner];
+        assert_eq!(new.raw().unwrap(), old.raw().unwrap());
+        assert_eq!(new.alias, old.alias);
+    }
+    let new = &new_vault.accounts[&owner];
+    assert_eq!(new.raw().unwrap(), grant);
+    assert!(!new.reauth_pending);
+    assert!(service.switch("Gamma", SwitchOptions::default()).is_err()); // existing switch protection is unchanged
+    assert!(service
+        .login_desktop_checked("Gamma", true, None, |_| panic!(
+            "occupied alias must not launch"
+        ))
+        .is_err());
+    assert!(service
+        .login_desktop_checked("Alpha", false, Some("wrong owner"), |_| panic!(
+            "changed expected owner must not launch"
+        ))
+        .is_err());
+}
+#[test]
+fn new_shared_slot_rejects_current_identity_duplicate_saved_owner_duplicate_grant_and_concurrent_identity_change(
+) {
+    for scenario in [
+        "active",
+        "saved",
+        "duplicate-live-grant",
+        "duplicate-saved-grant",
+        "changed",
+        "invalid",
+        "failure",
+    ] {
+        let f = Fixture::new(StateBackend::Json);
+        let path = f.service.home.join("auth.json");
+        let mut grant = serde_json::from_slice::<Value>(&auth(
+            match scenario {
+                "active" => "alpha",
+                "saved" => "beta",
+                _ => "gamma",
+            },
+            2,
+        ))
+        .unwrap();
+        if scenario.starts_with("duplicate") {
+            let old = serde_json::from_slice::<Value>(&auth(
+                if scenario == "duplicate-live-grant" {
+                    "alpha"
+                } else {
+                    "beta"
+                },
+                1,
+            ))
+            .unwrap();
+            grant["tokens"]["refresh_token"] = old["tokens"]["refresh_token"].clone();
+        }
+        let before = f.targets();
+        let result = f
+            .service
+            .login_desktop_checked("Gamma", true, None, |stage| {
+                if scenario == "failure" {
+                    return Err(CoreError::LoginProviderExit);
+                }
+                if scenario == "changed" {
+                    crate::vault::atomic_write(&path, &auth("delta", 1))?;
+                }
+                if scenario == "invalid" {
+                    crate::vault::atomic_write(&path, b"invalid")?;
+                }
+                crate::vault::atomic_write(&stage.join("auth.json"), &encode_json(&grant)?)
+            });
+        assert!(result.is_err(), "{scenario} should be blocked");
+        let after = f.targets();
+        assert_eq!(after.vault, before.vault);
+        assert_eq!(after.state, before.state);
+        match scenario {
+            "changed" => assert_eq!(after.auth, Some(auth("delta", 1))),
+            "invalid" => assert_eq!(after.auth, Some(b"invalid".to_vec())),
+            _ => assert_eq!(after.auth, before.auth),
+        }
+    }
+}
+#[test]
+fn new_shared_slot_rejects_a_refresh_grant_already_used_by_an_independent_cli_home() {
+    let f = Fixture::new(StateBackend::Json);
+    let root = f.tmp.path().join("isolated");
+    fs::create_dir_all(root.join("worker")).unwrap();
+    let grant = auth("gamma", 2);
+    fs::write(root.join("worker").join("auth.json"), &grant).unwrap();
+    let service = f
+        .restart(StateBackend::Json, || Ok(()))
+        .with_accounts_root(&root);
+    let before = f.targets();
+    assert!(service
+        .login_desktop_checked("Gamma", true, None, |stage| crate::vault::atomic_write(
+            &stage.join("auth.json"),
+            &grant
+        ))
+        .is_err());
+    assert!(f.targets() == before);
+    assert_eq!(
+        fs::read(root.join("worker").join("auth.json")).unwrap(),
+        grant
+    );
+}
+#[test]
+fn desktop_reauthorization_retains_shared_login_and_applies_verified_pending_same_timestamp() {
+    for switch_away_first in [false, true] {
+        let f = Fixture::new(StateBackend::Json);
+        let old = auth("alpha", 1);
+        let mut fresh: Value = serde_json::from_slice(&old).unwrap();
+        fresh["tokens"]["refresh_token"] = json!("synthetic-fresh-grant-same-timestamp");
+        let fresh = encode_json(&fresh).unwrap();
+        let shared_home = f.service.home.clone();
+        let grant = |bytes: &[u8]| {
+            let bytes = bytes.to_vec();
+            let shared_home = shared_home.clone();
+            move |stage: &Path| {
+                assert_ne!(stage, shared_home.as_path());
+                crate::vault::atomic_write(&stage.join("auth.json"), &bytes)
+            }
+        };
+        let result = f
+            .service
+            .login_desktop_with("Alpha", grant(&auth("beta", 2)));
+        assert!(matches!(result, Err(CoreError::CredentialInvalid(_))));
+        assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), old);
+        assert_eq!(
+            f.service.store().load().unwrap().accounts[&f.a]
+                .raw()
+                .unwrap(),
+            old
+        );
+
+        f.service
+            .login_desktop_with("Alpha", grant(&fresh))
+            .unwrap();
+        assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), old);
+        assert!(f.service.store().load().unwrap().accounts[&f.a].reauth_pending);
+        let rows = f.service.list_accounts(None).unwrap().accounts;
+        let alpha = rows.iter().find(|row| row.alias == "Alpha").unwrap();
+        assert_eq!(alpha.reauth_identity.as_deref(), Some(f.a.as_str()));
+        assert_eq!(alpha.reauth_pending, Some(true));
+        assert_eq!(
+            alpha.login_save_state,
+            Some(acct_protocol::LoginSaveState::PendingReauth)
+        );
+        assert_eq!(f.service.save_if_new().unwrap(), None);
+        assert_eq!(
+            f.service.store().load().unwrap().accounts[&f.a]
+                .raw()
+                .unwrap(),
+            fresh
+        );
+        if switch_away_first {
+            f.switch("Beta");
+            assert!(f.service.store().load().unwrap().accounts[&f.a].reauth_pending);
+        }
+        f.switch("Alpha");
+        assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), fresh);
+        assert!(!f.service.store().load().unwrap().accounts[&f.a].reauth_pending);
+    }
+}
+
+#[test]
+fn desktop_reauthorization_resolves_incomparable_current_grants_only_for_exact_owner() {
+    for (live_missing, saved_missing) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let f = Fixture::new(StateBackend::Json);
+        let mut live: Value = serde_json::from_slice(&auth("alpha", 1)).unwrap();
+        live["tokens"]["refresh_token"] = json!("synthetic-incomparable-live");
+        if live_missing {
+            live.as_object_mut().unwrap().remove("last_refresh");
+        }
+        let live = encode_json(&live).unwrap();
+        fs::write(f.service.home.join("auth.json"), &live).unwrap();
+
+        let mut saved: Value = serde_json::from_slice(&auth("alpha", 1)).unwrap();
+        if saved_missing {
+            saved.as_object_mut().unwrap().remove("last_refresh");
+        }
+        let saved = encode_json(&saved).unwrap();
+        let store = f.service.store();
+        let mut vault = store.load().unwrap();
+        vault.put_account(&saved, "Alpha", true).unwrap();
+        store.save(&vault).unwrap();
+        let before = f.targets();
+
+        let result = f.service.login_desktop_with("Beta", |_| {
+            panic!("incomparable outgoing other owner must prevent native login")
+        });
+        assert!(matches!(result, Err(CoreError::PreflightBlocked { .. })));
+        assert!(f.targets() == before);
+        // An unrelated new account does not archive or replace either incomparable grant.
+        assert!(matches!(
+            f.service
+                .login_desktop_with("New alias", |_| Err(CoreError::LoginProviderExit)),
+            Err(CoreError::LoginProviderExit)
+        ));
+        assert!(f.targets() == before);
+        // Both owner ID and exact alias are permitted; a cancelled or mismatched
+        // authorization does not alter either saved grant or the shared login.
+        assert!(matches!(
+            f.service
+                .login_desktop_with(&f.a, |_| Err(CoreError::LoginProviderExit)),
+            Err(CoreError::LoginProviderExit)
+        ));
+        assert!(f.targets() == before);
+        assert!(matches!(
+            f.service.login_desktop_with("Alpha", |stage| {
+                crate::vault::atomic_write(&stage.join("auth.json"), &auth("beta", 2))
+            }),
+            Err(CoreError::CredentialInvalid(_))
+        ));
+        assert!(f.targets() == before);
+
+        let fresh = auth("alpha", 2);
+        f.service
+            .login_desktop_with("Alpha", |stage| {
+                assert_ne!(stage, f.service.home.as_path());
+                crate::vault::atomic_write(&stage.join("auth.json"), &fresh)
+            })
+            .unwrap();
+        let after = f.targets();
+        assert!(after.auth == before.auth);
+        assert!(after.state == before.state);
+        let vault = store.load().unwrap();
+        assert!(vault.accounts[&f.a].reauth_pending);
+        assert_eq!(vault.accounts[&f.a].raw().unwrap(), fresh);
+        assert_eq!(vault.accounts[&f.b].raw().unwrap(), auth("beta", 1));
+        f.switch("Alpha");
+        assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), fresh);
+        assert!(!store.load().unwrap().accounts[&f.a].reauth_pending);
+    }
+}
+
+#[test]
 fn source_candidates_enrich_the_workspace_owner_from_the_vault() {
     for kind in [StateBackend::Sqlite, StateBackend::Json] {
         let f = Fixture::new(kind);
@@ -439,17 +762,238 @@ fn removed_projects_and_unassigned_threads_never_return_from_vault_or_old_json()
     }
 }
 
+fn desktop_intent_request(alias: &str, apply_saved: bool) -> acct_protocol::SwitchIntentRequest {
+    acct_protocol::SwitchIntentRequest {
+        scope: acct_protocol::SwitchScope::Desktop,
+        target_alias: alias.into(),
+        source_owner: None,
+        state_backend: None,
+        apply_saved,
+    }
+}
+
+#[test]
+fn switch_intent_archives_unsaved_current_on_both_backends() {
+    use crate::app::switch_intent::Check;
+    for kind in [StateBackend::Json, StateBackend::Sqlite] {
+        let f = Fixture::new(kind);
+        let live = auth("unsaved", 1);
+        let unsaved_owner = parse_auth(&live).unwrap().owner();
+        fs::write(f.service.home.join("auth.json"), &live).unwrap();
+        let before = f.targets();
+        let request = desktop_intent_request("Beta", false);
+        let mut preview = Check::test_prepare(&request);
+        let result = f.service.switch_intent(&mut preview).unwrap();
+        assert!(result.dry_run);
+        assert_eq!(result.state_backend, Some(kind));
+        assert!(f.targets() == before);
+        assert!(!f.service.journal().pending().unwrap());
+        let mut commit = preview.into_test_commit();
+        let result = f.service.switch_intent(&mut commit).unwrap();
+        assert!(!result.dry_run);
+        assert_eq!(f.service.current().unwrap().unwrap().owner(), f.b);
+        assert_eq!(
+            f.service.store().load().unwrap().accounts[&unsaved_owner]
+                .raw()
+                .unwrap(),
+            live
+        );
+        assert!(!f.service.journal().pending().unwrap());
+    }
+}
+
+#[test]
+fn switch_intent_requires_explicit_same_owner_pending_and_freezes_grant_version() {
+    use crate::app::switch_intent::Check;
+    let f = Fixture::new(StateBackend::Json);
+    for request in [
+        desktop_intent_request("Alpha", false),
+        desktop_intent_request("Alpha", true),
+        desktop_intent_request(&f.b, false),
+    ] {
+        let before = f.targets();
+        assert!(f
+            .service
+            .switch_intent(&mut Check::test_prepare(&request))
+            .is_err());
+        assert!(f.targets() == before);
+    }
+    let live = fs::read(f.service.home.join("auth.json")).unwrap();
+    let saved = auth("alpha", 2);
+    f.service
+        .login_desktop_with("Alpha", |stage| {
+            crate::vault::atomic_write(&stage.join("auth.json"), &saved)
+        })
+        .unwrap();
+    assert!(f.service.store().load().unwrap().accounts[&f.a].reauth_pending);
+    let before = f.targets();
+    let ordinary = desktop_intent_request("Alpha", false);
+    assert!(f
+        .service
+        .switch_intent(&mut Check::test_prepare(&ordinary))
+        .is_err());
+    assert!(f.targets() == before);
+    let request = desktop_intent_request("Alpha", true);
+    let mut preview = Check::test_prepare(&request);
+    assert!(f.service.switch_intent(&mut preview).unwrap().dry_run);
+    assert!(f.targets() == before);
+    // Simulate an external replacement of the saved pending authorization.
+    let newer = auth("alpha", 3);
+    let store = f.service.store();
+    let mut vault = store.load().unwrap();
+    vault.accounts.get_mut(&f.a).unwrap().auth =
+        base64::engine::general_purpose::STANDARD.encode(&newer);
+    store.save(&vault).unwrap();
+    let changed = f.targets();
+    let mut commit = preview.into_test_commit();
+    assert!(f.service.switch_intent(&mut commit).is_err());
+    assert!(f.targets() == changed);
+    assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), live);
+    assert!(!f.service.journal().pending().unwrap());
+    let mut preview = Check::test_prepare(&request);
+    f.service.switch_intent(&mut preview).unwrap();
+    f.service
+        .switch_intent(&mut preview.into_test_commit())
+        .unwrap();
+    assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), newer);
+    assert!(!store.load().unwrap().accounts[&f.a].reauth_pending);
+}
+
+#[test]
+fn switch_intent_allows_different_owner_pending_only_as_ordinary_switch() {
+    use crate::app::switch_intent::Check;
+    let f = Fixture::new(StateBackend::Json);
+    let saved = auth("beta", 2);
+    f.service
+        .login_desktop_with("Beta", |stage| {
+            crate::vault::atomic_write(&stage.join("auth.json"), &saved)
+        })
+        .unwrap();
+    let before = f.targets();
+    let wrong = desktop_intent_request("Beta", true);
+    assert!(f
+        .service
+        .switch_intent(&mut Check::test_prepare(&wrong))
+        .is_err());
+    assert!(f.targets() == before);
+    let request = desktop_intent_request("Beta", false);
+    let mut preview = Check::test_prepare(&request);
+    f.service.switch_intent(&mut preview).unwrap();
+    f.service
+        .switch_intent(&mut preview.into_test_commit())
+        .unwrap();
+    assert_eq!(fs::read(f.service.home.join("auth.json")).unwrap(), saved);
+    assert!(!f.service.store().load().unwrap().accounts[&f.b].reauth_pending);
+}
+
+#[test]
+fn switch_intent_rejects_current_target_workspace_config_or_physical_home_drift() {
+    use crate::app::switch_intent::Check;
+    for change in ["current", "target", "source", "config", "home"] {
+        let f = Fixture::new(StateBackend::Json);
+        if change == "source" {
+            // The effective default workspace source is the active workspace,
+            // not this unsaved authorization owner with no saved workspace.
+            fs::write(f.service.home.join("auth.json"), auth("unsaved", 1)).unwrap();
+        }
+        let request = desktop_intent_request("Beta", false);
+        let mut preview = Check::test_prepare(&request);
+        f.service.switch_intent(&mut preview).unwrap();
+        match change {
+            "current" => {
+                let old: Value = serde_json::from_slice(&auth("alpha", 1)).unwrap();
+                let mut fresh: Value = serde_json::from_slice(&auth("alpha", 2)).unwrap();
+                fresh["tokens"]["refresh_token"] = old["tokens"]["refresh_token"].clone();
+                fs::write(
+                    f.service.home.join("auth.json"),
+                    encode_json(&fresh).unwrap(),
+                )
+                .unwrap();
+            }
+            "target" => {
+                let store = f.service.store();
+                let mut vault = store.load().unwrap();
+                vault.put_account(&auth("beta", 2), "Beta", true).unwrap();
+                store.save(&vault).unwrap();
+            }
+            "source" => f.set_state(&make_state(&f.b, &f.a)),
+            "config" => fs::write(
+                f.service.home.join("config.toml"),
+                b"# external synthetic configuration\n",
+            )
+            .unwrap(),
+            "home" => {
+                let before = f.targets();
+                let config = f.config().unwrap();
+                let original_home = f.tmp.path().join("retained-original-home");
+                fs::rename(&f.service.home, &original_home).unwrap();
+                fs::create_dir(&f.service.home).unwrap();
+                for name in ["auth.json", "config.toml", ".codex-global-state.json"] {
+                    fs::copy(original_home.join(name), f.service.home.join(name)).unwrap();
+                }
+                File::options()
+                    .write(true)
+                    .open(f.service.home.join("config.toml"))
+                    .unwrap()
+                    .set_times(FileTimes::new().set_modified(config.1))
+                    .unwrap();
+                assert!(f.targets() == before);
+                assert_eq!(f.config().unwrap(), config);
+            }
+            _ => unreachable!(),
+        }
+        let changed = f.targets();
+        let mut commit = preview.into_test_commit();
+        assert!(
+            f.service.switch_intent(&mut commit).is_err(),
+            "accepted changed {change}"
+        );
+        assert!(f.targets() == changed);
+        assert!(!f.service.journal().pending().unwrap());
+    }
+}
+
+#[test]
+fn switch_intent_rejects_effective_backend_change_when_request_used_default() {
+    use crate::{app::switch_intent::Check, codex::state_db::DesktopState};
+    let f = Fixture::new(StateBackend::Sqlite);
+    let alternate = DesktopState::new(&f.service.home, StateBackend::Json);
+    let alternate_bytes = encode_json(&f.state()).unwrap();
+    fs::write(&alternate.path, &alternate_bytes).unwrap();
+    let request = desktop_intent_request("Beta", false);
+    let before = f.targets();
+    let mut preview = Check::test_prepare(&request);
+    assert_eq!(
+        f.service.switch_intent(&mut preview).unwrap().state_backend,
+        Some(StateBackend::Sqlite)
+    );
+    let other = f.restart(StateBackend::Json, || Ok(()));
+    assert!(other
+        .switch_intent(&mut preview.into_test_commit())
+        .is_err());
+    assert!(f.targets() == before);
+    assert_eq!(fs::read(&alternate.path).unwrap(), alternate_bytes);
+    assert!(!other.journal().pending().unwrap());
+}
+
 #[test]
 fn active_refresh_is_kept_for_same_account_and_when_switching_away() {
     let f = Fixture::new(StateBackend::Json);
     let current = f.service.home.join("auth.json");
-    fs::write(&current, auth("alpha", 2)).unwrap();
+    let within_grant = |generation| {
+        let mut raw: Value = serde_json::from_slice(&auth("alpha", generation)).unwrap();
+        raw["tokens"]["refresh_token"] = serde_json::from_slice::<Value>(&auth("alpha", 1))
+            .unwrap()["tokens"]["refresh_token"]
+            .clone();
+        encode_json(&raw).unwrap()
+    };
+    fs::write(&current, within_grant(2)).unwrap();
     f.switch("Alpha");
-    assert_eq!(fs::read(&current).unwrap(), auth("alpha", 2));
-    fs::write(&current, auth("alpha", 3)).unwrap();
+    assert_eq!(fs::read(&current).unwrap(), within_grant(2));
+    fs::write(&current, within_grant(3)).unwrap();
     f.switch("Beta");
     f.switch("Alpha");
-    assert_eq!(fs::read(current).unwrap(), auth("alpha", 3));
+    assert_eq!(fs::read(current).unwrap(), within_grant(3));
 }
 
 #[test]
@@ -762,6 +1306,18 @@ fn recovery_rolls_back_state_and_auth_but_finalizes_committed_vault() {
             f.crash_after(stage);
             let interrupted = f.targets();
             assert!(interrupted != before);
+            // A real interrupted switch fences the native home independently
+            // of its journal/data directory. Only the original owner recovers.
+            let foreign = Service::with_options(
+                &f.service.home,
+                &f.tmp.path().join("foreign-recovery"),
+                kind,
+                Arc::new(NoopTestCrypto),
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(foreign.recover().unwrap_err().code(), "RECOVERY_REQUIRED");
+            assert!(f.targets() == interrupted);
             let alternate = if kind == StateBackend::Sqlite {
                 StateBackend::Json
             } else {
@@ -783,8 +1339,96 @@ fn recovery_rolls_back_state_and_auth_but_finalizes_committed_vault() {
             assert!(f.targets() == if stage == 6 { interrupted } else { before });
             assert_eq!(f.config(), config);
             assert!(!restarted.journal().pending().unwrap());
+            assert!(!foreign.recover().unwrap().recovered);
         }
     }
+}
+
+#[test]
+fn legacy_recovery_fences_before_rollback_and_preserves_ownership_after_partial_failure() {
+    use crate::native_lock::NativeResource;
+    let f = Fixture::new(StateBackend::Json);
+    let original = f.targets();
+    f.crash_after(5);
+    let interrupted = f.targets();
+    assert_ne!(interrupted.auth, original.auth);
+    let resource = NativeResource::directory(&f.service.home).unwrap();
+    let native = f.service.native_acquire(false).unwrap();
+    // Model a journal produced before native fences existed.
+    native.clear_pending_for(&resource).unwrap();
+    let journal = f.service.journal();
+    let old_journal = fs::read(&journal.path).unwrap();
+    // A failed fence hook must prevent even the first rollback write.
+    assert!(journal
+        .recover(&f.service.home, &f.service.store().path, false, || {
+            Err(CoreError::blocked("synthetic fence setup failure"))
+        })
+        .is_err());
+    assert!(f.targets() == interrupted);
+    assert_eq!(fs::read(&journal.path).unwrap(), old_journal);
+    // After recording ownership, inject external drift in the last target.
+    // Recovery restores auth before reaching that drift; the fence must survive.
+    let state_path = &f.service.state.path;
+    let drift = br#"{"synthetic-external-change":true}"#;
+    let error = journal
+        .recover(&f.service.home, &f.service.store().path, false, || {
+            native.mark_pending_for(&resource)?;
+            fs::write(state_path, drift)?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "RECOVERY_REQUIRED");
+    assert_eq!(f.targets().auth, original.auth);
+    assert_eq!(fs::read(state_path).unwrap(), drift);
+    assert_eq!(fs::read(&journal.path).unwrap(), old_journal);
+    drop(native);
+    let foreign = Service::with_options(
+        &f.service.home,
+        &f.tmp.path().join("foreign-legacy-recovery"),
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(foreign.recover().unwrap_err().code(), "RECOVERY_REQUIRED");
+    fs::write(state_path, interrupted.state.unwrap()).unwrap();
+    assert!(f.service.recover().unwrap().recovered);
+    assert!(f.targets() == original);
+    assert!(!foreign.recover().unwrap().recovered);
+}
+
+#[test]
+fn legacy_wrong_home_journal_does_not_fence_the_requested_home() {
+    use crate::native_lock::NativeResource;
+    let f = Fixture::new(StateBackend::Json);
+    f.crash_after(4);
+    let snapshot = f.targets();
+    let resource = NativeResource::directory(&f.service.home).unwrap();
+    let native = f.service.native_acquire(false).unwrap();
+    native.clear_pending_for(&resource).unwrap();
+    drop(native);
+    let path = f.service.journal().path;
+    let original = fs::read(&path).unwrap();
+    let mut wrong: Value = serde_json::from_slice(&original).unwrap();
+    wrong["home"] = json!("different legacy home");
+    let wrong = encode_json(&wrong).unwrap();
+    fs::write(&path, &wrong).unwrap();
+    assert_eq!(f.service.recover().unwrap_err().code(), "RECOVERY_REQUIRED");
+    assert!(f.targets() == snapshot);
+    assert_eq!(fs::read(&path).unwrap(), wrong);
+    let foreign = Service::with_options(
+        &f.service.home,
+        &f.tmp.path().join("foreign-unfenced-home"),
+        StateBackend::Json,
+        Arc::new(NoopTestCrypto),
+        || Ok(()),
+    )
+    .unwrap();
+    // A foreign data directory must not inherit ownership of an unrelated journal.
+    assert!(!foreign.recover().unwrap().recovered);
+    fs::write(&path, original).unwrap();
+    // The actual Service entry also accepts a valid pre-A4 journal.
+    assert!(f.service.recover().unwrap().recovered);
 }
 
 #[test]
@@ -903,4 +1547,158 @@ fn backups_are_bounded_to_the_ten_most_recent_switches() {
         .unwrap()
         .count();
     assert_eq!(backups, 10);
+}
+
+#[test]
+fn desktop_activation_refuses_grant_owned_by_headless_even_with_changed_owner_metadata() {
+    let mut f = Fixture::new(StateBackend::Sqlite);
+    let root = f.tmp.path().join("headless");
+    let home = root.join("slot");
+    fs::create_dir_all(&home).unwrap();
+    let mut other: Value = serde_json::from_slice(&auth("different-owner", 1)).unwrap();
+    let archived: Value = serde_json::from_slice(&auth("beta", 1)).unwrap();
+    other["tokens"]["refresh_token"] = archived["tokens"]["refresh_token"].clone();
+    fs::write(home.join("auth.json"), encode_json(&other).unwrap()).unwrap();
+    f.service = f
+        .restart(StateBackend::Sqlite, || Ok(()))
+        .with_accounts_root(&root);
+    let before = f.targets();
+    assert!(matches!(
+        f.service.switch("Beta", SwitchOptions::default()),
+        Err(CoreError::PreflightBlocked { .. })
+    ));
+    assert!(f.targets() == before);
+    assert!(!f.service.journal().pending().unwrap());
+}
+
+#[test]
+fn managed_desktop_native_quota_never_assigns_current_owner_to_rollout_cache() {
+    use acct_protocol::{AccountScope, CodexQuotaEntry, CodexQuotaSource};
+    let f = Fixture::new(StateBackend::Json);
+    let row = CodexQuotaEntry {
+        alias: "Alpha".into(),
+        scope: AccountScope::Desktop,
+        codex_home: crate::journal::home_string(&f.service.home),
+        quota_identity: None,
+        email: None,
+        plan: None,
+        source: CodexQuotaSource::RolloutCache,
+        snapshot_at: Some("2026-12-01T00:00:00Z".into()),
+        ordinary_usage_allowed: None,
+        rate_limit_reset_credits: None,
+        windows: acct_protocol::CodexQuotaWindows {
+            five_hour: Some(acct_protocol::QuotaWindow {
+                remaining_pct: 37.0,
+                reset_at: None,
+                reset_in_secs: None,
+            }),
+            seven_day: None,
+        },
+        fallback_reason: Some("synthetic native failure".into()),
+        error: None,
+    };
+    let path = f.service.home.join("auth.json");
+    let before = fs::read(&path).unwrap();
+    // An exact no-dispatch receipt must not acquire a permanent fence, even
+    // if it also carries historical quota.
+    let not_started =
+        CoreError::ProviderNotStarted("synthetic unavailable native executable".into())
+            .error_info();
+    for _ in 0..2 {
+        let unavailable = f
+            .service
+            .query_native_with("Alpha", &f.service.home, |_| CodexQuotaEntry {
+                error: Some(not_started.clone()),
+                ..row.clone()
+            })
+            .unwrap();
+        assert_eq!(unavailable.error, Some(not_started.clone()));
+        assert_eq!(unavailable.source, row.source);
+        assert_eq!(unavailable.windows, row.windows);
+        assert_eq!(unavailable.fallback_reason, row.fallback_reason);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    let cached = f
+        .service
+        .query_native_with("Alpha", &f.service.home, |_| row.clone())
+        .unwrap();
+    assert!(cached.quota_identity.is_none());
+    assert_eq!(cached.source, row.source);
+    assert_eq!(cached.windows, row.windows);
+    assert_eq!(cached.snapshot_at, row.snapshot_at);
+    let error = cached.error.as_ref().unwrap();
+    assert_eq!(error.code, "RECOVERY_REQUIRED");
+    assert!(error.message.contains("original shared Codex task"));
+    assert!(error.message.contains("not a new result"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(cached
+        .fallback_reason
+        .as_deref()
+        .unwrap()
+        .contains("remains fenced"));
+    assert!(f
+        .service
+        .query_native_with("Alpha", &f.service.home, |_| panic!(
+            "uncertain original grant must not reach provider"
+        ))
+        .is_err());
+    let fresh = Fixture::new(StateBackend::Json);
+    let live = fresh
+        .service
+        .query_native_with("Alpha", &fresh.service.home, |_| CodexQuotaEntry {
+            source: CodexQuotaSource::LiveRpc,
+            fallback_reason: None,
+            codex_home: crate::journal::home_string(&fresh.service.home),
+            ..row
+        })
+        .unwrap();
+    assert_eq!(live.quota_identity.as_deref(), Some(fresh.a.as_str()));
+    assert!(live.error.is_none());
+}
+
+#[test]
+fn managed_desktop_native_quota_unconfirmed_tree_reports_recovery_with_existing_error() {
+    use acct_protocol::{AccountScope, CodexQuotaEntry, CodexQuotaSource};
+    let f = Fixture::new(StateBackend::Json);
+    let path = f.service.home.join("auth.json");
+    let before = fs::read(&path).unwrap();
+    let result = f
+        .service
+        .query_native_with("Alpha", &f.service.home, |_| CodexQuotaEntry {
+            alias: "Alpha".into(),
+            scope: AccountScope::Desktop,
+            codex_home: crate::journal::home_string(&f.service.home),
+            quota_identity: None,
+            email: None,
+            plan: None,
+            source: CodexQuotaSource::RolloutCache,
+            snapshot_at: None,
+            ordinary_usage_allowed: None,
+            rate_limit_reset_credits: None,
+            windows: Default::default(),
+            fallback_reason: Some("synthetic native tree outcome unknown".into()),
+            error: Some(CoreError::RecoveryRequired("synthetic tree failure".into()).error_info()),
+        })
+        .unwrap();
+    assert_eq!(result.error.as_ref().unwrap().code, "RECOVERY_REQUIRED");
+    assert!(result
+        .error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("original shared Codex task"));
+    assert!(result
+        .fallback_reason
+        .as_ref()
+        .unwrap()
+        .contains("synthetic native tree outcome unknown"));
+    assert!(result.quota_identity.is_none());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(matches!(
+        f.service
+            .query_native_with("Alpha", &f.service.home, |_| panic!(
+                "uncertain provider result must not replay"
+            )),
+        Err(CoreError::RecoveryRequired(_))
+    ));
 }

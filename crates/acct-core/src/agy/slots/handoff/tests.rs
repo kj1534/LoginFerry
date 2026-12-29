@@ -205,7 +205,11 @@ fn refuses_active_slots_presence_unfinished_writeback_and_changed_destinations()
 fn missing_summary_or_linked_artifact_never_publishes_a_partial_history() {
     let f = Fixture::new();
     let artifact = f.src.join(format!("brain/{ID}/outside"));
-    fs::hard_link(f.src.join("antigravity-oauth-token"), &artifact).unwrap();
+    fs::hard_link(
+        f.src.parent().unwrap().join(super::super::TOKEN_PATH),
+        &artifact,
+    )
+    .unwrap();
     assert_eq!(f.copy(false).unwrap_err().exit_code() as i32, 3);
     fs::remove_file(artifact).unwrap();
     f.index
@@ -219,6 +223,24 @@ fn missing_summary_or_linked_artifact_never_publishes_a_partial_history() {
     assert_eq!(f.count("conversation_parents", ID), 0);
     assert!(!f.dest.join(format!("conversations/{ID}.db")).exists());
     assert!(!f.dest.join(format!("brain/{ID}")).exists());
+}
+
+#[test]
+fn unified_credential_artifacts_are_rejected_even_in_nested_brain_data() {
+    let f = Fixture::new();
+    for name in [
+        "antigravity-oauth-token-unified",
+        "jetski-standalone-oauth-token-unified",
+        "antigravity-unified-session",
+        "credential-user-scope",
+    ] {
+        let artifact = f.src.join(format!("brain/{ID}/nested/{name}"));
+        atomic_write(&artifact, b"synthetic private artifact").unwrap();
+        assert_eq!(f.copy(false).unwrap_err().exit_code() as i32, 3);
+        fs::remove_file(artifact).unwrap();
+        assert_eq!(f.count("conversation_summaries", ID), 0);
+        assert!(!f.dest.join(format!("brain/{ID}")).exists());
+    }
 }
 
 #[test]

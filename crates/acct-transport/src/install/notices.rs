@@ -1,8 +1,8 @@
 //! Side-load only the four verified texts. The directory is the SHA-256
 //! computed from the verified archive, never a tag or an archive path.
 use super::{
-    check_install_path, sha256_hex, stage_binary, verify_staged_digest, windows_command,
-    NodeTarget, Path, ReleaseFiles, Transport, TransportError, INSTALL_TIMEOUT_SECS,
+    check_install_path, install_payload, sha256_hex, stage_binary, verify_staged_digest,
+    BootstrapPreflight, NodeTarget, Path, ReleaseFiles, Transport, TransportError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -31,12 +31,10 @@ pub(super) fn install_remote<T: Transport + ?Sized>(
     archive_hash: &str,
     windows: bool,
     via_wsl: bool,
+    scope: Option<&BootstrapPreflight>,
 ) -> Result<(), TransportError> {
-    let (mut script, bytes) = transfer(files, archive_hash, windows);
-    if windows {
-        script = windows_command(&script, via_wsl);
-    }
-    let result = transport.exec_script_with_stdin(target, &script, &bytes, INSTALL_TIMEOUT_SECS)?;
+    let (script, bytes) = transfer(files, archive_hash, windows);
+    let result = install_payload(transport, target, &script, &bytes, windows, via_wsl, scope)?;
     if !result.success() {
         return Err(TransportError::command_failed(
             "the target could not store and verify the release licenses",

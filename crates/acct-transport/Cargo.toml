@@ -7,15 +7,20 @@ license.workspace = true
 [dependencies]
 acct-path-guard = { path = "../acct-path-guard" }
 acct-protocol = { path = "../acct-protocol" }
+acct-peer = { path = "../acct-peer" }
 base64.workspace = true
 chrono.workspace = true
 flate2 = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ring = "0.17"
 thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_System_Threading"] }

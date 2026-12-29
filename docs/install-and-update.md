@@ -2,7 +2,7 @@
 
 ## 选择 Windows 安装包
 
-从 [LoginFerry（号渡）发布页](https://github.com/kj1534/LoginFerry/releases)下载同一版本的安装包和 `SHA256SUMS.txt`。为兼容 0.2.0，安装包文件名、安装向导和 Windows 的“已安装的应用”继续显示 `AccountSwitcher`。程序仍叫 `account-switcher-desktop.exe`，打开后窗口和托盘显示新名称。
+从 [LoginFerry 发布页](https://github.com/kj1534/LoginFerry/releases)下载同一已发布版本的安装包和 `SHA256SUMS.txt`。下文的 0.4.0 构建与升级说明适用于候选版验收，尚未对外发布。为兼容 0.2.0，安装包文件名、安装向导和 Windows 的“已安装的应用”继续显示 `AccountSwitcher`。程序仍叫 `account-switcher-desktop.exe`，打开后窗口和托盘显示新名称。
 
 在下载目录打开 PowerShell，核对安装包的 SHA-256 与清单中同名文件的摘要。核对无误后再运行安装包。
 
@@ -18,7 +18,7 @@ Select-String -Path .\SHA256SUMS.txt -SimpleMatch 'AccountSwitcher_0.3.0_x64-set
 | 原来使用 Windows Installer | 继续选择 `.msi`，按管理员或组织的安装策略升级。不要同时安装两种包。 |
 | 提示应用正在运行、文件被占用或安装器冲突 | 先确认旧进程已退出。检查 Windows 的“已安装的应用”中是否同时存在不同安装渠道或更高的版本。保留数据，不要反复运行两个安装器。 |
 
-桌面偏好默认保存在 `%LOCALAPPDATA%\AccountSwitcher\desktop`，本机账号数据默认位于 `%LOCALAPPDATA%\AccountSwitcher`。升级时沿用原 Windows 用户和数据路径。若指定过数据目录，请先核对该路径。已有独立备份功能时，可在升级前按提供方[备份账号](../apps/desktop/DESIGN.md#本机账号备份)。备份不含桌面偏好。
+桌面偏好默认保存在 `%LOCALAPPDATA%\AccountSwitcher\desktop`，本机账号数据默认位于 `%LOCALAPPDATA%\AccountSwitcher`。升级时沿用原 Windows 用户和数据路径。若指定过数据目录，请先核对该路径。已有独立备份功能时，可在升级前按提供方[备份账号](../apps/desktop-native/DESIGN.md#本机账号备份)。备份不含桌面偏好。
 
 ### 检查版本
 
@@ -28,6 +28,8 @@ Select-String -Path .\SHA256SUMS.txt -SimpleMatch 'AccountSwitcher_0.3.0_x64-set
 Get-Command acct -All
 acct --version
 ```
+
+Windows 的 CLI 包和桌面安装包同时提供同版本的 acct.exe 与 acct-scheduled.exe。后者仅供 Windows 计划任务使用，可避免已启用的任务在后台等待或运行时弹出控制台；正常命令行仍使用 acct.exe。若通过手动解压或复制安装 Windows CLI，请将这两个文件保存在同一目录。重新配置预热计划时会检查伴随程序和版本；缺少或不匹配时停止并提示更新，不会自动改写已有计划。旧计划仍可查看、停用或删除；需要改用无窗口入口时，由用户在确认升级后重新配置。Linux CLI 不变。
 
 0.2.0 没有内置升级入口。装好已配置签名更新源的 0.3.0 后，可在“自动化”中控制启动时检查更新。检测到新版本时，先确认版本，再点下载安装。应用会验证下载文件的签名和签名绑定的版本。校验失败时保留当前版本，别从其他地址下载同名文件替代。
 
@@ -64,13 +66,13 @@ Windows 桌面安装目录下的 `licenses` 文件夹包含本项目许可、依
 
 ## 构建与发布
 
-[GitHub Actions](../.github/workflows/release.yml) 对推送和拉取请求进行检查。两台 Linux 运行器各自构建并执行本机架构的 CLI。Windows 运行器校验归档版本及摘要，构建包含同版 `acct.exe` 与离线归档的 NSIS、MSI 测试包。普通检查没有签名私钥，也不发布。
+[GitHub Actions](../.github/workflows/release.yml) 对推送和拉取请求进行检查。两台 Linux 运行器各自构建并执行本机架构的 CLI。Windows 运行器校验归档版本及摘要，构建包含同版 `acct.exe`、`acct-scheduled.exe` 与离线归档的 NSIS、MSI 测试包。普通检查没有签名私钥，也不发布。
 
-准备正式版时，在默认分支核对工作区、桌面、前端版本号和 `docs/release-版本号.md`。仓库管理员通过 Actions 的秘密配置提供 `TAURI_SIGNING_PUBLIC_KEY`、`TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。手动运行工作流并勾选 `publish`。安装包内固定目标仓库的更新源和公钥。只有独立签名步骤接收更新私钥。生成的签名供 Tauri 更新器校验，不等同于 Windows Authenticode 签名。
+准备正式版时，在默认分支核对工作区与原生桌面版本号和 `docs/release-版本号.md`。仓库管理员通过 Actions 的秘密配置提供 `TAURI_SIGNING_PUBLIC_KEY`、`TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。手动运行工作流并勾选 `publish`。安装包内固定目标仓库的更新源和公钥。只有独立签名步骤接收更新私钥。生成的 Minisign 签名供原生桌面更新器验证，不等同于 Windows Authenticode 签名。
 
-工作流先验证安装包签名、版本、`latest.json` 与清单摘要，再把整套文件上传到草稿。上传成功后才公开该版本，已存在的发布不会被覆盖。失败时先检查同名草稿和错误日志。不要直接替换已发布的安装包。
+工作流先验证安装包签名、版本、`latest.json` 与清单摘要，再把整套文件上传到待核验草稿。需确认标签实际指向构建提交、完整资产和升级验收后才公开。已存在的发布不会被覆盖。失败时先检查同名草稿和错误日志。不要直接替换已发布的安装包。
 
-本地构建前先准备 Rust、Node.js 24、[Tauri 的 Windows 构建依赖](https://v2.tauri.app/start/prerequisites/)和已安装的前端依赖。Linux 发布包使用 Rust 1.95.0 和对应的 musl 目标，还需要 musl 编译器与 `readelf`。该版本的[静态运行库](https://github.com/rust-lang/rust/blob/1.95.0/src/ci/docker/scripts/musl.sh#L28-L90)以 musl 1.2.5 为基础并包含补丁。更换工具链时须同时核对随包许可材料。在各 Linux 架构上运行以下命令，脚本默认选择当前架构。每次打包 CLI 时，脚本都会调用 Node.js 收集目标架构的依赖声明。
+本地构建前先准备 Rust、Windows MSVC/SDK 以及仅打包和签名脚本使用的 Node.js 24。LoginFerry 桌面程序本身只包含原生 Rust/CPUI，不依赖 WebView2；安装器仍由固定版本的兼容打包工具生成，以保留原 NSIS/MSI 安装身份与升级路径。Linux 发布包使用 Rust 1.95.0 和对应的 musl 目标，还需要 musl 编译器与 `readelf`。该版本的[静态运行库](https://github.com/rust-lang/rust/blob/1.95.0/src/ci/docker/scripts/musl.sh#L28-L90)以 musl 1.2.5 为基础并包含补丁。更换工具链时须同时核对随包许可材料。在各 Linux 架构上运行以下命令，脚本默认选择当前架构。每次打包 CLI 时，脚本都会调用 Node.js 收集目标架构的依赖声明。
 
 ```bash
 RUSTUP_TOOLCHAIN=1.95.0 bash scripts/release/build-release.sh --out-dir dist/artifacts
@@ -79,8 +81,15 @@ RUSTUP_TOOLCHAIN=1.95.0 bash scripts/release/build-release.sh --out-dir dist/art
 把两份 `.tar.gz`、对应的 `.info` 和同版 `Rust-Linux-LICENSE.html` 复制到 Windows 仓库的 `dist\artifacts`。下面的命令先打印计划，移除 `-DryRun` 才会构建，不会上传。
 
 ```powershell
-npm --prefix apps/desktop ci
+npm ci --prefix scripts/release
 pwsh -File scripts/release/build-release.ps1 -OutDir dist/artifacts -DryRun
 ```
 
-技术细节参见[打包流程](architecture.md#6-发布打包与安装)、[Tauri Windows 安装器](https://v2.tauri.app/distribute/windows-installer/)与[更新签名](https://v2.tauri.app/plugin/updater/)。
+技术细节参见[打包流程](architecture.md#6-发布打包与安装)、[Tauri Windows 安装器](https://v2.tauri.app/distribute/windows-installer/)与[更新签名格式](https://v2.tauri.app/plugin/updater/)。
+
+
+### 发布与升级验收
+
+`release.yml` 的手动 `publish` 选项会从默认分支构建、校验并签名同一版本的所有资产，然后创建草稿发布；检查签名清单、两个 Linux 架构的 CLI、两种 Windows 安装包、标签与构建提交、同包型升级验收后，再发布该草稿。不要把本地测试包改名上传，也不要重复创建同一 tag。本地 PowerShell 的 `-Publish` 和 Linux 脚本的 `--publish` 会在上传后直接公开，不用于候选验收；本版以 GitHub Actions 草稿流程为正式入口。
+
+从 0.3.0 升级时，继续使用原来的 NSIS 或 MSI 包型。若此前已手动安装相同版本号的测试包，内置更新不一定提示；先确认旧版已退出，用原包型的正式资产手动更新，并核对应用、acct 和 acct-scheduled 的实际版本及路径。若有尚未核对的 SSH 配对或本机 Host 正在运行，先用当前版本核对原目标，安排停止 Host 的维护窗口，再升级管理端和 Host。已写入新版配对状态后，不要仅替换为旧可执行文件来降级。

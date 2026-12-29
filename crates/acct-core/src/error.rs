@@ -29,12 +29,19 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
     #[error("{}", safe(.0))]
     CommandFailed(String),
+    /// OS/resolver positively confirmed that the target never executed.
+    #[error("{}", safe(.0))]
+    ProviderNotStarted(String),
+    #[error("Could not start the native sign-in process")]
+    LoginProviderStartFailed,
     #[error("The sign-in process exited before confirming completed authentication")]
     LoginProviderExit,
     #[error("Sign-in returned without a new credential in the selected account directory")]
     LoginNoCredential,
     #[error("Could not save the new credential. {}", safe(.0))]
     LoginSaveFailed(String),
+    #[error("Windows logon session cannot access AGY Credential Manager (os error 1312). Use an interactive desktop session or configured file-only mode.")]
+    AgyCredentialSessionUnavailable,
     #[error("Google identity does not match the expected AGY account")]
     AgyIdentityMismatch,
     #[error("{}", safe(.0))]
@@ -64,7 +71,9 @@ impl CoreError {
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::PreflightBlocked { .. } | Self::RecoveryRequired(_) => ExitCode::PreflightBlocked,
+            Self::PreflightBlocked { .. }
+            | Self::RecoveryRequired(_)
+            | Self::ProviderNotStarted(_) => ExitCode::PreflightBlocked,
             Self::CredentialInvalid(_) | Self::LoginNoCredential => ExitCode::CredentialInvalid,
             Self::InvalidArgs(_) | Self::InvalidConfig(_) => ExitCode::ConfigOrArgError,
             _ => ExitCode::GeneralError,
@@ -73,12 +82,14 @@ impl CoreError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::PreflightBlocked { .. } => codes::PREFLIGHT_BLOCKED,
+            Self::PreflightBlocked { .. } | Self::ProviderNotStarted(_) => codes::PREFLIGHT_BLOCKED,
             Self::RecoveryRequired(_) => codes::RECOVERY_REQUIRED,
             Self::CredentialInvalid(_) => codes::CREDENTIAL_INVALID,
             Self::InvalidArgs(_) => codes::INVALID_ARGS,
             Self::InvalidConfig(_) => codes::INVALID_CONFIG,
             Self::NotImplemented(_) => codes::NOT_IMPLEMENTED,
+            Self::LoginProviderStartFailed => codes::LOGIN_PROVIDER_START_FAILED,
+            Self::AgyCredentialSessionUnavailable => codes::AGY_CREDENTIAL_SESSION_UNAVAILABLE,
             Self::LoginProviderExit => codes::LOGIN_PROVIDER_EXIT,
             Self::LoginNoCredential => codes::LOGIN_NO_CREDENTIAL,
             Self::LoginSaveFailed(_) => codes::LOGIN_SAVE_FAILED,
@@ -90,6 +101,7 @@ impl CoreError {
 
     pub fn error_info(&self) -> ErrorInfo {
         let details = match self {
+            Self::ProviderNotStarted(_) => Some(serde_json::json!({"provider_not_started": true})),
             Self::PreflightBlocked { details, .. } => {
                 details.clone().map(crate::redact::redact_value)
             }

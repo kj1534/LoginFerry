@@ -141,6 +141,7 @@ fn parse_head(bytes: &[u8], host: &str) -> Result<(Request, usize), Response> {
             route,
             "/api/pair"
                 | "/api/status"
+                | "/api/host-overview"
                 | "/api/quota"
                 | "/api/prepare"
                 | "/api/switch"
@@ -190,22 +191,27 @@ mod tests {
     fn rejects_cross_site_ambiguous_and_unbounded_requests() {
         let host = "127.0.0.1:58987";
         let base=format!("POST /api/status HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
-        assert!(parse_head(base.as_bytes(), host).is_ok());
-        for invalid in [
-            base.replace("POST", "GET"),
-            base.replace("/api/status", "/api/status?id=target"),
-            base.replace("POST", "OPTIONS"),
-            base.replace("http://127.0.0.1", "http://other.test"),
-            base.replace("Host: 127.0.0.1", "Host: localhost"),
-            base.replace("Origin:", "Not-Origin:"),
-            base.replace("Length: 2", "Length: 513"),
-            base.replace("Length: 2", "Length: -8"),
-            base.replace("Length: 2", "Length: 2\r\nContent-Length: 2"),
-            base.replace("Length: 2", "Length: 2\r\nTransfer-Encoding: chunked"),
-            base.replace("Length: 2", "Length: 2\r\nSec-Fetch-Site: cross-site"),
-            base.replace("application/json", "text/plain"),
+        for base in [
+            base.clone(),
+            base.replace("/api/status", "/api/host-overview"),
         ] {
-            assert!(parse_head(invalid.as_bytes(), host).is_err());
+            assert!(parse_head(base.as_bytes(), host).is_ok());
+            for invalid in [
+                base.replace("POST", "GET"),
+                base.replace(" HTTP/1.1", "?id=target HTTP/1.1"),
+                base.replace("POST", "OPTIONS"),
+                base.replace("http://127.0.0.1", "http://other.test"),
+                base.replace("Host: 127.0.0.1", "Host: localhost"),
+                base.replace("Origin:", "Not-Origin:"),
+                base.replace("Length: 2", "Length: 513"),
+                base.replace("Length: 2", "Length: -8"),
+                base.replace("Length: 2", "Length: 2\r\nContent-Length: 2"),
+                base.replace("Length: 2", "Length: 2\r\nTransfer-Encoding: chunked"),
+                base.replace("Length: 2", "Length: 2\r\nSec-Fetch-Site: cross-site"),
+                base.replace("application/json", "text/plain"),
+            ] {
+                assert!(parse_head(invalid.as_bytes(), host).is_err());
+            }
         }
     }
 }

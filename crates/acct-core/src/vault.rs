@@ -16,6 +16,9 @@ use crate::{
     CoreError,
 };
 
+#[cfg(windows)]
+mod windows_private;
+
 pub const MAX_SIZE: usize = 48 * 1024 * 1024;
 
 pub trait VaultCrypto: Send + Sync {
@@ -273,7 +276,7 @@ fn atomic_write_checked(path: &Path, data: &[u8], private_parent: bool) -> Resul
             "Writing config.toml is forbidden by the shared writer",
         ));
     }
-    persist_file(path, data, private_parent)
+    persist_file(path, data, private_parent, false)
 }
 
 pub(crate) fn write_headless_config(
@@ -291,10 +294,15 @@ pub(crate) fn write_headless_config(
             "Headless configuration must be in a direct child of the isolated accounts directory",
         ));
     }
-    persist_file(&home.join("config.toml"), data, true)
+    persist_file(&home.join("config.toml"), data, true, true)
 }
 
-fn persist_file(path: &Path, data: &[u8], private_parent: bool) -> Result<(), CoreError> {
+fn persist_file(
+    path: &Path,
+    data: &[u8],
+    private_parent: bool,
+    allow_headless_config: bool,
+) -> Result<(), CoreError> {
     if data.len() > MAX_SIZE {
         return Err(CoreError::InvalidConfig("File exceeds 48 MiB".into()));
     }
@@ -311,6 +319,18 @@ fn persist_file(path: &Path, data: &[u8], private_parent: bool) -> Result<(), Co
         // so only components below that base are subject to the no-link rule.
         check_file(&absolute)?;
     }
+    #[cfg(windows)]
+    let protection = private_parent
+        .then(windows_private::PrivateAcl::current)
+        .transpose()?;
+    #[cfg(windows)]
+    let mut file = match &protection {
+        Some(acl) => tempfile::Builder::new()
+            .disable_cleanup(true)
+            .make_in(parent, |path| acl.open_new(path))?,
+        None => NamedTempFile::new_in(parent)?,
+    };
+    #[cfg(not(windows))]
     let mut file = NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
@@ -318,11 +338,110 @@ fn persist_file(path: &Path, data: &[u8], private_parent: bool) -> Result<(), Co
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(data)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    check_file(&absolute)?;
-    file.persist(&absolute).map_err(|err| err.error)?;
+    #[cfg(windows)]
+    {
+        use acct_path_guard::{retry_atomic_replace, AtomicTempCleanup, RETAINED_TEMP_HINT};
+        // Even a failed validation may leave this pathname referring to a
+        // different object. Never let TempPath's destructor delete by name.
+        file.disable_cleanup(true);
+        if let Some(acl) = &protection {
+            acl.verify_named_file(file.path(), file.as_file())?;
+        }
+        let mut write = || -> io::Result<()> {
+            file.as_file_mut().write_all(data)?;
+            file.as_file_mut().flush()?;
+            file.as_file().sync_all()
+        };
+        if let Err(error) = write() {
+            return Err(
+                io::Error::new(error.kind(), format!("{error}. {RETAINED_TEMP_HINT}")).into(),
+            );
+        }
+        let temp_path = file.path().to_owned();
+        let check = || -> Result<(), CoreError> {
+            check_file(&absolute)?;
+            if !allow_headless_config
+                && (is_config(&absolute) || is_config(&resolved_path(&absolute)?))
+            {
+                return Err(CoreError::blocked(
+                    "Writing config.toml is forbidden by the shared writer",
+                ));
+            }
+            Ok(())
+        };
+        let proof = AtomicTempCleanup::capture(&absolute, &temp_path, file.as_file());
+        let mut file = Some(file);
+        let mut committed = None;
+        if let Err(failure) = retry_atomic_replace(&absolute, &temp_path, check, || {
+            if let Some(acl) = &protection {
+                acl.verify_named_file(
+                    &temp_path,
+                    file.as_ref().expect("retained synced tempfile").as_file(),
+                )?;
+            }
+            match file
+                .take()
+                .expect("retained synced tempfile")
+                .persist(&absolute)
+            {
+                Ok(result) => {
+                    committed = Some(result);
+                    Ok(())
+                }
+                Err(err) => {
+                    file = Some(err.file);
+                    Err(err.error)
+                }
+            }
+        }) {
+            let cleaned = failure.cleanup_allowed
+                && proof.zip(file.as_ref()).is_some_and(|(proof, original)| {
+                    proof.cleanup(&absolute, &temp_path, original.as_file(), || {
+                        check().is_ok()
+                    })
+                });
+            return Err(if cleaned {
+                failure.error
+            } else {
+                match failure.error {
+                    CoreError::Io(error) => {
+                        io::Error::new(error.kind(), format!("{error}. {RETAINED_TEMP_HINT}"))
+                            .into()
+                    }
+                    CoreError::PreflightBlocked { message, details } => {
+                        CoreError::PreflightBlocked {
+                            message: format!("{message}. {RETAINED_TEMP_HINT}"),
+                            details,
+                        }
+                    }
+                    error => CoreError::blocked(format!("{error}. {RETAINED_TEMP_HINT}")),
+                }
+            });
+        }
+        if let Some(acl) = &protection {
+            let checked = check().and_then(|()| {
+                let file = committed.as_ref().ok_or_else(|| {
+                    CoreError::Internal("Persisted credential file handle missing".into())
+                })?;
+                acl.verify_named_file(&absolute, file)?;
+                Ok(())
+            });
+            if checked.is_err() {
+                return Err(CoreError::RecoveryRequired(
+                    "The private credential replacement completed, but its final owner, permissions or file identity could not be verified. Inspect the original file before retrying.".into()));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // The existing non-Windows path is unchanged.
+        let _ = allow_headless_config;
+        file.write_all(data)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        check_file(&absolute)?;
+        file.persist(&absolute).map_err(|err| err.error)?;
+    }
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
@@ -480,6 +599,12 @@ pub struct AccountRecord {
     pub email: String,
     pub plan: String,
     pub auth: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reauth_pending: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AccountRecord {
@@ -521,6 +646,12 @@ impl Vault {
         let identity = parse_auth(raw)?;
         let owner = identity.owner();
         let previous = self.accounts.get(&owner);
+        if let Some(previous) = previous.filter(|entry| entry.reauth_pending) {
+            if previous.raw()? != raw {
+                return Err(CoreError::blocked("A newly authorized Codex grant is awaiting application. Do not overwrite it with an older login"));
+            }
+        }
+        let pending = previous.is_some_and(|entry| entry.reauth_pending);
         if let Some(previous) = previous.filter(|_| !current) {
             let older = previous.raw()?;
             if older != raw && refreshed_at(raw) <= refreshed_at(&older) {
@@ -541,6 +672,7 @@ impl Vault {
                 email: identity.email,
                 plan: identity.plan,
                 auth: STANDARD.encode(raw),
+                reauth_pending: pending,
             },
         );
         Ok(owner)
@@ -590,5 +722,45 @@ impl<'a> VaultStore<'a> {
 
     pub fn save(&self, vault: &Vault) -> Result<(), CoreError> {
         atomic_write(&self.path, &self.encode(vault)?)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod atomic_replace_tests {
+    use super::*;
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+    #[test]
+    fn synced_vault_writer_retries_a_transient_destination_handle_and_cleans_failed_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.json");
+        atomic_write(&path, b"old fixture").unwrap();
+        let hold = || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&path)
+                .unwrap()
+        };
+        let locked = hold();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(70));
+            drop(locked);
+        });
+        atomic_write(&path, b"updated fixture").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"updated fixture");
+
+        let held = hold();
+        let error = atomic_write(&path, b"must not replace").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Atomic replacement remained blocked"),
+            "unexpected persistence error: {error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"updated fixture");
+        drop(held);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

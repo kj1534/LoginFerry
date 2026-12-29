@@ -1,14 +1,96 @@
 //! Local commands shared by the CLI and other callers.
 
 mod accounts;
+
+// Read-only, short-lived selection for a save, not an authentication primitive.
+pub(crate) fn login_save_binding(
+    profile: &std::path::Path,
+    data: &std::path::Path,
+    raw: &[u8],
+    saved: Option<&[u8]>,
+    fields: &[&str],
+    state: acct_protocol::LoginSaveState,
+) -> Option<String> {
+    use ring::hmac;
+    let host = batch_switch::machine().ok()?;
+    let principal = batch_switch::principal().ok()?;
+    let profile = crate::vault::resolved_root(profile).ok()?;
+    let data = crate::vault::resolved_root(data).ok()?;
+    let bucket = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        / 300;
+    let context = serde_json::to_vec(&(
+        "LoginFerry.save.v2",
+        host,
+        principal,
+        profile,
+        data,
+        bucket,
+        fields,
+        state,
+    ))
+    .ok()?;
+    // The credential never leaves the target. Scope the version proof to this host,
+    // profile and time window; do not emit a reusable or cross-host grant digest.
+    let key = hmac::Key::new(hmac::HMAC_SHA256, raw);
+    let mut mac = hmac::Context::with_key(&key);
+    mac.update(&(context.len() as u64).to_be_bytes());
+    mac.update(&context);
+    if let Some(saved) = saved {
+        mac.update(saved);
+    }
+    Some(
+        mac.sign()
+            .as_ref()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect(),
+    )
+}
+
+/// Non-authenticating continuity fingerprints for the local CLI execution
+/// context. Never return a raw machine ID, boot ID, SID, UID or persistent
+/// generated device identifier. A principal cannot be bound without machine
+/// context; unavailable evidence remains absent rather than being guessed.
+pub fn host_context_fingerprints() -> (Option<String>, Option<String>) {
+    use sha2::{Digest, Sha256};
+    let Ok(machine) = batch_switch::machine() else {
+        return (None, None);
+    };
+    let mut instance = Sha256::new();
+    instance.update(b"LoginFerry.host-evidence.instance.v1\0");
+    instance.update(machine);
+    let instance = format!("{:x}", instance.finalize());
+    let principal = batch_switch::principal().ok().map(|principal| {
+        let mut hash = Sha256::new();
+        hash.update(b"LoginFerry.host-evidence.principal.v1\0");
+        hash.update(machine);
+        hash.update((principal.len() as u64).to_be_bytes());
+        hash.update(principal);
+        format!("{:x}", hash.finalize())
+    });
+    (Some(instance), principal)
+}
+
+pub mod agy_switch_intent;
+pub mod batch_switch;
 mod diagnostics;
+pub(crate) mod intent_context;
+pub(crate) mod intent_ledger;
 pub mod mobile;
+pub mod recovery_inspect;
+pub mod switch_intent;
 
 pub use accounts::{
-    account, account_save_if_new, accounts_list, recover, service_agy, service_codex, switch_agy,
-    switch_codex, AccountRequest,
+    account, account_save_if_new, accounts_list, accounts_list_from_disk, agy_login_receipt,
+    agy_project_note, recover, service_agy, service_codex, switch_agy, switch_codex,
+    AccountRequest,
 };
-pub use diagnostics::{doctor, overview, status};
+pub use diagnostics::{
+    doctor, overview, overview_independent, overview_with_provider_errors, status,
+};
 
 use std::{
     ffi::OsString,
@@ -159,6 +241,9 @@ pub fn quota_in_mode(
                 outcome.record(data.codex_error.as_ref());
             }
             Err(error) => return Err(error),
+        }
+        if mode == QuotaMode::Direct && schedule::observe_reset_quota(paths, &data.codex).is_err() {
+            outcome.warnings.push("Reset-triggered warmup could not record the quota observation; no new warmup event was armed".into());
         }
         for entry in &data.codex {
             outcome.record(entry.error.as_ref());
@@ -353,7 +438,7 @@ fn codex_entries(
         ));
     }
     Ok(crate::parallel::map(&slots, |(alias, scope, home)| {
-        codex_quota::query(alias, *scope, home, options)
+        codex_quota::query_managed(paths, alias, *scope, home, options)
     }))
 }
 

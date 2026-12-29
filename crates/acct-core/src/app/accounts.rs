@@ -30,6 +30,20 @@ pub fn accounts_list(
     Ok(data)
 }
 
+/// Read-only local snapshot used by management Agent. In particular, AGY
+/// must not invoke its native login/status client during a heartbeat.
+pub fn accounts_list_from_disk(
+    paths: &Paths,
+    provider: AccountProvider,
+) -> Result<AccountsListData, CoreError> {
+    match provider {
+        AccountProvider::Agy => Ok(AccountsListData {
+            accounts: agy::slots::accounts_from_disk(paths)?,
+        }),
+        AccountProvider::Codex => accounts_list(paths, Some(AccountProvider::Codex)),
+    }
+}
+
 pub fn account_save_if_new(
     paths: &Paths,
     provider: AccountProvider,
@@ -44,15 +58,37 @@ pub fn account_save_if_new(
     })
 }
 
+pub fn agy_login_receipt(
+    paths: &Paths,
+    attempt: &str,
+) -> Result<acct_protocol::AgyLoginReceiptData, CoreError> {
+    agy::slots::login_receipt(paths, attempt)
+}
+pub fn agy_project_note(
+    paths: &Paths,
+    project_id: &str,
+    name: Option<&str>,
+) -> Result<acct_protocol::AgyProjectNoteData, CoreError> {
+    agy::slots::project_note(paths, project_id, name)
+}
+
 pub enum AccountRequest<'a> {
     Login {
         alias: &'a str,
         scope: AccountScope,
         json: bool,
+        expect_new: bool,
+        expected_owner: Option<&'a str>,
+        agy_billing: Option<acct_protocol::AgyLoginBilling>,
+        agy_expected_identity: Option<&'a str>,
+        agy_region_from: Option<&'a str>,
+        agy_attempt: Option<&'a str>,
+        agy_no_browser: bool,
     },
     Save {
         alias: &'a str,
         scope: AccountScope,
+        expected_login: Option<&'a str>,
     },
     Import {
         path: &'a Path,
@@ -78,15 +114,106 @@ pub fn account(
     provider: AccountProvider,
     request: AccountRequest<'_>,
 ) -> Result<AccountActionData, CoreError> {
+    if matches!(&request, AccountRequest::Login{scope,expect_new,expected_owner,..}
+        if (provider!=AccountProvider::Codex || *scope!=AccountScope::Desktop) && (*expect_new || expected_owner.is_some()))
+    {
+        return Err(CoreError::InvalidArgs(
+            "Bound new-account/reauthorization options require a Codex shared login".into(),
+        ));
+    }
+    if let AccountRequest::Login {
+        scope,
+        json,
+        agy_billing,
+        agy_expected_identity,
+        agy_region_from,
+        agy_attempt,
+        agy_no_browser,
+        ..
+    } = &request
+    {
+        if *agy_no_browser
+            && (provider != AccountProvider::Agy
+                || *scope != AccountScope::Desktop
+                || *json
+                || matches!(
+                    agy_billing,
+                    Some(acct_protocol::AgyLoginBilling::Gcp { .. })
+                ))
+        {
+            return Err(CoreError::InvalidArgs("AGY --no-browser requires a shared interactive subscription login; for GCP use the native interactive SSH flow".into()));
+        }
+        if agy_billing.is_some()
+            || agy_expected_identity.is_some()
+            || agy_region_from.is_some()
+            || agy_attempt.is_some()
+        {
+            if provider != AccountProvider::Agy || *scope != AccountScope::Desktop {
+                return Err(CoreError::InvalidArgs(
+                    "AGY billing options require an AGY shared login".into(),
+                ));
+            }
+            let Some(billing) = agy_billing else {
+                return Err(CoreError::InvalidArgs(
+                    "An AGY expected identity requires an explicit billing mode".into(),
+                ));
+            };
+            if !billing.is_valid()
+                || agy_expected_identity
+                    .is_some_and(|v| !acct_protocol::valid_agy_credential_identity(v))
+            {
+                return Err(CoreError::InvalidArgs(
+                    "Invalid AGY billing route or credential identity".into(),
+                ));
+            }
+            if *json && matches!(billing, acct_protocol::AgyLoginBilling::Gcp { .. }) {
+                return Err(CoreError::InvalidArgs(
+                    "GCP billing login requires an interactive terminal; omit --json".into(),
+                ));
+            }
+        }
+    }
     if provider == AccountProvider::Agy {
         return match request {
-            AccountRequest::Login { alias, json, .. } => {
+            AccountRequest::Login {
+                alias,
+                json,
+                agy_billing,
+                agy_expected_identity,
+                agy_region_from,
+                agy_attempt,
+                agy_no_browser,
+                ..
+            } => {
                 validate_name(alias)?;
-                agy::slots::login(paths, alias, json)
+                agy::slots::login_advanced_with_manual_code(
+                    paths,
+                    alias,
+                    json,
+                    agy::slots::AgyLoginBinding {
+                        billing: agy_billing.as_ref(),
+                        expected_identity: agy_expected_identity,
+                        region_from: agy_region_from,
+                        attempt: agy_attempt,
+                    },
+                    agy_no_browser,
+                )
             }
-            AccountRequest::Save { alias, .. } => {
+            AccountRequest::Save {
+                alias,
+                scope,
+                expected_login,
+            } => {
                 validate_name(alias)?;
-                agy::slots::save(paths, alias)
+                match expected_login {
+                    Some(expected) if scope == AccountScope::Desktop => {
+                        agy::slots::save_checked(paths, alias, expected)
+                    }
+                    Some(_) => Err(CoreError::InvalidArgs(
+                        "A checked save applies only to the shared login".into(),
+                    )),
+                    None => agy::slots::save(paths, alias),
+                }
             }
             AccountRequest::Import { path, alias } => {
                 if let Some(alias) = alias {
@@ -131,29 +258,52 @@ pub fn account(
         scope: Some(scope),
         previous_alias: None,
         verified: None,
+        login_identity: None,
+        imported_aliases: None,
         action_required: None,
         action_url: None,
         action_email: None,
     };
     match request {
-        AccountRequest::Login { alias, scope, json } => {
+        AccountRequest::Login {
+            alias,
+            scope,
+            json,
+            expect_new,
+            expected_owner,
+            ..
+        } => {
             validate_name(alias)?;
-            match scope {
-                AccountScope::Desktop => service.login_desktop(alias, json)?,
-                AccountScope::Headless => {
-                    headless.login(alias, None, json)?;
-                }
-            };
-            Ok(action_data(AccountAction::Login, alias, scope))
-        }
-        AccountRequest::Save { alias, scope } => {
-            validate_name(alias)?;
-            match scope {
+            let owner = match scope {
                 AccountScope::Desktop => {
+                    service.login_desktop(alias, json, expect_new, expected_owner)?
+                }
+                AccountScope::Headless => headless.login(alias, None, json)?.owner(),
+            };
+            let mut receipt = action_data(AccountAction::Login, alias, scope);
+            receipt.login_identity = Some(owner);
+            Ok(receipt)
+        }
+        AccountRequest::Save {
+            alias,
+            scope,
+            expected_login,
+        } => {
+            validate_name(alias)?;
+            match (scope, expected_login) {
+                (AccountScope::Desktop, Some(expected)) => {
+                    service.save_current_checked(alias, expected)?
+                }
+                (AccountScope::Desktop, None) => {
                     service.save_current_desktop(Some(alias))?;
                 }
-                AccountScope::Headless => {
+                (AccountScope::Headless, None) => {
                     headless.save(alias)?;
+                }
+                (AccountScope::Headless, Some(_)) => {
+                    return Err(CoreError::InvalidArgs(
+                        "A checked save applies only to the shared login".into(),
+                    ))
                 }
             };
             Ok(action_data(AccountAction::Save, alias, scope))

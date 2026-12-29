@@ -51,6 +51,34 @@ function crateChecksums(lock) {
   return sums;
 }
 
+// Reviewed local CPUI security backport. Hash a sorted UTF-8/LF tree rather
+// than a registry archive, so Windows/Git newline conversion is harmless.
+function vendoredCpui(pkg) {
+  const directory = dirname(pkg.manifest_path);
+  const entries = [];
+  function walk(folder, prefix = "") {
+    for (const item of readdirSync(folder, { withFileTypes: true })) {
+      const name = prefix + item.name;
+      const path = join(folder, item.name);
+      if (item.isDirectory()) walk(path, name + "/");
+      else if (item.isFile()) {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path)).replace(/\r\n/g, "\n");
+        entries.push(name + "\0" + sha(text));
+      } else throw Error("Unexpected entry in vendored CPUI source");
+    }
+  }
+  walk(directory);
+  const digest = sha(entries.sort().join("\n"));
+  if (digest !== "b2bfbf2f2c51f8cec22124e0cb5ba3551e33b759cc6bc011d7d6ec51fa307ce1") {
+    throw Error("Review the vendored CPUI source before packaging");
+  }
+  return {
+    ecosystem: "cargo", name: pkg.name, version: pkg.version, license: pkg.license,
+    integrity: "sha256-tree-utf8-lf:" + digest, directory, declaredFile: pkg.license_file,
+    source: "https://github.com/DEEIX-AI/cpui/commit/a0adfef861300091566f426cef600517fadc05d8",
+  };
+}
+
 function cargoSources(project, name, manifest, target, offline) {
   const args = ["metadata", "--format-version", "1", "--locked",
     "--filter-platform", target, "--manifest-path", manifest];
@@ -64,7 +92,12 @@ function cargoSources(project, name, manifest, target, offline) {
   for (const pkg of packages) {
     if (!pkg.source) {
       const file = within(project, pkg.manifest_path);
-      if (file.startsWith("crates/acct-") || file === "apps/desktop/src-tauri/Cargo.toml") continue;
+      if (file.startsWith("crates/acct-") || file === "apps/desktop-native/Cargo.toml") continue;
+      if (file === "apps/desktop-native/vendor/cpui-desktop/Cargo.toml" &&
+          pkg.name === "cpui-desktop" && pkg.version === "0.4.3") {
+        result.push(vendoredCpui(pkg));
+        continue;
+      }
       throw Error("Unreviewed local dependency " + pkg.name);
     }
     if (pkg.source !== "registry+https://github.com/rust-lang/crates.io-index") {
@@ -79,34 +112,6 @@ function cargoSources(project, name, manifest, target, offline) {
     });
   }
   return result;
-}
-
-export function npmSources(desktop) {
-  const lock = json(join(desktop, "package-lock.json"));
-  if (lock.lockfileVersion !== 3) throw Error("Expected package-lock v3");
-  const packages = [];
-  for (const [key, info] of Object.entries(lock.packages)) {
-    if (!key || info.dev) continue;
-    const directory = join(desktop, key);
-    if (!lstatSync(directory, { throwIfNoEntry: false }) && (info.optional || info.devOptional)) continue;
-    const rel = within(desktop, directory);
-    if (rel !== key || !key.startsWith("node_modules/")) throw Error("Unexpected npm package path");
-    const pkg = json(join(directory, "package.json"));
-    const expected = info.name ?? key.split("node_modules/").at(-1);
-    if (!info.integrity || pkg.name !== expected || pkg.version !== info.version) {
-      throw Error("npm installation does not match package-lock for " + expected);
-    }
-    packages.push({
-      ecosystem: "npm", name: pkg.name, version: pkg.version, directory,
-      integrity: info.integrity, license: info.license ?? pkg.license ?? null,
-      source: "https://www.npmjs.com/package/" + pkg.name + "/v/" + pkg.version,
-    });
-  }
-  const required = json(join(desktop, "package.json")).dependencies;
-  for (const name of Object.keys(required)) {
-    if (!packages.some(pkg => pkg.name === name)) throw Error("Missing production dependency " + name);
-  }
-  return packages;
 }
 
 const title = name => /^(?:licen[sc]es?|unlicen[sc]e|copying|copyright|notices?|patents|third[-_ ]party[-_ ](?:licenses?|notices?))(?:$|[-_. ])/i.test(name);
@@ -139,22 +144,28 @@ export function packageNotices(pkg) {
   return [...results.values()].sort((a, b) => compare(a.name, b.name));
 }
 
-// Six crates omit workspace license files. Bind each record to its published
-// VCS revision. Other locked crates carry byte-identical copies of three
-// upstream files. The WebView2 bindings share the same MIT text in both commits.
+// Workspace licenses omitted from published crates require an exact reviewed
+// revision and a verified offline copy (or a byte-identical locked sibling).
 const missing = new Map([
+  // asn1-rs-impl omits both workspace license files from its published
+  // proc-macro archive. These are the exact root blobs at its published VCS
+  // revision; LICENSE-MIT preserves the Pierre Chifflier attribution.
+  ["asn1-rs-impl@0.2.0", {
+    repo: "rusticata/asn1-rs",
+    commit: "a20e5f7319c896737ad0f2557037817b91ad854f",
+    path: "impl",
+    license: "MIT/Apache-2.0",
+    integrity: "sha256:7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7",
+    material: "asn1-rs-",
+    files: {
+      "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "LICENSE-MIT": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+    },
+  }],
   ["alloc-stdlib@0.3.0", {
     commit: "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
     repo: "dropbox/rust-alloc-no-stdlib", sibling: "alloc-no-stdlib@3.0.0",
     files: { LICENSE: "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae" },
-  }],
-  ["tauri-plugin@2.8.1", {
-    commit: "e8a798648533627cda58889c09ec970a47e56dc8",
-    repo: "tauri-apps/tauri", sibling: "tauri@2.13.0",
-    files: {
-      "LICENSE-APACHE-2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
-      "LICENSE-MIT": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
-    },
   }],
   ["selectors@0.41.0", {
     commit: "34d25f741765a0bdb894f8271852e633299352d8",
@@ -162,26 +173,60 @@ const missing = new Map([
     files: { LICENSE: "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85" },
   }],
 ]);
-for (const [id, commit] of [
-  ["webview2-com@0.39.1", "edc2caf886175ccaebe86078c9cfe1ae2a187328"],
-  ["webview2-com-sys@0.39.1", "edc2caf886175ccaebe86078c9cfe1ae2a187328"],
-  ["webview2-com-macros@0.8.1", "dffa41a8a46d3f5565eefbff2de57d38d399f158"],
+// Both AccessKit revisions have the identical root licensing blobs. Preserve
+// the Chromium and kurbo attribution from the published source headers too.
+const accesskitFiles = {
+  "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+  "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+  "LICENSE.chromium": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+};
+const accesskitRevision = "6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8";
+const accesskitHeader = "78bd5a262a7b130ff777290d7a9a4adc27c1a8dd2ff687ab3ab552c112740a75";
+const chromium2018 = "52fddd483a5a23183bf13f7638fe94bdd096d3e4970344ccd69f0fe58ccb5929";
+for (const [id, path, commit, headers] of [
+  ["accesskit@0.25.2", "accesskit", "f3026222559c7f5f46d8f25cb7404de68eb149f0", {
+    "src/lib.rs": chromium2018,
+    "src/geometry.rs": "04075897691a2996ba2e8f5589eee2ffcd5f4f5a8155635b998737a13bfa21c7",
+  }],
+  ["accesskit_consumer@0.39.3", "accesskit_consumer", accesskitRevision, {
+    "src/lib.rs": accesskitHeader,
+    "src/node.rs": "bd141bd313b5c832fe4c0fd4d23654e989a5f847ab8f165df65b2f37ac21cc33",
+    "src/iterators.rs": chromium2018,
+  }],
+  ["accesskit_windows@0.35.3", "adapters/windows", accesskitRevision, {
+    "src/lib.rs": accesskitHeader,
+    "src/node.rs": "028854c22f502254c0bcc5f29addadd9312e22115a23027fc390875bc85796a6",
+  }],
+  ["accesskit_winit@0.34.3", "adapters/winit", accesskitRevision, {
+    "src/lib.rs": "feedfbcbb30aaf4bf0d0cc39d2ab6edf35e157dd3e598e734407c22b685e9018",
+  }],
 ]) {
-  missing.set(id, { commit, repo: "wravery/webview2-rs",
-    files: { LICENSE: "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73" } });
+  // The winit adapter is Apache-only and carries no Chromium-derived source.
+  const files = id.startsWith("accesskit_winit@")
+    ? { "LICENSE-APACHE": accesskitFiles["LICENSE-APACHE"] } : accesskitFiles;
+  missing.set(id, { repo: "AccessKit/accesskit", commit, path, files, headers, material: "accesskit-" });
 }
 
 function upstreamNotices(pkg, packages) {
   const id = pkg.name + "@" + pkg.version;
   const rule = missing.get(id);
   if (pkg.ecosystem !== "cargo" || !rule) return [];
+  if ((rule.integrity && pkg.integrity !== rule.integrity) ||
+      (rule.license && pkg.license !== rule.license)) {
+    throw Error("Unexpected archive checksum or declared license for " + id);
+  }
   const vcs = json(join(pkg.directory, ".cargo_vcs_info.json"));
-  if (vcs.git?.sha1 !== rule.commit) throw Error("Unexpected upstream revision for " + id);
+  if (vcs.git?.sha1 !== rule.commit || (rule.path && vcs.path_in_vcs !== rule.path)) {
+    throw Error("Unexpected upstream revision for " + id);
+  }
   const url = "https://github.com/" + rule.repo + "/blob/" + rule.commit + "/";
   const items = [];
   for (const [name, expected] of Object.entries(rule.files)) {
-    const path = rule.sibling ? join(packages.get("cargo:" + rule.sibling).directory, name)
-      : fileURLToPath(new URL("./collect-licenses.webview2.txt", import.meta.url));
+    const sibling = rule.sibling && packages.get("cargo:" + rule.sibling);
+    if (rule.sibling && !sibling) throw Error("Missing upstream license sibling for " + id);
+    if (!sibling && !rule.material) throw Error("Missing reviewed offline license for " + id);
+    const path = sibling ? join(sibling.directory, name)
+      : fileURLToPath(new URL("./collect-licenses." + rule.material + name + ".txt", import.meta.url));
     const text = readMaterial(path);
     if (sha(text) !== expected) throw Error("Unexpected upstream license for " + id);
     // selectors carries the MPL notice in lib.rs. Supply that header and the
@@ -194,6 +239,15 @@ function upstreamNotices(pkg, packages) {
       items.push({ name: "lib.rs (license header)", text: header, origin: url + "selectors/lib.rs" });
       items.push({ name: "MPL 2.0", text, origin: "https://mozilla.org/MPL/2.0/ (text from cssparser 0.38.0)" });
     } else items.push({ name, text, origin: url + name });
+  }
+  for (const [name, expected] of Object.entries(rule.headers ?? {})) {
+    const path = join(pkg.directory, name);
+    within(pkg.directory, path);
+    const header = readMaterial(path).match(/^(?:(?:\/\/(?![\/!])[^\n]*\n)|\n)+/)?.[0].trimEnd();
+    if (!header?.includes("Copyright") || sha(header) !== expected) {
+      throw Error("Unexpected upstream attribution for " + id + "/" + name);
+    }
+    items.push({ name: name + " (license header)", text: header, origin: url + rule.path + "/" + name });
   }
   return items;
 }
@@ -221,9 +275,8 @@ function runtimeSources(packages, out) {
   const targets = [...new Set([...packages.values()].flatMap(pkg => [...pkg.targets]))].sort();
   const linux = targets.filter(t => t.endsWith("-linux-musl"));
   const windows = targets.filter(t => t.endsWith("-windows-msvc"));
-  const desktop = windows.filter(t => t.startsWith("desktop/"));
   if (linux.length) {
-    // Rust 1.95.0's src/ci/docker/scripts/musl.sh pins the 1.2.5 source,
+    // The supported 1.95.0 and 1.100.1 Rust build scripts pin the 1.2.5 source,
     // with toolchain patches. The archive hash identifies the upstream base.
     entries.push({
       ecosystem: "runtime", name: "musl", version: "1.2.5 (upstream base)", targets: linux,
@@ -231,30 +284,6 @@ function runtimeSources(packages, out) {
       source: "https://www.musl-libc.org/releases/musl-1.2.5.tar.gz",
       integrity: "sha256:a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
       files: [supplement("musl", "COPYRIGHT", "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af")],
-    });
-  }
-  if (desktop.length) {
-    const bindings = packages.get("cargo:webview2-com-sys@0.39.1");
-    if (!bindings) throw Error("Review WebView2 SDK version before release");
-    const loaders = desktop.map(target => {
-      const arm = target.includes("aarch64");
-      const file = (arm ? "arm64" : "x64") + "/WebView2LoaderStatic.lib";
-      const expected = arm ? "4a1ca4b518337c508aa0d778b220c6e59558fce21f4fd0d79a6ea944dd9d5208"
-        : "89c6b872783b8f6c3cedbff618adb42082d455c615453ae10cfc753f1e8f25d8";
-      if (sha(readFileSync(join(bindings.directory, file))) !== expected) throw Error("Unexpected WebView2 loader");
-      return { file, sha256: expected };
-    });
-    entries.push({
-      ecosystem: "runtime", name: "Microsoft.Web.WebView2", version: "1.0.3800.47", targets: desktop,
-      license: "see SDK license and notices", loaders,
-      source: "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3800.47/microsoft.web.webview2.1.0.3800.47.nupkg",
-      integrity: "sha256:56c9f26bdd07916a2d1949fb58a5c7e434dfa1173577dca879206050c4e718db",
-      files: [
-        // A single trailing space is absent in the checked-in notice.
-        { ...supplement("webview2-sdk-license", "LICENSE.txt", "2b39e78c5ea2ac66e1351236372b7d676ceca22b432fd9275f10b77f64abc3ef"),
-          sourceSha256: "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55" },
-        supplement("webview2-sdk-notice", "NOTICE.txt", "106423785c5b7eba0a8e61d1837f2132e9c828e20ad530f565d981c1df60dd90"),
-      ],
     });
   }
   const sysroot = execFileSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).trim();
@@ -273,7 +302,8 @@ function runtimeSources(packages, out) {
       license: "Apache-2.0 OR MIT", source: "https://github.com/rust-lang/rust", files,
       version: hash === "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1" ? "1.95.0"
         : hash === "68129500b616d5838629e68f55ff3aed5e096dacf60ce9eb41bbe599a563afa6" ? "1.98.1"
-          : "see build toolchain",
+          : hash === "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799" ? "1.100.1"
+            : "see build toolchain",
       copyright: hash ? { file, sha256: hash } : { file, missing: true },
     });
   }
@@ -306,7 +336,7 @@ export function inventory(packages, runtimes = []) {
 }
 
 function render({ dependencies, texts }, notes, projectLicense) {
-  const lines = ["LoginFerry（号渡） | Third-party notices", "", ...notes, "",
+  const lines = ["LoginFerry | Third-party notices", "", ...notes, "",
     "Project license", "", projectLicense, "", "Dependency index", ""];
   for (const dep of dependencies) {
     lines.push(dep.ecosystem + " " + dep.name + " " + dep.version + " — " + (dep.license || "see license text"),
@@ -332,23 +362,23 @@ export function collect(project, { out, targets = standard, cliOnly = false, off
     unique(packages, cargoSources(project, "acct-cli", "Cargo.toml", target, offline), "cli/" + target);
   }
   if (!cliOnly) {
-    inputs.push("apps/desktop/src-tauri/Cargo.lock", "apps/desktop/package-lock.json");
+    inputs.push("apps/desktop-native/Cargo.lock");
     for (const target of new Set(windows)) {
       unique(packages, cargoSources(project, "account-switcher-desktop",
-        "apps/desktop/src-tauri/Cargo.toml", target, offline), "desktop/" + target);
+        "apps/desktop-native/Cargo.toml", target, offline), "desktop/" + target);
     }
-    unique(packages, npmSources(join(project, "apps/desktop")), "desktop/frontend");
+
   }
   const audit = inventory(packages, runtimeSources(packages, out));
   const notes = [
     "Scope: locked Cargo dependencies reachable through normal or build edges for the named targets.",
     "Build helpers, macros and packaged optional components may be included even when not linked.",
-    ...cliOnly ? [] : ["The desktop includes installed non-dev npm lock entries, including optional type peers."],
-    "Source archive URLs identify the exact dependency releases. License texts are grouped by SHA-256.",
+
+    "Source archive URLs identify the exact dependency releases. The reviewed CPUI backport records its upstream patch and a normalized source-tree hash. License texts are grouped by SHA-256.",
     "The JSON manifest lists archive integrity, target membership and hashes of the UTF-8/LF texts.",
     "Runtime entries identify additional upstream material and refer to separate Rust library notices.",
     ...targets.some(t => t.endsWith("-linux-musl")) ?
-      ["The Linux release uses Rust 1.95.0's patched musl base. Check the toolchain for custom builds."] : [],
+      ["The Linux CLI uses its Rust target's patched musl base. See the accompanying Rust-Linux-LICENSE.html and build toolchain for the precise revision."] : [],
     "System DLLs, installer engines and separately installed applications are outside this inventory.",
   ];
   const body = render(audit, notes, readMaterial(join(project, "LICENSE")));

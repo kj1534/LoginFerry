@@ -18,10 +18,18 @@ use crate::{
     CoreError,
 };
 
+pub(crate) mod intent_binding;
+mod layout;
+mod settings_route;
+pub use layout::credential_layout;
+pub use settings_route::SettingsRouteRecord;
+#[cfg(any(unix, test))]
 pub mod linux;
 pub mod quota;
 pub mod slots;
 pub mod windows;
+#[cfg(any(windows, test))]
+pub mod windows_repair;
 
 pub use slots::list_checked as list;
 
@@ -94,8 +102,21 @@ pub fn switch(
     platform::switch(paths, alias, force_stop_external, dry_run)
 }
 
+pub(crate) fn switch_intent(
+    paths: &Paths,
+    check: &mut crate::app::agy_switch_intent::Check<'_>,
+) -> Result<SwitchData, CoreError> {
+    platform::switch_intent(paths, check)
+}
+
 pub fn recover(paths: &Paths) -> Result<RecoverData, CoreError> {
     platform::recover(paths)
+}
+
+/// Recovery explicitly bound to the same locally reviewed journal/fence
+/// generation. A changed binding cannot dispatch unreviewed recovery.
+pub fn recover_reviewed(paths: &Paths, binding: &str) -> Result<RecoverData, CoreError> {
+    platform::recover_reviewed(paths, binding)
 }
 
 pub fn service(
@@ -114,6 +135,17 @@ pub(crate) fn health() -> (Vec<ProcessHealth>, Option<acct_protocol::ServiceHeal
     platform::health()
 }
 
+/// C2 observes a complete process inventory or returns no process rows.
+pub(crate) fn health_independent() -> (Vec<ProcessHealth>, Option<acct_protocol::ServiceHealth>) {
+    #[cfg(unix)]
+    {
+        linux::health_independent()
+    }
+    #[cfg(windows)]
+    {
+        windows::health_independent()
+    }
+}
 pub(crate) const TX_FILE: &str = "agy-transaction.json";
 const TX_VERSION: u32 = 1;
 
@@ -188,6 +220,7 @@ pub struct AgyTransactionPayload {
     /// the key, `None` for journals written before this field existed.
     pub app_storage_written_username: Option<SavedAppStorageValue>,
     pub app_storage_written_gcp_tos: Option<SavedAppStorageValue>,
+    pub settings_route: Option<SettingsRouteRecord>,
     pub previous_active: Option<slots::ActiveAgyRecord>,
     pub interrupted_pids: Vec<u32>,
 }
@@ -215,6 +248,8 @@ struct AgyTransactionPayloadWire<'a> {
     app_storage_written_username: Option<&'a SavedAppStorageValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     app_storage_written_gcp_tos: Option<&'a SavedAppStorageValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings_route: Option<&'a SettingsRouteRecord>,
     previous_active: Option<&'a slots::ActiveAgyRecord>,
     interrupted_pids: &'a [u32],
 }
@@ -235,6 +270,7 @@ impl Serialize for AgyTransactionPayload {
             app_storage_prev_gcp_tos: self.app_storage_prev_gcp_tos.as_ref(),
             app_storage_written_username: self.app_storage_written_username.as_ref(),
             app_storage_written_gcp_tos: self.app_storage_written_gcp_tos.as_ref(),
+            settings_route: self.settings_route.as_ref(),
             previous_active: self.previous_active.as_ref(),
             interrupted_pids: &self.interrupted_pids,
         }
@@ -270,6 +306,8 @@ struct RawAgyTransactionPayload {
     app_storage_written_username: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_present_json")]
     app_storage_written_gcp_tos: Option<Value>,
+    #[serde(default)]
+    settings_route: Option<SettingsRouteRecord>,
     previous_active: Option<slots::ActiveAgyRecord>,
     interrupted_pids: Vec<u32>,
 }
@@ -297,6 +335,7 @@ impl<'de> Deserialize<'de> for AgyTransactionPayload {
             app_storage_prev_gcp_tos: key(raw.app_storage_prev_gcp_tos)?,
             app_storage_written_username: key(raw.app_storage_written_username)?,
             app_storage_written_gcp_tos: key(raw.app_storage_written_gcp_tos)?,
+            settings_route: raw.settings_route,
             previous_active: raw.previous_active,
             interrupted_pids: raw.interrupted_pids,
         })
@@ -550,6 +589,13 @@ fn app_storage_recovery_path(paths: &Paths) -> Result<PathBuf, CoreError> {
 
 impl AgyTransactionRecord {
     pub fn payload(&self, crypto: &dyn VaultCrypto) -> Result<AgyTransactionPayload, CoreError> {
+        self.payload_as(crypto)
+    }
+
+    pub(super) fn payload_as<T: serde::de::DeserializeOwned>(
+        &self,
+        crypto: &dyn VaultCrypto,
+    ) -> Result<T, CoreError> {
         let encrypted = STANDARD
             .decode(&self.payload_b64)
             .map_err(|_| CoreError::RecoveryRequired("Invalid AGY transaction payload".into()))?;
@@ -617,7 +663,21 @@ fn validate_tx_header(version: u32, platform: &str) -> Result<(), CoreError> {
 }
 
 fn valid_platform(platform: &str) -> bool {
-    matches!(platform, "linux" | "windows")
+    matches!(
+        platform,
+        "linux"
+            | "linux-unified"
+            | "linux-settings-v1-legacy"
+            | "linux-settings-v1-unified"
+            | "windows"
+            | "windows-unified-file"
+            | "windows-unified-keyring"
+            | "windows-unified-file-repair"
+            | "windows-unified-file-only-repair"
+            | "windows-unified-keyring-guarded"
+            | "windows-unified-file-guarded"
+            | "windows-unified-file-only-guarded"
+    )
 }
 
 /// The caller holds the operation lock while changing the journal.
@@ -627,6 +687,23 @@ pub fn save_tx(
     platform: &str,
     phase: AgyTxPhase,
     payload: &AgyTransactionPayload,
+) -> Result<(), CoreError> {
+    if matches!(
+        platform,
+        "linux-settings-v1-legacy" | "linux-settings-v1-unified"
+    ) != payload.settings_route.is_some()
+    {
+        return Err(CoreError::RecoveryRequired("The AGY billing settings journal header does not match its owned-key transaction. Preserve the original journal".into()));
+    }
+    save_tx_payload(data_dir, crypto, platform, phase, payload)
+}
+
+pub(super) fn save_tx_payload<T: Serialize>(
+    data_dir: &Path,
+    crypto: &dyn VaultCrypto,
+    platform: &str,
+    phase: AgyTxPhase,
+    payload: &T,
 ) -> Result<(), CoreError> {
     if !valid_platform(platform) {
         return Err(CoreError::InvalidArgs(
@@ -696,6 +773,7 @@ mod tests {
                 "new@example.test",
             ))),
             app_storage_written_gcp_tos: Some(SavedAppStorageValue::Present(Value::from("false"))),
+            settings_route: None,
             previous_active: None,
             interrupted_pids: vec![42],
         };
@@ -777,6 +855,7 @@ mod tests {
                 app_storage_prev_gcp_tos: gcp_tos.clone(),
                 app_storage_written_username: written_username.clone(),
                 app_storage_written_gcp_tos: written_gcp_tos.clone(),
+                settings_route: None,
                 previous_active: None,
                 interrupted_pids: vec![],
             };
@@ -818,6 +897,7 @@ mod tests {
             app_storage_prev_gcp_tos: None,
             app_storage_written_username: None,
             app_storage_written_gcp_tos: None,
+            settings_route: None,
             previous_active: None,
             interrupted_pids: vec![],
         }

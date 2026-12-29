@@ -17,10 +17,16 @@ use crate::{
 
 /// Read the roster without launching a provider or requesting its quota.
 pub fn accounts(paths: &Paths, provider: AccountProvider) -> Result<Vec<AccountEntry>, CoreError> {
-    match provider {
-        AccountProvider::Codex => Ok(super::accounts_list(paths, Some(provider))?.accounts),
-        AccountProvider::Agy => slots::accounts_from_disk(paths),
+    let mut roster = match provider {
+        AccountProvider::Codex => super::accounts_list(paths, Some(provider))?.accounts,
+        AccountProvider::Agy => slots::accounts_from_disk(paths)?,
+    };
+    // The 15-minute, paired phone session cannot capture login data. Do not
+    // compare a rotating desktop save capability when revalidating a read.
+    for row in &mut roster {
+        row.login_save_binding = None;
     }
+    Ok(roster)
 }
 
 #[derive(PartialEq, Eq)]

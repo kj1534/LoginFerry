@@ -1,15 +1,20 @@
 //! Native login status is display evidence only. It may disprove a stale route
 //! but it can never select, replace, verify or persist a saved credential.
-use super::{parse_cli_token, AgyAccount, AgyOAuthTokenFile, AgyStore, AgyVault, AuthMethod, Path};
+use super::{parse_cli_token, AgyAccount, AgyOAuthTokenFile, AgyVault};
+#[cfg(unix)]
+use super::{AgyStore, AuthMethod, Path};
+#[cfg(unix)]
 use crate::process;
 
 pub(crate) struct Live {
     pub(crate) account: Option<AgyAccount>,
     pub(crate) token: Option<AgyOAuthTokenFile>,
     pub(crate) slot: Option<String>,
+    #[cfg(unix)]
     pub(crate) conflict: bool,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum Channel {
     Consumer,
@@ -17,6 +22,7 @@ enum Channel {
     Conflict,
 }
 
+#[cfg(any(unix, test))]
 fn identifier(value: &str) -> Option<String> {
     (!value.is_empty()
         && value.len() <= 128
@@ -26,6 +32,7 @@ fn identifier(value: &str) -> Option<String> {
     .then(|| value.to_owned())
 }
 
+#[cfg(any(unix, test))]
 fn route(value: &str) -> Option<Channel> {
     let value = value.trim_end_matches('.');
     if value == "Google OAuth" {
@@ -46,6 +53,7 @@ fn route(value: &str) -> Option<Channel> {
     Some(Channel::Project(identifier(id)?, location))
 }
 
+#[cfg(any(unix, test))]
 fn channel(text: &str, expected_email: &str) -> Option<Channel> {
     // Only accept a complete positive login line. Never infer a channel from
     // generic hints, cached project lists, quoted errors or stray log lines.
@@ -88,6 +96,7 @@ fn channel(text: &str, expected_email: &str) -> Option<Channel> {
     route(value)
 }
 
+#[cfg(unix)]
 fn probe(
     binary: &Path,
     seconds: u64,
@@ -120,10 +129,12 @@ impl Live {
             account: slot.and_then(|s| vault.select_account(&s.credential_id).ok()),
             token,
             slot: slot.map(|s| s.credential_id.clone()),
+            #[cfg(unix)]
             conflict: false,
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn observe(
         &mut self,
         store: &AgyStore<'_>,
@@ -134,6 +145,12 @@ impl Live {
         let Some(token) = self.token.as_mut() else {
             return;
         };
+        if !token.region_is_consistent() {
+            self.conflict = true;
+            self.account = None;
+            self.slot = None;
+            return;
+        }
         // Consumer-only installations need no extra process. Probe mixed
         // identities and project credentials, where stale active labels matter.
         let mixed = self.account.as_ref().is_some_and(|account| {
@@ -185,6 +202,14 @@ impl Live {
                         .is_some_and(|project| *project != id)
                     || saved.is_some_and(|s| {
                         !s.is_business() || s.project_id.as_ref().is_some_and(|p| *p != id)
+                    })
+                    || region.as_deref().is_some_and(|observed| {
+                        token
+                            .effective_location()
+                            .is_some_and(|expected| !observed.eq_ignore_ascii_case(expected))
+                            || saved
+                                .and_then(AgyOAuthTokenFile::effective_location)
+                                .is_some_and(|expected| !observed.eq_ignore_ascii_case(expected))
                     });
                 if !token.is_business() {
                     token.auth_method = Some(AuthMethod::Gcp);

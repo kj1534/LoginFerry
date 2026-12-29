@@ -13,6 +13,11 @@ use std::{
 };
 
 use crate::TransportError;
+use windows_sys::Win32::System::JobObjects::{
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 #[repr(C)]
 #[derive(Default)]
@@ -72,7 +77,6 @@ unsafe extern "system" {
         startup: *const StartupInfo,
         info: *mut ProcessInfo,
     ) -> i32;
-    #[cfg(test)]
     fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
     #[cfg(test)]
     fn GetExitCodeProcess(handle: RawHandle, exit_code: *mut u32) -> i32;
@@ -145,6 +149,15 @@ pub(crate) fn spawn_console(
     unsafe {
         drop(OwnedHandle::from_raw_handle(info.thread));
         Ok(OwnedHandle::from_raw_handle(info.process))
+    }
+}
+
+pub(crate) fn console_exited(child: &OwnedHandle) -> io::Result<bool> {
+    // SAFETY: owns a valid kernel process handle throughout the non-blocking wait.
+    match unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } {
+        0 => Ok(true),
+        258 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -230,9 +243,29 @@ impl Drop for Tree {
     }
 }
 
-pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
+pub(super) fn spawn(command: &mut Command, allow_handoff: bool) -> io::Result<(Child, Tree)> {
     // SAFETY: default attributes create a private, non-inheritable unnamed job.
     let job = Tree(owned(unsafe { CreateJobObjectW(null(), null()) })?);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if allow_handoff {
+        // Explicit breakaway only for the intended native task/application,
+        // never automatic SILENT_BREAKAWAY and never remove KILL_ON_JOB_CLOSE.
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    }
+    // SAFETY: the typed buffer matches the information class. An unexpected
+    // host exit closes this private job handle and terminates its processes.
+    if unsafe {
+        SetInformationJobObject(
+            job.0.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     let mut child = command
@@ -283,4 +316,76 @@ fn resume_primary(pid: u32) -> io::Result<()> {
     Err(io::Error::other(
         "could not find the suspended command thread",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env, fs,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::Threading::OpenProcess;
+
+    const MODE: &str = "LF_TRANSPORT_JOB_FIXTURE";
+    const MARKER: &str = "LF_TRANSPORT_JOB_MARKER";
+
+    #[test]
+    fn job_closes_when_supervisor_is_killed() {
+        let fixture = |mode: &str, marker: &Path| {
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "process::windows::tests::job_closes_when_supervisor_is_killed",
+                "--nocapture",
+            ])
+            .env(MODE, mode)
+            .env(MARKER, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            cmd
+        };
+        if let Ok(mode) = env::var(MODE) {
+            let marker = std::path::PathBuf::from(env::var_os(MARKER).unwrap());
+            match mode.as_str() {
+                "leaf" => thread::sleep(Duration::from_secs(20)),
+                "supervisor" => {
+                    let (child, _tree) = spawn(&mut fixture("leaf", &marker), false).unwrap();
+                    fs::write(marker, child.id().to_string()).unwrap();
+                    thread::sleep(Duration::from_secs(20));
+                }
+                _ => panic!("unknown fixture mode"),
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("pid");
+        let mut supervisor = fixture("supervisor", &marker)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let leaf = loop {
+            if let Ok(text) = fs::read_to_string(&marker) {
+                if let Ok(pid) = text.parse::<u32>() {
+                    if let Ok(handle) = owned(unsafe { OpenProcess(0x0010_0000, 0, pid) }) {
+                        break handle;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "fixture never created its child");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(unsafe { WaitForSingleObject(leaf.as_raw_handle(), 0) }, 258);
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        // The supervisor did not run its Tree's destructor.
+        assert_eq!(
+            unsafe { WaitForSingleObject(leaf.as_raw_handle(), 5000) },
+            0
+        );
+    }
 }

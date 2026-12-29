@@ -14,7 +14,7 @@ use std::{
 
 use acct_protocol::{
     safe_agy_action_url, AccountAction, AccountActionData, AccountEntry, AccountProvider,
-    JobBinding, AGY_ACTION_ALLOWED_HOSTS,
+    AgyLoginBilling, AgyLoginReceipt, JobBinding, AGY_ACTION_ALLOWED_HOSTS,
 };
 use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -28,7 +28,9 @@ use tempfile::TempDir;
 
 use crate::{
     codex::headless::{self, RunResult, RunTarget},
+    grant_use::{Fingerprint, GrantUse, Provider as GrantProvider},
     journal::home_string,
+    native_lock::{NativeLockSet, NativeResource},
     paths::Paths,
     vault::{
         atomic_write, create_private_dir, decode_json, encode_json, read_bytes,
@@ -40,11 +42,111 @@ use crate::{
 
 use super::require_tx_clear;
 
-pub(crate) mod live;
-mod routes;
+/// A shared native resource is not a vault alias or a --data-dir. Both native
+/// layouts share the same .gemini directory key. Windows transactions also
+/// inspect/change one fixed same-principal WCM target, and Linux switches
+/// control one same-principal user service.
+#[derive(Clone, Copy)]
+pub(super) enum SharedNativeScope {
+    Windows,
+    #[cfg(any(unix, test))]
+    Linux,
+    Snapshot,
+}
 
+pub(super) fn native_resources(
+    paths: &Paths,
+    scope: SharedNativeScope,
+) -> Result<Vec<NativeResource>, CoreError> {
+    let mut resources = vec![NativeResource::directory(&paths.gemini_dir())?];
+    match scope {
+        SharedNativeScope::Windows => resources.push(NativeResource::Principal(
+            "agy-windows-wcm-gemini-antigravity-unified",
+        )),
+        #[cfg(any(unix, test))]
+        SharedNativeScope::Linux => resources.push(NativeResource::Principal(
+            "agy-linux-antigravity-cli-daemon.service",
+        )),
+        SharedNativeScope::Snapshot => {
+            // File-only Windows snapshots do not query WCM. A transaction
+            // still intersects the identical .gemini resource.
+            #[cfg(windows)]
+            if super::windows::StorageMode::current() == super::windows::StorageMode::Keyring {
+                resources.push(NativeResource::Principal(
+                    "agy-windows-wcm-gemini-antigravity-unified",
+                ));
+            }
+        }
+    }
+    if let Some(path) = paths
+        .agy_app_storage_path()
+        .filter(|_| !matches!(scope, SharedNativeScope::Snapshot))
+    {
+        resources.push(NativeResource::file(&path)?);
+    }
+    Ok(resources)
+}
+
+/// Transaction-fence metadata only; no native provider, vault or credential access.
+pub(crate) fn inspect_transaction_scope(
+    paths: &Paths,
+) -> crate::native_lock::NativeFenceObservation {
+    use crate::native_lock::{inspect_scope, NativeFenceObservation};
+    #[cfg(windows)]
+    let scope = SharedNativeScope::Windows;
+    #[cfg(unix)]
+    let scope = SharedNativeScope::Linux;
+    let Some(fixture_home) = paths.codex_accounts_root.parent() else {
+        return NativeFenceObservation::Unavailable;
+    };
+    match native_resources(paths, scope) {
+        Ok(resources) => inspect_scope(&paths.data_dir, fixture_home, &resources),
+        Err(_) => NativeFenceObservation::Unavailable,
+    }
+}
+
+/// Acquire after the legacy operation lock. The inner transaction/recovery
+/// receives this lease by its caller's lifetime, never re-acquires it.
+pub(super) fn native_lease(
+    paths: &Paths,
+    scope: SharedNativeScope,
+    exclusive: bool,
+) -> Result<NativeLockSet, CoreError> {
+    let fixture_home = paths
+        .codex_accounts_root
+        .parent()
+        .ok_or_else(|| CoreError::blocked("Cannot resolve AGY resource lock principal"))?;
+    let resources = native_resources(paths, scope)?;
+    if exclusive {
+        NativeLockSet::acquire(&paths.data_dir, fixture_home, &resources)
+    } else {
+        NativeLockSet::observe(&paths.data_dir, fixture_home, &resources)
+    }
+}
+
+pub(super) fn clear_native_pending(paths: &Paths, lease: &NativeLockSet) -> Result<(), CoreError> {
+    require_tx_clear(&paths.data_dir)?;
+    lease.clear_pending().map_err(|_|CoreError::RecoveryRequired("The AGY transaction journal is clear, but its native coordination record could not be cleared. Inspect the current login and recover again from this data directory; no automatic retry".into()))
+}
+
+pub(crate) mod backup_restore;
+pub(crate) mod live;
+mod login_coordination;
+mod routes;
+#[cfg(any(unix, test))]
+pub(crate) mod unix_layout;
+pub use login_coordination::{login_receipt, project_note};
+#[cfg(any(unix, test))]
+pub use unix_layout::UnixLayout;
+
+#[cfg(all(unix, test))]
 pub(crate) const TOKEN_PATH: &str = "antigravity-cli/antigravity-oauth-token";
+#[cfg(all(unix, test))]
 pub(crate) const JETSKI_TOKEN_PATH: &str = "jetski-standalone-oauth-token";
+#[cfg(windows)]
+pub(crate) const TOKEN_PATH: &str = super::windows::UNIFIED_CLI_PATH;
+#[cfg(windows)]
+pub(crate) const JETSKI_TOKEN_PATH: &str = super::windows::UNIFIED_DESKTOP_PATH;
 const EXPIRED: &str = "1970-01-01T00:00:00Z";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +228,9 @@ impl<'de> Deserialize<'de> for AuthMethod {
 impl AgyOAuthTokenFile {
     // Keep the native region field untouched in older vaults and on every write.
     pub(super) fn effective_location(&self) -> Option<&str> {
+        if !self.region_is_consistent() {
+            return None;
+        }
         self.location
             .as_deref()
             .map(str::trim)
@@ -352,6 +457,10 @@ pub struct AgyVault {
     pub active: Option<ActiveAgyRecord>,
     #[serde(default)]
     pub pending_refresh: BTreeMap<String, AgyOAuthTokenFile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_notes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub login_receipts: BTreeMap<String, AgyLoginReceipt>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -538,6 +647,10 @@ impl AgyVault {
                 .filter(|slot| {
                     active.sub == slot.account_sub
                         && !token.conflicts_with(&slot.token_payload)
+                        && !token.region_conflicts_with(&slot.token_payload)
+                        && (token.id_token_email.is_empty()
+                            || slot.token_payload.id_token_email.is_empty()
+                            || same_name(&token.id_token_email, &slot.token_payload.id_token_email))
                         && known_sub.is_none_or(|sub| slot.account_sub == sub)
                 })
         }) {
@@ -555,7 +668,13 @@ impl AgyVault {
                 let pending = self.pending_refresh.get(&fingerprint)?;
                 self.matching_slot(known_sub, &refresh_hash(pending))
             })
-            .filter(|slot| !token.conflicts_with(&slot.token_payload))
+            .filter(|slot| {
+                !token.conflicts_with(&slot.token_payload)
+                    && !token.region_conflicts_with(&slot.token_payload)
+                    && (token.id_token_email.is_empty()
+                        || slot.token_payload.id_token_email.is_empty()
+                        || same_name(&token.id_token_email, &slot.token_payload.id_token_email))
+            })
     }
 
     fn check_alias(&self, alias: &str, sub: &str) -> Result<(), CoreError> {
@@ -664,6 +783,9 @@ impl AgyVault {
         outgoing_id: Option<&str>,
         token: AgyOAuthTokenFile,
     ) -> Result<String, CoreError> {
+        if !token.region_is_consistent() {
+            return Err(CoreError::AgyIdentityMismatch);
+        }
         let hash = refresh_hash(&token);
         let matched = self.matching_slot(Some(sub), &hash);
         let outgoing = outgoing_id.and_then(|id| self.slot(id));
@@ -702,8 +824,27 @@ impl AgyVault {
         id: &str,
         mut token: AgyOAuthTokenFile,
     ) -> Result<(), CoreError> {
+        let hash = refresh_hash(&token);
+        if self
+            .credentials
+            .iter()
+            .any(|s| s.credential_id != id && s.refresh_hash == hash)
+        {
+            return Err(CoreError::AgyIdentityMismatch);
+        }
         let slot = self.slot_mut(id)?;
-        if token.conflicts_with(&slot.token_payload) {
+        if token.conflicts_with(&slot.token_payload)
+            || token.region_conflicts_with(&slot.token_payload)
+            || (!slot.account_sub.starts_with("unverified:")
+                && token
+                    .id_token
+                    .as_deref()
+                    .and_then(extract_jwt_sub)
+                    .is_some_and(|sub| sub != slot.account_sub))
+            || (!token.id_token_email.is_empty()
+                && !slot.token_payload.id_token_email.is_empty()
+                && !same_name(&token.id_token_email, &slot.token_payload.id_token_email))
+        {
             return Err(CoreError::AgyIdentityMismatch);
         }
         // A newly read token may omit optional metadata this slot already knows.
@@ -761,6 +902,88 @@ impl AgyVault {
         }
     }
 
+    // A refresh returned by a provider is not a verified replacement for the
+    // saved slot yet. Only the explicit verification path may use this token;
+    // other native operations must not reuse the potentially superseded grant.
+    pub(crate) fn requires_pending_verification(&self, slot: &AgyCredentialSlot) -> bool {
+        self.pending_refresh
+            .get(&slot.refresh_hash)
+            .is_some_and(|pending| refresh_hash(pending) != slot.refresh_hash)
+    }
+
+    /// Ordinary activation may consume the current, already-assigned end of a
+    /// historical rotation chain. It may never activate a superseded or
+    /// ambiguous grant. Check the complete connected component, not just one
+    /// map entry (multiple legacy rotations can share an ancestor).
+    pub(crate) fn switch_pending_conflict(&self, slot: &AgyCredentialSlot) -> bool {
+        if self
+            .credentials
+            .iter()
+            .filter(|s| s.credential_id == slot.credential_id)
+            .count()
+            != 1
+            || slot.token_payload.token.refresh_token.trim().is_empty()
+            || refresh_hash(&slot.token_payload) != slot.refresh_hash
+        {
+            return true;
+        }
+        let mut component = BTreeSet::from([slot.refresh_hash.clone()]);
+        loop {
+            let before = component.len();
+            for (source, pending) in &self.pending_refresh {
+                let next = refresh_hash(pending);
+                if component.contains(source) || component.contains(&next) {
+                    component.insert(source.clone());
+                    component.insert(next);
+                }
+            }
+            if component.len() == before {
+                break;
+            }
+        }
+        if self
+            .credentials
+            .iter()
+            .any(|s| s.credential_id != slot.credential_id && component.contains(&s.refresh_hash))
+        {
+            return true;
+        }
+        if self.pending_refresh.contains_key(&slot.refresh_hash) {
+            return true;
+        }
+        // All connected edges must terminate at the present exact saved slot;
+        // cycles or leaves not equal to that current grant are unresolved.
+        component.iter().any(|start| {
+            let mut seen = BTreeSet::new();
+            let mut at = start.clone();
+            loop {
+                if at == slot.refresh_hash {
+                    break false;
+                }
+                if !seen.insert(at.clone()) {
+                    break true;
+                }
+                let Some(pending) = self.pending_refresh.get(&at) else {
+                    break true;
+                };
+                if pending.conflicts_with(&slot.token_payload)
+                    || pending.region_conflicts_with(&slot.token_payload)
+                    || pending
+                        .id_token
+                        .as_deref()
+                        .and_then(extract_jwt_sub)
+                        .is_some_and(|sub| sub != slot.account_sub)
+                    || (!pending.id_token_email.is_empty()
+                        && !slot.token_payload.id_token_email.is_empty()
+                        && !same_name(&pending.id_token_email, &slot.token_payload.id_token_email))
+                {
+                    break true;
+                }
+                at = refresh_hash(pending);
+            }
+        })
+    }
+
     pub(crate) fn stash_refresh(
         &mut self,
         source_hash: String,
@@ -779,13 +1002,69 @@ impl AgyVault {
         id: &str,
         previous: &AgyOAuthTokenFile,
         written: AgyOAuthTokenFile,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let hash = refresh_hash(previous);
-        if refresh_hash(&written) != hash {
-            self.stash_refresh(self.pending_source(&hash), Some(id), written)
-        } else {
-            self.update_token(id, written)
+        let slot = self
+            .slot(id)
+            .ok_or_else(|| CoreError::blocked("Missing AGY slot during writeback"))?;
+        let expected = AgyIdentity {
+            sub: slot.account_sub.clone(),
+            email: previous.id_token_email.clone(),
+        };
+        // Keep the immediately preceding grant in the chain even if it was
+        // itself previously rotated. Otherwise replacing an ancestor's entry
+        // would make an unconfirmed second rotation invisible to this slot.
+        let source_hash = hash.clone();
+        let checked =
+            verify_refresh_candidate(self, &source_hash, previous, &written, &expected, Some(id));
+        if refresh_hash(&written) == hash {
+            checked?;
+            self.update_token(id, written)?;
+            return Ok(false);
         }
+        let explicit_subject = written.id_token.as_deref().and_then(extract_jwt_sub);
+        let confirmed = checked.is_ok()
+            && verified_sub(&expected.sub)
+                .is_some_and(|sub| explicit_subject.as_deref() == Some(sub))
+            && !expected.email.is_empty()
+            && !written.id_token_email.is_empty()
+            && same_name(&expected.email, &written.id_token_email)
+            && exact_isolated_rotation_route(previous, &written);
+        if confirmed {
+            self.stash_refresh(source_hash, Some(id), written)?;
+            Ok(false)
+        } else {
+            // Keep the actual child credential unassigned. Any incomplete or
+            // contradictory route/identity requires explicit verification;
+            // neither a same email nor a missing JWT is replacement proof.
+            self.retain_unconfirmed_isolated_token(id, previous, written)
+        }
+    }
+
+    pub(crate) fn retain_unconfirmed_isolated_token(
+        &mut self,
+        id: &str,
+        previous: &AgyOAuthTokenFile,
+        written: AgyOAuthTokenFile,
+    ) -> Result<bool, CoreError> {
+        let hash = refresh_hash(previous);
+        if refresh_hash(&written) == hash {
+            return Err(CoreError::AgyIdentityMismatch);
+        }
+        let slot = self
+            .slot(id)
+            .ok_or_else(|| CoreError::blocked("Missing AGY writeback slot"))?;
+        if slot.refresh_hash != hash || self.requires_pending_verification(slot) {
+            return Err(CoreError::blocked(
+                "The AGY slot or its pending authorization changed during writeback",
+            ));
+        }
+        self.stash_refresh(hash, None, written)?;
+        let slot = self.slot_mut(id)?;
+        slot.health = CredentialHealth::Unverified;
+        let sub = slot.account_sub.clone();
+        self.update_status(&sub);
+        Ok(true)
     }
 
     fn merge_verified(&mut self, previous_sub: &str, identity: &AgyIdentity) {
@@ -812,7 +1091,7 @@ impl AgyVault {
                             .iter()
                             .find(|s| {
                                 s.account_sub == identity.sub
-                                    && s.token_payload.same_route(&previous.token_payload)
+                                    && s.token_payload.same_display_route(&previous.token_payload)
                             })
                             .map_or(Some(alias), |existing| existing.selector.clone());
                         for slot in self
@@ -894,13 +1173,25 @@ impl<'a> AgyStore<'a> {
     /// for read-only commands that must leave the disk untouched. `None` means no
     /// vault exists yet.
     pub(crate) fn load_readonly(&self) -> Result<Option<AgyVault>, CoreError> {
-        let Some(bytes) = read_bytes(&self.path(), true)? else {
-            return Ok(None);
+        let (vault, raw) = self.load_with_version()?;
+        Ok(raw.map(|_| vault))
+    }
+
+    /// Return exact bytes used to decode this vault, not a second read or
+    /// re-encrypted snapshot. Only local private version evidence may use them.
+    pub(crate) fn raw_version(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        read_bytes(&self.path(), true)
+    }
+
+    pub(crate) fn load_with_version(&self) -> Result<(AgyVault, Option<Vec<u8>>), CoreError> {
+        let raw = self.raw_version()?;
+        let Some(bytes) = raw.as_ref() else {
+            return Ok((AgyVault::default(), None));
         };
         let mut vault: AgyVault =
-            decode_json(&self.crypto.decrypt(&bytes)?, "AGY credential vault")?;
+            decode_json(&self.crypto.decrypt(bytes)?, "AGY credential vault")?;
         vault.restore_routes();
-        Ok(Some(vault))
+        Ok((vault, raw))
     }
 
     /// The caller holds the operation lock while changing the vault.
@@ -933,6 +1224,22 @@ impl<'a> AgyStore<'a> {
         Ok(())
     }
 
+    pub(crate) fn grant_profile(&self) -> Result<&Path, CoreError> {
+        self.paths
+            .codex_accounts_root
+            .parent()
+            .ok_or_else(|| CoreError::blocked("Cannot establish the AGY grant lock principal"))
+    }
+
+    pub(crate) fn acquire_grant(&self, token: &AgyOAuthTokenFile) -> Result<GrantUse, CoreError> {
+        GrantUse::acquire(
+            &self.paths.data_dir,
+            self.grant_profile()?,
+            GrantProvider::Agy,
+            Fingerprint::from_refresh(&token.token.refresh_token)?,
+        )
+    }
+
     pub(crate) fn isolated_dir(&self, prefix: &str) -> Result<TempDir, CoreError> {
         let root = resolved_path(&self.paths.data_dir.join("verify"))?;
         create_private_dir(&root)?;
@@ -948,14 +1255,313 @@ impl<'a> AgyStore<'a> {
 }
 
 pub(crate) fn write_isolated_token(dir: &Path, token: &AgyOAuthTokenFile) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    return unix_layout::write_isolated(dir, unix_layout::UnixLayout::Legacy, token);
+    #[cfg(windows)]
+    require_unified_isolated_profile(dir)?;
+    #[cfg(windows)]
     atomic_write(&dir.join(TOKEN_PATH), &encode_json(token)?)
 }
 
 pub(crate) fn read_isolated_token(dir: &Path) -> Result<Option<AgyOAuthTokenFile>, CoreError> {
+    #[cfg(unix)]
+    return unix_layout::read_isolated(dir, None);
+    #[cfg(windows)]
+    require_unified_isolated_profile(dir)?;
+    #[cfg(windows)]
     read_bytes(&dir.join(TOKEN_PATH), true)?
         .as_deref()
         .map(parse_cli_token)
         .transpose()
+}
+
+/// Bind the durable roster even when a Linux reconciliation is preparing an
+/// in-memory change not yet saved. Compare only a digest; never report its contents.
+pub(super) fn prelaunch_vault_digest(store: &AgyStore<'_>) -> Result<[u8; 32], CoreError> {
+    Ok(Sha256::digest(encode_json(&store.load()?)?).into())
+}
+
+/// A typed spawn failure alone is insufficient if the staged input changed.
+/// The grant lease independently checks the original pending-marker generation.
+// Keep the staged input and original-generation receipt explicit at both callers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cancel_unstarted_isolated(
+    store: &AgyStore<'_>,
+    grant: GrantUse,
+    dir: TempDir,
+    before: [u8; 32],
+    staged: &AgyOAuthTokenFile,
+    #[cfg(any(unix, test))] layout: Option<UnixLayout>,
+    earlier_dispatched: bool,
+    error: CoreError,
+) -> CoreError {
+    let cancel = (|| {
+        let _presence = lock_present_conversations(dir.path())?;
+        let expected = encode_json(staged)?;
+        #[cfg(unix)]
+        let layout = Some(layout.unwrap_or(UnixLayout::Legacy));
+        #[cfg(any(unix, test))]
+        let unchanged = if let Some(layout) = layout {
+            let sources = unix_layout::Sources::read(dir.path())?;
+            sources.layout == Some(layout)
+                && sources.cli.as_deref() == Some(expected.as_slice())
+                && sources.desktop.is_none()
+        } else {
+            #[cfg(windows)]
+            {
+                require_unified_isolated_profile(dir.path())?;
+                read_bytes(&dir.path().join(TOKEN_PATH), true)?.as_deref()
+                    == Some(expected.as_slice())
+                    && read_bytes(&dir.path().join(JETSKI_TOKEN_PATH), true)?.is_none()
+            }
+            #[cfg(unix)]
+            unreachable!("Unix staging has an explicit layout")
+        };
+        #[cfg(all(windows, not(test)))]
+        let unchanged = {
+            require_unified_isolated_profile(dir.path())?;
+            read_bytes(&dir.path().join(TOKEN_PATH), true)?.as_deref() == Some(expected.as_slice())
+                && read_bytes(&dir.path().join(JETSKI_TOKEN_PATH), true)?.is_none()
+        };
+        if !unchanged || prelaunch_vault_digest(store)? != before {
+            return Err(CoreError::RecoveryRequired(
+                "The staged AGY credential or saved account changed before cleanup".into(),
+            ));
+        }
+        grant.cancel_before_dispatch()
+    })();
+    match cancel {
+        Ok(()) if earlier_dispatched => uncertain_isolated_grant(
+            dir,
+            CoreError::RecoveryRequired(
+                "A previous isolated AGY attempt may have used the original authorization; only the later unstarted attempt was cancelled".into(),
+            ),
+        ),
+        Ok(()) => error,
+        Err(problem) => uncertain_isolated_grant(dir, problem),
+    }
+}
+
+// Quota can rotate grants, so unlike display-only status it must consider
+// every native file source. The isolated CLI file remains mandatory after usage.
+#[cfg(any(unix, test))]
+pub(super) fn read_quota_file_sources(
+    dir: &Path,
+    require_cli: bool,
+    expected: Option<(&AgyOAuthTokenFile, &str)>,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let (selected, contradiction) = read_quota_sources_with_evidence(dir, require_cli, expected)?;
+    if contradiction.is_some() {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
+    Ok(selected)
+}
+
+pub(super) fn read_quota_sources_with_evidence(
+    dir: &Path,
+    require_cli: bool,
+    expected: Option<(&AgyOAuthTokenFile, &str)>,
+) -> Result<(Option<Vec<u8>>, Option<AgyOAuthTokenFile>), CoreError> {
+    #[cfg(windows)]
+    require_unified_isolated_profile(dir)?;
+    #[cfg(unix)]
+    let (cli, desktop) = {
+        let sources = unix_layout::Sources::read(dir)?;
+        (sources.cli, sources.desktop)
+    };
+    #[cfg(windows)]
+    let cli = read_bytes(&dir.join(TOKEN_PATH), true)?;
+    #[cfg(windows)]
+    let desktop = read_bytes(&dir.join(JETSKI_TOKEN_PATH), true)?;
+    quota_source_evidence(cli, desktop, require_cli, expected)
+}
+
+fn quota_source_evidence(
+    cli: Option<Vec<u8>>,
+    desktop: Option<Vec<u8>>,
+    require_cli: bool,
+    expected: Option<(&AgyOAuthTokenFile, &str)>,
+) -> Result<(Option<Vec<u8>>, Option<AgyOAuthTokenFile>), CoreError> {
+    if require_cli && cli.is_none() {
+        return Err(CoreError::blocked("AGY removed the isolated quota credential; the queried identity could not be confirmed"));
+    }
+    // Each source must independently agree with what the caller wrote.
+    // Comparing only the two sources would miss a contradiction when one
+    // omits metadata and another positively identifies a different account.
+    let mut contradiction = None;
+    if let Some((token, sub)) = expected {
+        for raw in [cli.as_deref(), desktop.as_deref()].into_iter().flatten() {
+            let observed = parse_cli_token(raw)?;
+            if verify_quota_source(&observed, token, sub).is_err() {
+                // Preserve the source that actually contradicts the old slot,
+                // not a sparse sibling that has omitted the relevant proof.
+                if contradiction.is_none() {
+                    contradiction = Some(observed);
+                }
+            }
+        }
+    }
+    Ok((
+        super::windows::select_active_sources([cli, desktop])?,
+        contradiction,
+    ))
+}
+
+/// Post-dispatch layout reconciliation only. Sources::read has already
+/// rejected mixed names and unsafe files. A different layout must have one
+/// actual CLI source, not a desktop source or an inferred fallback.
+#[cfg(any(unix, test))]
+pub(super) fn isolated_layout_changed(
+    sources: &unix_layout::Sources,
+    staged: UnixLayout,
+    allow_alternate: bool,
+    completed: bool,
+) -> Result<bool, CoreError> {
+    let changed = sources.layout.is_some_and(|actual| actual != staged);
+    if changed
+        && (!allow_alternate || !completed || sources.cli.is_none() || sources.desktop.is_some())
+    {
+        return Err(CoreError::RecoveryRequired(
+            "AGY wrote an alternate isolated credential layout without a confirmed single CLI result; preserve the original operation".into(),
+        ));
+    }
+    Ok(changed)
+}
+
+/// A parsed/imported JWT subject does not establish a previous provider
+/// verification. A different native file layout is acceptable only when
+/// the exact staged grant already has a durable verified slot and subject.
+#[cfg(any(unix, test))]
+fn prior_verified_layout_subject<'a>(
+    slot: Option<&'a AgyCredentialSlot>,
+    staged: &AgyOAuthTokenFile,
+    expected_sub: &str,
+) -> Result<&'a str, CoreError> {
+    slot.filter(|slot| {
+        slot.health == CredentialHealth::Valid
+            && slot.last_verified_at > 0
+            && slot.refresh_hash == refresh_hash(staged)
+            && slot.account_sub == expected_sub
+    })
+    .and_then(|slot| verified_sub(&slot.account_sub))
+    .ok_or_else(|| CoreError::RecoveryRequired(
+        "The AGY alternate layout cannot be matched to a previously verified authorization. Preserve the original operation; confirm the account through its known layout or a new native sign-in before trying another layout".into(),
+    ))
+}
+
+#[cfg(unix)]
+pub(super) fn read_quota_after_native(
+    dir: &Path,
+    staged: UnixLayout,
+    allow_alternate: bool,
+    completed: bool,
+    slot: &AgyCredentialSlot,
+) -> Result<(Option<Vec<u8>>, Option<AgyOAuthTokenFile>), CoreError> {
+    let token = &slot.token_payload;
+    let sub = slot.account_sub.as_str();
+    let sources = unix_layout::Sources::read(dir)?;
+    let changed = isolated_layout_changed(&sources, staged, allow_alternate, completed)?;
+    if changed {
+        let raw = sources
+            .cli
+            .as_deref()
+            .ok_or(CoreError::AgyIdentityMismatch)?;
+        let actual = parse_cli_token(raw)?;
+        // Quota has no userinfo verification step. Require positive subject,
+        // email and billing evidence even for an unchanged refresh token.
+        let subject = prior_verified_layout_subject(Some(slot), token, sub)?;
+        verify_quota_source(&actual, token, sub)?;
+        if actual
+            .id_token
+            .as_deref()
+            .and_then(extract_jwt_sub)
+            .as_deref()
+            != Some(subject)
+            || token.id_token_email.is_empty()
+            || !same_name(&token.id_token_email, &actual.id_token_email)
+            || !exact_isolated_rotation_route(token, &actual)
+        {
+            return Err(CoreError::AgyIdentityMismatch);
+        }
+    }
+    quota_source_evidence(sources.cli, sources.desktop, true, Some((token, sub)))
+}
+
+fn verify_quota_source(
+    written: &AgyOAuthTokenFile,
+    expected: &AgyOAuthTokenFile,
+    sub: &str,
+) -> Result<(), CoreError> {
+    let written_sub = written.id_token.as_deref().and_then(extract_jwt_sub);
+    let old_sub = expected.id_token.as_deref().and_then(extract_jwt_sub);
+    if (!written.id_token_email.is_empty()
+        && !expected.id_token_email.is_empty()
+        && !written
+            .id_token_email
+            .eq_ignore_ascii_case(&expected.id_token_email))
+        || written_sub
+            .as_ref()
+            .zip(old_sub.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        || (!sub.starts_with("unverified:")
+            && written_sub.as_ref().is_some_and(|actual| actual != sub))
+        || written.conflicts_with(expected)
+        || written
+            .project_id
+            .as_ref()
+            .zip(expected.project_id.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        || written.region_conflicts_with(expected)
+        || written
+            .effective_location()
+            .zip(expected.effective_location())
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+        || written
+            .auth_method_str()
+            .zip(expected.auth_method_str())
+            .is_some_and(|(a, b)| a != b)
+        || written
+            .license_type
+            .as_deref()
+            .zip(expected.license_type.as_deref())
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+        || written
+            .wif_provider
+            .as_deref()
+            .zip(expected.wif_provider.as_deref())
+            .is_some_and(|(a, b)| a != b)
+    {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
+    Ok(())
+}
+
+/// An older persistent Windows profile needs explicit local recovery; do not
+/// start a second native session or silently overwrite its previous credential.
+#[cfg(windows)]
+fn require_unified_isolated_profile(dir: &Path) -> Result<(), CoreError> {
+    for path in [
+        "antigravity-cli/antigravity-oauth-token",
+        "jetski-standalone-oauth-token",
+    ] {
+        let previous = dir.join(path);
+        reject_reparse_or_symlink(&previous)?;
+        match fs::symlink_metadata(&previous) {
+            Ok(_) => return Err(CoreError::blocked(
+                "This isolated AGY profile uses the previous Windows storage layout. Resolve it locally before running or removing the profile",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn uncertain_isolated_grant(dir: TempDir, error: CoreError) -> CoreError {
+    CoreError::RecoveryRequired(format!(
+        "The AGY authorization may have been used without a confirmed result. {error}. Inspect the original private profile at {}; if its authorization cannot be confirmed, sign in again directly to the intended AGY account. Do not retry a copied old grant.",
+        dir.keep().display()
+    ))
 }
 
 pub(crate) fn preserve_isolated_dir(dir: TempDir, error: CoreError) -> CoreError {
@@ -964,53 +1570,123 @@ pub(crate) fn preserve_isolated_dir(dir: TempDir, error: CoreError) -> CoreError
 
 pub(crate) fn read_active_token(paths: &Paths) -> Result<Option<Vec<u8>>, CoreError> {
     #[cfg(windows)]
-    return read_windows_token(paths, &super::windows::RealWindowsCredStore);
+    return super::windows::read_active_with(
+        paths,
+        &super::windows::RealWindowsCredStore,
+        super::windows::StorageMode::current(),
+    );
     #[cfg(unix)]
     read_file_token(paths)
 }
 
-pub(super) fn read_windows_token(
-    paths: &Paths,
-    store: &dyn super::windows::WindowsCredStore,
-) -> Result<Option<Vec<u8>>, CoreError> {
-    if std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").as_deref() != Some(OsStr::new("1")) {
-        if let Some(bytes) = store
-            .read(super::windows::CREDENTIAL_TARGET)?
-            .filter(|bytes| !bytes.is_empty())
-        {
-            return Ok(Some(bytes));
-        }
-    }
-    read_file_token(paths)
-}
-
+#[cfg(unix)]
 pub(super) fn read_file_token(paths: &Paths) -> Result<Option<Vec<u8>>, CoreError> {
-    let gemini = paths.gemini_dir();
-    for path in [TOKEN_PATH, JETSKI_TOKEN_PATH] {
-        if let Some(bytes) = read_bytes(&gemini.join(path), true)?.filter(|bytes| !bytes.is_empty())
-        {
-            return Ok(Some(bytes));
-        }
-    }
-    Ok(None)
+    unix_layout::Sources::read(&paths.gemini_dir())?.selected()
 }
 
-fn display_identity(paths: &Paths) -> Result<(AgyVault, live::Live, bool), CoreError> {
+/// Evidence for status/roster rendering only; never passed to the mutation
+/// readers, native refresh, save, switch, quota or grant acquisition.
+struct DisplayLogin {
+    raw: Option<Vec<u8>>,
+    #[cfg(unix)]
+    legacy: bool,
+    hub_readonly: bool,
+}
+
+fn display_login(paths: &Paths) -> Result<DisplayLogin, CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        display_login_with_hub(paths, super::linux::hub_alias::observe)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ordinary_display_login(paths)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn display_login_with_hub(
+    paths: &Paths,
+    observe: impl FnOnce(&Path) -> Result<Option<super::linux::hub_alias::Observation>, CoreError>,
+) -> Result<DisplayLogin, CoreError> {
+    if let Some(observed) = observe(&paths.gemini_dir())? {
+        // A malformed exact source cannot establish an active identity.
+        parse_cli_token(&observed.cli)?;
+        return Ok(DisplayLogin {
+            raw: Some(observed.cli),
+            legacy: false,
+            hub_readonly: true,
+        });
+    }
+    ordinary_display_login(paths)
+}
+
+fn ordinary_display_login(paths: &Paths) -> Result<DisplayLogin, CoreError> {
+    #[cfg(windows)]
+    {
+        Ok(DisplayLogin {
+            raw: read_active_token(paths)?,
+            hub_readonly: false,
+        })
+    }
+    #[cfg(unix)]
+    {
+        let sources = unix_layout::Sources::read(&paths.gemini_dir())?;
+        Ok(DisplayLogin {
+            raw: sources.selected()?,
+            legacy: sources.layout == Some(unix_layout::UnixLayout::Legacy),
+            hub_readonly: false,
+        })
+    }
+}
+
+fn display_identity(
+    paths: &Paths,
+    allow_native_probe: bool,
+    read: impl FnOnce(&Paths) -> Result<DisplayLogin, CoreError>,
+) -> Result<(AgyVault, live::Live, DisplayLogin), CoreError> {
     let store = AgyStore::new(paths);
     let vault = store.load()?;
-    let raw = read_active_token(paths)?;
-    let mut live = live::Live::from_file(&vault, raw.as_deref());
-    if raw.is_some() {
-        if let Ok(binary) = super::quota::resolve_binary(None) {
-            live.observe(&store, &vault, &binary, 3);
+    let observed = read(paths)?;
+    let live = live::Live::from_file(&vault, observed.raw.as_deref());
+    #[cfg(unix)]
+    let live = {
+        let mut live = live;
+        if observed.raw.is_some() && observed.legacy && !observed.hub_readonly && allow_native_probe
+        {
+            // Legacy native status may start a provider; Hub never does.
+            if let Ok(_guard) = crate::maintenance_cli::managed_run_guard(
+                paths,
+                acct_protocol::maintenance_cli::CliTool::Agy,
+            ) {
+                if let Ok(binary) = super::quota::resolve_binary(None) {
+                    if super::quota::detected_version(&binary, 3).is_ok_and(|version| {
+                        unix_layout::verified_version_layout(&version)
+                            == Some(unix_layout::UnixLayout::Legacy)
+                    }) {
+                        live.observe(&store, &vault, &binary, 3);
+                    }
+                }
+            }
         }
-    }
-    Ok((vault, live, raw.is_some()))
+        live
+    };
+    #[cfg(windows)]
+    let _ = allow_native_probe;
+    Ok((vault, live, observed))
 }
 
 pub fn active_alias(paths: &Paths) -> Result<Option<String>, CoreError> {
-    let (_, live, present) = display_identity(paths)?;
-    Ok(present.then(|| {
+    active_alias_with(paths, display_login)
+}
+fn active_alias_with(
+    paths: &Paths,
+    read: impl FnOnce(&Paths) -> Result<DisplayLogin, CoreError>,
+) -> Result<Option<String>, CoreError> {
+    let native = native_lease(paths, SharedNativeScope::Snapshot, false)?;
+    let stable = native.require_clear().is_ok() && !super::has_pending_tx(&paths.data_dir)?;
+    let (_, live, observed) = display_identity(paths, stable, read)?;
+    Ok(observed.raw.is_some().then(|| {
         live.account
             .map_or_else(|| "active".into(), |account| account.alias)
     }))
@@ -1023,26 +1699,199 @@ pub(crate) fn live_account(vault: &AgyVault, raw: &[u8]) -> Option<AgyAccount> {
 }
 
 pub fn list_checked(paths: &Paths) -> Result<Vec<AccountEntry>, CoreError> {
-    let (vault, live, present) = display_identity(paths)?;
-    Ok(display_entries(&vault, live, present))
+    list_display_with(paths, true, display_login)
 }
 
 /// Read saved slots and the live file without invoking an external provider.
 pub(crate) fn accounts_from_disk(paths: &Paths) -> Result<Vec<AccountEntry>, CoreError> {
-    let vault = AgyStore::new(paths).load()?;
-    let raw = read_active_token(paths)?;
-    Ok(account_entries(&vault, raw))
+    list_display_with(paths, false, display_login)
 }
 
+fn list_display_with(
+    paths: &Paths,
+    allow_native_probe: bool,
+    read: impl FnOnce(&Paths) -> Result<DisplayLogin, CoreError>,
+) -> Result<Vec<AccountEntry>, CoreError> {
+    let native = native_lease(paths, SharedNativeScope::Snapshot, false)?;
+    let stable = native.require_clear().is_ok() && !super::has_pending_tx(&paths.data_dir)?;
+    let (vault, live, observed) = display_identity(paths, stable && allow_native_probe, read)?;
+    let mut entries = display_entries(
+        &vault,
+        live,
+        observed.raw.as_deref(),
+        (!observed.hub_readonly).then_some(paths),
+    );
+    if !stable || observed.hub_readonly {
+        withhold_live_save_proof(&mut entries);
+    }
+    if observed.hub_readonly {
+        // Display the logical roster/active alias without manufacturing
+        // exact actionable identity or a live saved-account assertion.
+        for entry in &mut entries {
+            entry.quota_identity = None;
+            entry.reauth_identity = None;
+            entry.reauth_pending = None;
+        }
+    }
+    Ok(entries)
+}
+
+fn withhold_live_save_proof(entries: &mut [AccountEntry]) {
+    for entry in entries.iter_mut().filter(|entry| entry.active) {
+        entry.login_save_state = None;
+        entry.login_save_binding = None;
+    }
+}
+
+#[cfg(test)]
 fn account_entries(vault: &AgyVault, live: Option<Vec<u8>>) -> Vec<AccountEntry> {
     display_entries(
         vault,
         live::Live::from_file(vault, live.as_deref()),
-        live.is_some(),
+        live.as_deref(),
+        None,
     )
 }
 
-fn display_entries(vault: &AgyVault, live: live::Live, present: bool) -> Vec<AccountEntry> {
+// Classify against the same local snapshot as the roster. The binding contains only
+// subject/route metadata and the capture decision, never token material or a grant digest.
+fn capture_info(
+    vault: &AgyVault,
+    token: &AgyOAuthTokenFile,
+    slot: Option<&AgyCredentialSlot>,
+    pending: bool,
+) -> Option<(acct_protocol::LoginSaveState, String)> {
+    use acct_protocol::LoginSaveState::*;
+    if !token.region_is_consistent() {
+        return None;
+    }
+    let known_subject = token_sub(token);
+    let sub = slot.map_or(known_subject.as_str(), |s| s.account_sub.as_str());
+    let metadata = if token.auth_method.is_some() {
+        token
+    } else {
+        slot.map_or(token, |s| &s.token_payload)
+    };
+    let route = match metadata.auth_method.as_ref() {
+        Some(AuthMethod::Consumer) => "consumer",
+        Some(method) if method.is_business() => "project",
+        None if slot.is_some() || !vault.credentials.iter().any(|s| s.account_sub == sub) => {
+            "unspecified"
+        }
+        _ => return None,
+    };
+    let project = if route == "project" {
+        metadata
+            .project_id
+            .as_deref()
+            .filter(|v| acct_protocol::valid_agy_project_id(v))?
+    } else {
+        ""
+    };
+    let key = refresh_hash(token);
+    let state = if let Some(slot) = slot {
+        if pending
+            || vault.pending_refresh.contains_key(&key)
+            || vault.switch_pending_conflict(slot)
+        {
+            PendingReauth
+        } else if slot.health == CredentialHealth::Revoked
+            || slot.refresh_hash != key
+            || token.conflicts_with(&slot.token_payload)
+            || token.region_conflicts_with(&slot.token_payload)
+        {
+            AccountOnly
+        } else {
+            Saved
+        }
+    } else {
+        if sub.starts_with("unverified:")
+            || token.id_token_email.is_empty()
+            || vault.credentials.iter().any(|s| s.refresh_hash == key)
+        {
+            return None;
+        }
+        if vault.pending_refresh.contains_key(&key)
+            || vault
+                .pending_refresh
+                .values()
+                .any(|p| refresh_hash(p) == key)
+            || vault.active.as_ref().is_some_and(|active| {
+                active.refresh_hash == key || active.backed_up_refresh_hash == key
+            })
+            || vault.accounts.iter().any(|a| {
+                (a.sub == sub
+                    && (a.disabled
+                        || a.status == AccountStatus::Revoked
+                        || !same_name(&a.email, &token.id_token_email)))
+                    || (a.sub != sub
+                        && a.sub.starts_with("unverified:")
+                        && same_name(&a.email, &token.id_token_email))
+            })
+            || email_shadowed_by_other_owner(vault, sub, &token.id_token_email)
+            || (token.auth_method.is_some() && !token.confirmed_billing())
+        {
+            return None;
+        }
+        let overlaps: Vec<_> = vault
+            .credentials
+            .iter()
+            .filter(|s| s.account_sub == sub && !s.token_payload.confirmed_distinct_route(token))
+            .collect();
+        // Missing or unknown route evidence cannot prove separation from a
+        // revoked or pending authorization. Never revive or copy that grant.
+        if overlaps
+            .iter()
+            .any(|s| s.health == CredentialHealth::Revoked || vault.switch_pending_conflict(s))
+            || vault.pending_refresh.iter().any(|(source, pending)| {
+                let pending_sub = token_sub(pending);
+                let owned = pending_sub == sub
+                    || (pending_sub.starts_with("unverified:")
+                        && (pending.id_token_email.is_empty()
+                            || same_name(&pending.id_token_email, &token.id_token_email)))
+                    || vault.credentials.iter().any(|s| {
+                        s.account_sub == sub
+                            && (s.refresh_hash == *source
+                                || s.refresh_hash == refresh_hash(pending))
+                    });
+                owned && !pending.confirmed_distinct_route(token)
+            })
+        {
+            return None;
+        }
+        if overlaps.is_empty() {
+            Unsaved
+        } else {
+            AccountOnly
+        }
+    };
+    let binding = serde_json::to_string(&[
+        "agy",
+        sub,
+        route,
+        project,
+        slot.map_or("", |s| s.credential_id.as_str()),
+    ])
+    .ok()?;
+    Some((state, binding))
+}
+
+fn email_shadowed_by_other_owner(vault: &AgyVault, sub: &str, email: &str) -> bool {
+    vault
+        .accounts
+        .iter()
+        .any(|a| a.sub != sub && same_name(&a.alias, email))
+        || vault.credentials.iter().any(|s| {
+            s.account_sub != sub && s.selector.as_deref().is_some_and(|a| same_name(a, email))
+        })
+}
+
+fn display_entries(
+    vault: &AgyVault,
+    live: live::Live,
+    raw: Option<&[u8]>,
+    paths: Option<&Paths>,
+) -> Vec<AccountEntry> {
     let matching = live.account;
     let live_token = live.token;
     let mut entries: Vec<_> = vault
@@ -1052,23 +1901,130 @@ fn display_entries(vault: &AgyVault, live: live::Live, present: bool) -> Vec<Acc
             let active = matching
                 .as_ref()
                 .is_some_and(|live| live.alias == account.alias);
-            let metadata = live_token.as_ref().filter(|_| active).or_else(|| {
-                vault
-                    .preferred_route(account)
-                    .map(|slot| &slot.token_payload)
-            });
-            account_entry(&account.alias, Some(&account.email), active, metadata)
+            let saved = vault.preferred_route(account);
+            // Reauthorization can target a unique revoked slot or a newly
+            // authorized saved grant even when it cannot supply quota identity.
+            let reauth = reauth_slot(vault, &account.alias)
+                .ok()
+                .flatten()
+                .filter(|slot| {
+                    slot.account_sub == account.sub
+                        && !slot.account_sub.starts_with("unverified:")
+                        && slot.token_payload.auth_method.is_some()
+                });
+            let metadata = live_token
+                .as_ref()
+                .filter(|_| active)
+                .or_else(|| saved.or(reauth).map(|slot| &slot.token_payload));
+            let identity = if active {
+                live.slot
+                    .as_deref()
+                    .and_then(|id| vault.slot(id))
+                    .filter(|slot| {
+                        slot.health != CredentialHealth::Revoked
+                            && live_token
+                                .as_ref()
+                                .is_some_and(|token| refresh_hash(token) == slot.refresh_hash)
+                    })
+            } else {
+                saved
+            };
+            // A saved grant for the exact active slot may have been replaced by
+            // explicit reauthorization while the old shared login is still present.
+            let pending = active
+                && live
+                    .slot
+                    .as_deref()
+                    .and_then(|id| vault.slot(id))
+                    .zip(live_token.as_ref())
+                    .is_some_and(|(slot, token)| {
+                        vault.active.as_ref().is_some_and(|active| {
+                            active.credential_id == slot.credential_id
+                                && active.backed_up_refresh_hash == refresh_hash(token)
+                                && slot.refresh_hash != active.backed_up_refresh_hash
+                        })
+                    });
+            let mut row = account_entry(
+                &account.alias,
+                Some(&account.email),
+                active,
+                metadata,
+                identity.map(|slot| slot.credential_id.clone()),
+                reauth.map(|slot| slot.credential_id.clone()),
+                pending,
+            );
+            if active {
+                if let Some((state, binding)) = live_token.as_ref().and_then(|token| {
+                    capture_info(
+                        vault,
+                        token,
+                        live.slot.as_deref().and_then(|id| vault.slot(id)),
+                        pending,
+                    )
+                }) {
+                    row.login_save_state = Some(state);
+                    row.login_save_binding = Some(binding);
+                }
+            }
+            row
         })
         .collect();
-    if present && matching.is_none() {
+    if raw.is_some() && matching.is_none() {
         let parsed = live_token;
         let email = parsed
             .as_ref()
             .map(|token| token.id_token_email.as_str())
             .filter(|email| !email.is_empty());
-        entries.push(account_entry("active", email, true, parsed.as_ref()));
+        let mut row = account_entry("active", email, true, parsed.as_ref(), None, None, false);
+        if let Some((state, binding)) = parsed
+            .as_ref()
+            .and_then(|token| capture_info(vault, token, None, false))
+        {
+            row.login_save_state = Some(state);
+            row.login_save_binding = Some(binding);
+        }
+        entries.push(row);
+    }
+    for row in &mut entries {
+        if matches!(row.auth_method.as_deref(), Some("business" | "gcp")) {
+            row.project_name = row
+                .project_id
+                .as_ref()
+                .and_then(|id| vault.project_notes.get(id))
+                .filter(|note| acct_protocol::valid_agy_project_note(note))
+                .cloned();
+        }
+        if let (Some(state), Some(logical)) = (row.login_save_state, row.login_save_binding.take())
+        {
+            row.login_save_binding = paths
+                .zip(raw)
+                .and_then(|(paths, raw)| scoped_capture(paths, vault, raw, &logical, state));
+        }
     }
     entries
+}
+
+fn scoped_capture(
+    paths: &Paths,
+    vault: &AgyVault,
+    raw: &[u8],
+    logical: &str,
+    state: acct_protocol::LoginSaveState,
+) -> Option<String> {
+    let token = parse_cli_token(raw).ok()?;
+    let saved = vault
+        .active_slot(raw, &token)
+        .map(|s| encode_json(&s.token_payload))
+        .transpose()
+        .ok()?;
+    crate::app::login_save_binding(
+        &paths.gemini_dir(),
+        &paths.data_dir,
+        raw,
+        saved.as_deref(),
+        &[logical],
+        state,
+    )
 }
 
 fn account_entry(
@@ -1076,16 +2032,25 @@ fn account_entry(
     email: Option<&str>,
     active: bool,
     metadata: Option<&AgyOAuthTokenFile>,
+    quota_identity: Option<String>,
+    reauth_identity: Option<String>,
+    reauth_pending: bool,
 ) -> AccountEntry {
     AccountEntry {
         provider: AccountProvider::Agy,
         alias: alias.into(),
+        quota_identity,
+        reauth_identity,
+        reauth_pending: reauth_pending.then_some(true),
+        login_save_state: None,
+        login_save_binding: None,
         scope: None,
         codex_home: None,
         email: email.filter(|email| !email.is_empty()).map(str::to_owned),
         active,
         auth_method: metadata.and_then(|token| token.auth_method_str().map(str::to_owned)),
         project_id: metadata.and_then(|token| token.project_id.clone()),
+        project_name: None,
         location: metadata
             .and_then(AgyOAuthTokenFile::effective_location)
             .map(str::to_owned),
@@ -1100,6 +2065,8 @@ fn action_data(action: AccountAction, alias: impl Into<String>) -> AccountAction
         alias: alias.into(),
         scope: None,
         previous_alias: None,
+        imported_aliases: None,
+        login_identity: None,
         verified: None,
         action_required: None,
         action_url: None,
@@ -1108,41 +2075,50 @@ fn action_data(action: AccountAction, alias: impl Into<String>) -> AccountAction
 }
 
 pub(crate) fn save_if_new(paths: &Paths) -> Result<Option<String>, CoreError> {
+    save_if_new_with(paths, || read_active_token(paths))
+}
+
+fn save_if_new_with(
+    paths: &Paths,
+    read: impl Fn() -> Result<Option<Vec<u8>>, CoreError>,
+) -> Result<Option<String>, CoreError> {
     let store = AgyStore::new(paths);
-    let _lock = store.lock_clear()?;
-    let Some(raw) = read_active_token(paths)? else {
+    let _lock = match store.lock_clear() {
+        Err(CoreError::PreflightBlocked {
+            message,
+            details: None,
+        }) if message == "Another account operation is already running" => return Ok(None),
+        result => result?,
+    };
+    let native = match native_lease(paths, SharedNativeScope::Snapshot, true) {
+        Err(CoreError::PreflightBlocked {
+            message,
+            details: None,
+        }) if message == "Another account operation is already running" => return Ok(None),
+        result => result?,
+    };
+    native.require_clear()?;
+    let Some(raw) = read()? else {
         return Ok(None);
     };
     let token = parse_cli_token(&raw)?;
     let mut vault = store.load()?;
     let sub = token_sub(&token);
-    let fingerprint = refresh_hash(&token);
-    if token.id_token_email.is_empty() || (token.is_business() && token.project_id.is_none()) {
-        return Err(CoreError::blocked(
-            "Confirm the AGY identity and billing route before saving",
-        ));
-    }
-    // Never replace a known route, revive a revoked identity or relabel a rotated token.
-    if vault.pending_refresh.contains_key(&fingerprint)
-        || vault.active_slot(&raw, &token).is_some()
-        || vault.credentials.iter().any(|s| {
-            s.refresh_hash == fingerprint
-                || (s.account_sub == sub && s.token_payload.same_route(&token))
-        })
-        || vault.accounts.iter().any(|a| {
-            (a.sub == sub && (a.disabled || a.status == AccountStatus::Revoked))
-                || (a.email.eq_ignore_ascii_case(&token.id_token_email)
-                    && a.sub != sub
-                    && (a.sub.starts_with("unverified:") || sub.starts_with("unverified:")))
-        })
+    if !token.confirmed_billing()
+        || vault
+            .accounts
+            .iter()
+            .any(|a| a.sub != sub && same_name(&a.email, &token.id_token_email))
+        || !matches!(
+            capture_info(&vault, &token, vault.active_slot(&raw, &token), false),
+            Some((acct_protocol::LoginSaveState::Unsaved, _))
+        )
     {
         return Ok(None);
     }
     let alias = register(&mut vault, token, None, CredentialSource::DeviceCapture)?;
-    if read_active_token(paths)?.as_ref() != Some(&raw) {
-        return Err(CoreError::blocked(
-            "The AGY login changed during automatic save",
-        ));
+    if read()?.as_ref() != Some(&raw) {
+        return Ok(None);
     }
     store.save(&vault)?;
     Ok(Some(alias))
@@ -1151,31 +2127,127 @@ pub(crate) fn save_if_new(paths: &Paths) -> Result<Option<String>, CoreError> {
 pub fn save(paths: &Paths, alias: &str) -> Result<AccountActionData, CoreError> {
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
-    let raw = read_active_token(paths)?.ok_or_else(|| {
+    let native = native_lease(paths, SharedNativeScope::Snapshot, true)?;
+    native.require_clear()?;
+    #[cfg(unix)]
+    let observed = unix_layout::Sources::read(&paths.gemini_dir())?;
+    #[cfg(unix)]
+    let selected = observed.selected()?;
+    #[cfg(windows)]
+    let selected = read_active_token(paths)?;
+    let raw = selected.ok_or_else(|| {
         CoreError::CredentialInvalid("No active AGY credentials were found".into())
     })?;
-    save_live(&store, &raw, alias)
+    save_live_with(&store, &raw, alias, || {
+        #[cfg(unix)]
+        {
+            let latest = unix_layout::Sources::read(&paths.gemini_dir())?;
+            Ok(latest.layout == observed.layout
+                && latest.selected()?.as_deref() == Some(raw.as_slice()))
+        }
+        #[cfg(windows)]
+        {
+            Ok(read_active_token(paths)?.as_deref() == Some(raw.as_slice()))
+        }
+    })
 }
 
+pub(crate) fn save_checked(
+    paths: &Paths,
+    alias: &str,
+    expected: &str,
+) -> Result<AccountActionData, CoreError> {
+    save_checked_with(paths, alias, expected, || read_active_token(paths))
+}
+
+fn save_checked_with(
+    paths: &Paths,
+    alias: &str,
+    expected: &str,
+    read: impl Fn() -> Result<Option<Vec<u8>>, CoreError>,
+) -> Result<AccountActionData, CoreError> {
+    let store = AgyStore::new(paths);
+    let _lock = store.lock_clear()?;
+    let native = native_lease(paths, SharedNativeScope::Snapshot, true)?;
+    native.require_clear()?;
+    let raw = read()?.ok_or_else(|| CoreError::blocked("No active AGY login"))?;
+    let vault = store.load()?;
+    let token = parse_cli_token(&raw)?;
+    // Existing or ambiguous slots never become a new capture. A changed/old login is
+    // not consent to replace a newer, independently authorized grant.
+    let capture = capture_info(&vault, &token, vault.active_slot(&raw, &token), false);
+    if !matches!(capture, Some((state @ acct_protocol::LoginSaveState::Unsaved, ref logical))
+        if scoped_capture(paths, &vault, &raw, logical, state).as_deref() == Some(expected))
+        || read()?.as_ref() != Some(&raw)
+    {
+        return Err(CoreError::blocked(
+            "The AGY login or its saved record changed; refresh before saving",
+        ));
+    }
+    save_live_with(&store, &raw, alias, || Ok(read()?.as_ref() == Some(&raw)))
+}
+
+#[cfg(test)]
 fn save_live(
     store: &AgyStore<'_>,
     raw: &[u8],
     alias: &str,
 ) -> Result<AccountActionData, CoreError> {
+    save_live_with(store, raw, alias, || Ok(true))
+}
+
+fn save_live_with(
+    store: &AgyStore<'_>,
+    raw: &[u8],
+    alias: &str,
+    still_current: impl FnOnce() -> Result<bool, CoreError>,
+) -> Result<AccountActionData, CoreError> {
     let token = parse_cli_token(raw)?;
     let mut vault = store.load()?;
     let found = vault.active_slot(raw, &token);
+    let capture = capture_info(&vault, &token, found, false);
     let sub = found.map_or_else(|| token_sub(&token), |slot| slot.account_sub.clone());
-    let outgoing = found.map(|slot| slot.credential_id.clone());
-    if let Some(id) = &outgoing {
-        let _idle = store.check_slot_idle(id)?;
+    if let Some(slot) = found {
+        let owner = vault
+            .accounts
+            .iter()
+            .find(|a| a.sub == slot.account_sub)
+            .ok_or(CoreError::AgyIdentityMismatch)?;
+        if !matches!(capture, Some((acct_protocol::LoginSaveState::Saved, _)))
+            || owner.disabled
+            || owner.status == AccountStatus::Revoked
+            || !same_name(slot.alias(owner), alias)
+        {
+            return Err(CoreError::blocked("The AGY login is already saved, ambiguous or awaiting authorization; keep the existing slot and resolve the account before saving"));
+        }
+    } else if !matches!(capture, Some((acct_protocol::LoginSaveState::Unsaved, _))) {
+        return Err(CoreError::blocked("The current AGY identity or independent billing route could not be confirmed; no saved credential was changed"));
     }
+    if vault
+        .accounts
+        .iter()
+        .any(|a| a.sub != sub && same_name(&a.email, alias))
+    {
+        return Err(CoreError::blocked(
+            "The selected AGY alias overlaps another saved account email; choose a distinct alias",
+        ));
+    }
+    let outgoing = found.map(|slot| slot.credential_id.clone());
+    let _idle = outgoing
+        .as_deref()
+        .map(|id| store.check_slot_idle(id))
+        .transpose()?;
     vault.ensure_account(&sub, &token.id_token_email, None, None)?;
     let id = vault.archive_outgoing_slot(&sub, outgoing.as_deref(), token.clone())?;
     vault.name_route(&id, Some(alias))?;
     vault.active = vault
         .slot(&id)
         .map(|slot| ActiveAgyRecord::new(slot, &token, raw));
+    if !still_current()? {
+        return Err(CoreError::blocked(
+            "The AGY login changed before saving; refresh and try again",
+        ));
+    }
     store.save(&vault)?;
     Ok(action_data(AccountAction::Save, alias))
 }
@@ -1189,17 +2261,23 @@ pub fn import(
     let _lock = store.lock_clear()?;
     let source = resolved_path(source_path)?;
     let mut vault = store.load()?;
-    let alias = if source.is_dir() {
+    let aliases = if source.is_dir() {
         import_tools(&mut vault, &source, alias)?
     } else {
         let raw = read_bytes(&source, false)?.expect("required import file");
         import_file(&mut vault, &raw, alias)?
     };
     store.save(&vault)?;
-    Ok(action_data(AccountAction::Import, alias))
+    let mut data = action_data(AccountAction::Import, aliases.join(", "));
+    data.imported_aliases = Some(aliases);
+    Ok(data)
 }
 
-fn import_file(vault: &mut AgyVault, raw: &[u8], alias: Option<&str>) -> Result<String, CoreError> {
+fn import_file(
+    vault: &mut AgyVault,
+    raw: &[u8],
+    alias: Option<&str>,
+) -> Result<Vec<String>, CoreError> {
     let value: Value = decode_json(raw, "AGY token file")
         .map_err(|_| CoreError::CredentialInvalid("Invalid AGY token file".into()))?;
     let Some(entries) = value.as_array() else {
@@ -1208,7 +2286,8 @@ fn import_file(vault: &mut AgyVault, raw: &[u8], alias: Option<&str>) -> Result<
             parse_cli_token_value(&value)?,
             alias,
             CredentialSource::DeviceCapture,
-        );
+        )
+        .map(|alias| vec![alias]);
     };
     let mut imported = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -1242,103 +2321,18 @@ fn import_file(vault: &mut AgyVault, raw: &[u8], alias: Option<&str>) -> Result<
 
 /// Merge saved slots without replacing the live selection, local aliases or
 /// pending token rotations. Credential IDs are local bindings to managed homes.
+#[cfg(test)]
 pub(crate) fn restore_missing(
     vault: &mut AgyVault,
     accounts: Vec<AgyAccount>,
     credentials: Vec<AgyCredentialSlot>,
 ) -> Result<usize, CoreError> {
-    let mut source = BTreeMap::new();
-    for account in accounts {
-        validate_alias(&account.alias)?;
-        if account.sub.is_empty() || source.insert(account.sub.clone(), account).is_some() {
-            return Err(CoreError::CredentialInvalid(
-                "Invalid AGY backup identity".into(),
-            ));
-        }
-    }
-    let previous = vault.credentials.len();
-    let mut known: BTreeSet<_> = vault
-        .credentials
-        .iter()
-        .map(|s| s.refresh_hash.clone())
-        .chain(vault.pending_refresh.keys().cloned())
-        .chain(vault.pending_refresh.values().map(refresh_hash))
-        .collect();
-    for mut slot in credentials {
-        let owner = source
-            .get(&slot.account_sub)
-            .ok_or(CoreError::AgyIdentityMismatch)?;
-        let token = &slot.token_payload;
-        validate_alias(slot.alias(owner))?;
-        if token.token.refresh_token.trim().is_empty()
-            || refresh_hash(token) != slot.refresh_hash
-            || token
-                .id_token
-                .as_deref()
-                .and_then(extract_jwt_sub)
-                .is_some_and(|sub| sub != owner.sub)
-        {
-            return Err(CoreError::AgyIdentityMismatch);
-        }
-        if !known.insert(slot.refresh_hash.clone()) {
-            continue;
-        }
-        let existing = vault.accounts.iter().find(|a| a.sub == owner.sub);
-        if existing.is_some_and(|a| {
-            a.disabled != owner.disabled
-                || (a.status == AccountStatus::Revoked) != (owner.status == AccountStatus::Revoked)
-        }) || vault.accounts.iter().any(|a| {
-            a.sub != owner.sub
-                && same_name(&a.email, &owner.email)
-                && (a.sub.starts_with("unverified:") || owner.sub.starts_with("unverified:"))
-        }) {
-            continue;
-        }
-        let same_route = |s: &&AgyCredentialSlot| {
-            s.account_sub == owner.sub && s.token_payload.same_route(token)
-        };
-        if let Some(saved) = vault.credentials.iter().find(same_route) {
-            slot.selector.clone_from(&saved.selector);
-            // Keep the preferred credential already on this device. A revoked
-            // route cannot be brought back by importing an older backup.
-            let local = vault.credentials[..previous].iter().filter(same_route);
-            if local.clone().next().is_some() && slot.health != CredentialHealth::Revoked {
-                let Some(earliest) = local
-                    .filter(|s| s.health != CredentialHealth::Revoked)
-                    .map(|s| s.updated_at)
-                    .min()
-                    .and_then(|t| t.checked_sub(1))
-                else {
-                    continue;
-                };
-                slot.health = CredentialHealth::Unverified;
-                slot.updated_at = slot.updated_at.min(earliest);
-                slot.last_verified_at = 0;
-            }
-        } else {
-            let alias = slot.alias(owner).to_owned();
-            if vault.check_alias(&alias, &owner.sub).is_err()
-                || (existing.is_some_and(|a| same_name(&a.alias, &alias))
-                    && vault
-                        .credentials
-                        .iter()
-                        .any(|s| s.account_sub == owner.sub && s.selector.is_none()))
-            {
-                continue;
-            }
-            if existing.is_none() {
-                if vault.check_alias(&owner.alias, &owner.sub).is_err() {
-                    continue;
-                }
-                vault.accounts.push(owner.clone());
-            } else if existing.is_some_and(|a| !same_name(&a.alias, &alias)) {
-                slot.selector = Some(alias);
-            }
-        }
-        slot.credential_id = new_credential_id();
-        vault.credentials.push(slot);
-    }
-    Ok(vault.credentials.len() - previous)
+    Ok(
+        backup_restore::restore_missing_detailed(vault, accounts, credentials, true)?
+            .into_iter()
+            .filter(|r| r.decision == acct_protocol::BackupItemDecision::Restored)
+            .count(),
+    )
 }
 
 fn register(
@@ -1347,6 +2341,9 @@ fn register(
     alias: Option<&str>,
     source: CredentialSource,
 ) -> Result<String, CoreError> {
+    if !token.region_is_consistent() {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
     let sub = token_sub(&token);
     vault.ensure_account(&sub, &token.id_token_email, None, None)?;
     let hash = refresh_hash(&token);
@@ -1355,7 +2352,10 @@ fn register(
         vault.matching_slot(Some(&sub), &refresh_hash(pending))
     });
     let id = match matched {
-        Some(slot) if token.conflicts_with(&slot.token_payload) => {
+        Some(slot)
+            if token.conflicts_with(&slot.token_payload)
+                || token.region_conflicts_with(&slot.token_payload) =>
+        {
             return Err(CoreError::AgyIdentityMismatch)
         }
         Some(slot) => slot.credential_id.clone(),
@@ -1395,7 +2395,7 @@ fn import_tools(
     vault: &mut AgyVault,
     root: &Path,
     alias: Option<&str>,
-) -> Result<String, CoreError> {
+) -> Result<Vec<String>, CoreError> {
     let index = tools_json(root, &root.join("accounts.json"))?;
     let entries = index["accounts"].as_array().ok_or_else(|| {
         CoreError::InvalidConfig("Invalid Antigravity Tools account index".into())
@@ -1486,10 +2486,15 @@ fn finish_tools_import(
     vault: &mut AgyVault,
     imported: BTreeMap<String, String>,
     alias: Option<&str>,
-) -> Result<String, CoreError> {
+) -> Result<Vec<String>, CoreError> {
     if imported.is_empty() {
         return Err(CoreError::CredentialInvalid(
             "Antigravity Tools export has no usable credentials".into(),
+        ));
+    }
+    if alias.is_some() && imported.len() > 1 {
+        return Err(CoreError::InvalidArgs(
+            "A multi-account AGY import cannot have a single alias".into(),
         ));
     }
     if let (Some(alias), 1) = (alias, imported.len()) {
@@ -1502,9 +2507,9 @@ fn finish_tools_import(
         {
             account.alias = alias.into();
         }
-        return Ok(alias.into());
+        return Ok(vec![alias.into()]);
     }
-    Ok(imported.into_values().collect::<Vec<_>>().join(", "))
+    Ok(imported.into_values().collect())
 }
 
 pub fn rename(paths: &Paths, old: &str, new: &str) -> Result<AccountActionData, CoreError> {
@@ -1646,9 +2651,15 @@ fn retire_account_homes(
         let home = resolve_run_home(&root, leaf)?;
         if legacy_slot(vault, &home)?.is_some_and(|slot| slot.account_sub == account.sub) {
             homes.insert(home, true);
-        } else if !home.join(TOKEN_PATH).try_exists()? {
-            // A retry may find an empty directory after the token was removed.
-            homes.insert(home, false);
+        } else {
+            #[cfg(unix)]
+            let empty = unix_layout::Sources::read(&home)?.layout.is_none();
+            #[cfg(windows)]
+            let empty = !home.join(TOKEN_PATH).try_exists()?;
+            if empty {
+                // A retry may find an empty directory after the token was removed.
+                homes.insert(home, false);
+            }
         }
     }
     for entry in fs::read_dir(&root)? {
@@ -1675,6 +2686,13 @@ fn retire_account_homes(
         }
     }
 
+    #[cfg(unix)]
+    for home in homes.keys() {
+        let sources = unix_layout::Sources::read(home)?;
+        if sources.desktop.is_some() {
+            return Err(CoreError::blocked("An isolated AGY home contains a desktop credential source; preserve it before retiring the account"));
+        }
+    }
     for (home, remove_token) in homes {
         remove_managed_home(&home, remove_token).map_err(|error| {
             CoreError::blocked(format!(
@@ -1733,6 +2751,17 @@ fn save_with_jobs(
 }
 
 fn remove_managed_home(home: &Path, remove_token: bool) -> Result<(), CoreError> {
+    #[cfg(windows)]
+    require_unified_isolated_profile(home)?;
+    #[cfg(unix)]
+    let token = {
+        let sources = unix_layout::Sources::read(home)?;
+        if sources.desktop.is_some() {
+            return Err(CoreError::blocked("An isolated AGY home contains a desktop credential source; preserve it for local review before retiring the home"));
+        }
+        home.join(sources.layout.unwrap_or(UnixLayout::Legacy).cli())
+    };
+    #[cfg(windows)]
     let token = home.join(TOKEN_PATH);
     if remove_token {
         match remove_file(&token) {
@@ -1757,11 +2786,83 @@ fn remove_managed_home(home: &Path, remove_token: bool) -> Result<(), CoreError>
 pub trait AgyCliRunner {
     fn refresh(&self, gemini_dir: &Path) -> Result<(), CoreError>;
 
+    #[cfg(any(unix, test))]
+    fn unix_layout(&self, paths: &Paths) -> Result<UnixLayout, CoreError> {
+        #[cfg(test)]
+        {
+            unix_layout::choose_layout(&paths.gemini_dir(), "1.5.27")
+        }
+        #[cfg(not(test))]
+        {
+            let _ = paths;
+            Err(CoreError::blocked(
+                "This runner has not established its native AGY credential layout",
+            ))
+        }
+    }
+
+    /// A runner may explicitly establish that its supported native version
+    /// can write either layout in a private profile. A layout alone is not
+    /// evidence of that capability.
+    #[cfg(any(unix, test))]
+    fn unix_refresh_layout(&self, paths: &Paths) -> Result<(UnixLayout, bool), CoreError> {
+        Ok((self.unix_layout(paths)?, false))
+    }
+
+    // Linux switch tests also run on Windows. Their synthetic runner opts
+    // into the Unix layout; ordinary Windows native runs are unchanged.
+    #[cfg(all(windows, test))]
+    fn simulate_unix_layout(&self) -> bool {
+        false
+    }
+
     /// Interactive login. Runners that only verify credentials keep this unimplemented.
     fn login(&self, _gemini_dir: &Path, _json: bool) -> Result<(), CoreError> {
         Err(CoreError::NotImplemented(
             "This AGY runner cannot run an interactive login".into(),
         ))
+    }
+
+    /// Only the native runner selects a specific onboarding entry point. Test
+    /// runners can supply provider receipts without starting a native client.
+    fn login_billing(
+        &self,
+        dir: &Path,
+        json: bool,
+        _billing: Option<&AgyLoginBilling>,
+    ) -> Result<(), CoreError> {
+        self.login(dir, json)
+    }
+
+    fn login_with_manual_code(
+        &self,
+        dir: &Path,
+        json: bool,
+        billing: Option<&AgyLoginBilling>,
+        manual_code: bool,
+    ) -> Result<(), CoreError> {
+        if manual_code {
+            Err(CoreError::NotImplemented(
+                "This AGY runner does not support manual-code login".into(),
+            ))
+        } else {
+            self.login_billing(dir, json, billing)
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+fn runner_unix_layout(
+    runner: &dyn AgyCliRunner,
+    paths: &Paths,
+) -> Result<Option<UnixLayout>, CoreError> {
+    #[cfg(unix)]
+    return runner.unix_layout(paths).map(Some);
+    #[cfg(all(windows, test))]
+    if runner.simulate_unix_layout() {
+        runner.unix_layout(paths).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -1826,17 +2927,42 @@ pub(crate) struct NativeAgyRunner<'a> {
 }
 
 impl AgyCliRunner for NativeAgyRunner<'_> {
+    #[cfg(unix)]
+    fn unix_layout(&self, paths: &Paths) -> Result<UnixLayout, CoreError> {
+        let version = super::quota::detected_version(self.binary, 3)?;
+        unix_layout::choose_layout(&paths.gemini_dir(), &version)
+    }
+
+    #[cfg(unix)]
+    fn unix_refresh_layout(&self, paths: &Paths) -> Result<(UnixLayout, bool), CoreError> {
+        let version = super::quota::detected_version(self.binary, 3)?;
+        Ok((
+            unix_layout::choose_layout(&paths.gemini_dir(), &version)?,
+            unix_layout::alternate_isolated_layout_supported(&version),
+        ))
+    }
+
     fn refresh(&self, gemini_dir: &Path) -> Result<(), CoreError> {
         let mut command = isolated_command(self.binary, gemini_dir);
         command.arg("models");
-        let (success, stdout, stderr) =
-            crate::process::output_with_stderr(&mut command, "AGY credential refresh", 60)?;
+        let (success, stdout, stderr, tree_ok) = crate::process::output_with_stderr_evidenced(
+            &mut command,
+            "AGY credential refresh",
+            60,
+        )?;
         let json = serde_json::from_slice(&stdout).ok();
         if let Some(error) = classify_account_action(&stdout, &stderr, json.as_ref()) {
             return Err(error);
         }
         if success {
-            return Ok(());
+            // The caller also requires newly written credentials and verifies the subject.
+            return if tree_ok {
+                Ok(())
+            } else {
+                Err(CoreError::RecoveryRequired(
+                    "AGY exited, but its native refresh process tree did not confirm successful completion".into(),
+                ))
+            };
         }
         if invalid_grant(&stdout) || invalid_grant(&stderr) {
             return Err(CoreError::CredentialInvalid(
@@ -1851,8 +2977,13 @@ impl AgyCliRunner for NativeAgyRunner<'_> {
     fn login(&self, gemini_dir: &Path, json: bool) -> Result<(), CoreError> {
         let mut command = isolated_command(self.binary, gemini_dir);
         command.arg("login");
-        match headless::login_command_for(&mut command, json, "AGY login") {
+        match headless::login_command_for(&mut command, json) {
             Err(CoreError::LoginProviderExit) if read_login_token(gemini_dir)?.is_some() => {
+                #[cfg(unix)]
+                {
+                    let version = super::quota::detected_version(self.binary, 3)?;
+                    unix_layout::choose_layout(gemini_dir, &version)?;
+                }
                 // A failed post-login step is recoverable only if the same private
                 // profile independently reports a completed native sign-in.
                 let mut status = isolated_command(self.binary, gemini_dir);
@@ -1864,6 +2995,103 @@ impl AgyCliRunner for NativeAgyRunner<'_> {
             }
             result => result,
         }
+    }
+
+    fn login_billing(
+        &self,
+        dir: &Path,
+        json: bool,
+        billing: Option<&AgyLoginBilling>,
+    ) -> Result<(), CoreError> {
+        if !matches!(billing, Some(AgyLoginBilling::Gcp { .. })) {
+            return self.login(dir, json);
+        }
+        use std::io::IsTerminal;
+        if json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return login_selection_error(
+                "agy_login_terminal_required",
+                "Google Cloud project login requires a visible interactive terminal",
+            );
+        }
+        // The documented interactive CLI exposes plan/project selection. The
+        // standalone login subcommand has no documented project selector.
+        eprintln!("If the native Google login offers a Google Cloud project plan, select the intended project and region, then /exit without sending a task. Some releases automatically select a single personal plan and do not expose the project chooser. If so, use the native Antigravity desktop account chooser / Connect over SSH, then save that device's existing login; LoginFerry will not accept a mismatched authorization.");
+        // Linux 1.6.4 evidence confirms a single-plan OAuth path may ignore
+        // stored GCP prefill. Do not imply the settings can force that chooser.
+        #[cfg(unix)]
+        let can_prefill = super::quota::detected_version(self.binary, 3)
+            .is_ok_and(|v| unix_layout::verified_version_layout(&v) == Some(UnixLayout::Legacy));
+        #[cfg(windows)]
+        let can_prefill = true;
+        if let Some(billing) = billing.filter(|_| can_prefill) {
+            login_coordination::write_project_prefill(dir, billing)?;
+        }
+        headless::login_command_for(&mut project_login_command(self.binary, dir), false)
+    }
+
+    fn login_with_manual_code(
+        &self,
+        dir: &Path,
+        json: bool,
+        billing: Option<&AgyLoginBilling>,
+        manual_code: bool,
+    ) -> Result<(), CoreError> {
+        if !manual_code {
+            return self.login_billing(dir, json, billing);
+        }
+        use std::io::IsTerminal;
+        if json
+            || matches!(billing, Some(AgyLoginBilling::Gcp { .. }))
+            || !io::stdin().is_terminal()
+            || !io::stdout().is_terminal()
+        {
+            return Err(CoreError::InvalidArgs("Manual-code AGY login requires an interactive terminal and ordinary Google subscription authorization".into()));
+        }
+        // Native help is read from this same binary, in the fresh isolated
+        // profile. Do not guess flags or launch a fallback authorization.
+        super::quota::version(self.binary, 3)?;
+        let mut help = isolated_command(self.binary, dir);
+        help.args(["login", "--help"]);
+        let (ok, stdout, stderr) =
+            crate::process::output_with_stderr(&mut help, "AGY login help", 3)?;
+        let supports = |raw: &[u8]| {
+            String::from_utf8_lossy(raw).split_whitespace().any(|word| {
+                word.trim_matches(|c: char| matches!(c, ',' | '[' | ']')) == "--no-browser"
+            })
+        };
+        if !ok || !(supports(&stdout) || supports(&stderr)) {
+            return Err(CoreError::blocked("The installed AGY login help does not confirm --no-browser; no authorization was started"));
+        }
+        let mut command = isolated_command(self.binary, dir);
+        command.args(["login", "--no-browser"]);
+        headless::login_command_for(&mut command, false)
+    }
+}
+
+/// Keep full onboarding isolated from the installed shared CLI daemon and
+/// explicitly disable alternative API/ADC authentication in this child only.
+fn project_login_command(binary: &Path, dir: &Path) -> std::process::Command {
+    let mut command = isolated_command(binary, dir);
+    command.arg("--no-server");
+
+    command
+}
+
+/// Managed native OAuth must not silently select ambient ADC or API keys.
+fn clear_alternative_auth(command: &mut std::process::Command) {
+    for name in [
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
+        command.env_remove(name);
     }
 }
 
@@ -1996,29 +3224,96 @@ pub(crate) fn isolated_command(binary: &Path, dir: &Path) -> std::process::Comma
     command.arg(gemini_flag(dir));
     command.current_dir(dir);
     #[cfg(unix)]
-    {
-        command
-            .env("HOME", dir)
-            .env("TMPDIR", dir)
-            .env("XDG_RUNTIME_DIR", dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"))
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("XDG_DATA_HOME", dir.join("data"))
-            .env("XDG_STATE_HOME", dir.join("state"))
-            .env_remove("DBUS_SESSION_BUS_ADDRESS");
-    }
+    isolated_unix_env(&mut command, dir);
     #[cfg(windows)]
     {
-        // Probe-verified on agy 1.5.28: keeps the CLI on file token storage instead of
-        // Windows Credential Manager (`gemini:antigravity`).
-        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        // Isolated profiles must never use the ambient Windows Credential Manager.
+        command.env(super::windows::FILE_MODE_ENV, "1");
     }
+    clear_alternative_auth(&mut command);
     command
+}
+
+#[cfg(unix)]
+fn isolated_unix_env(command: &mut std::process::Command, dir: &Path) {
+    command
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+}
+
+fn verify_refresh_candidate(
+    vault: &AgyVault,
+    source_hash: &str,
+    original: &AgyOAuthTokenFile,
+    written: &AgyOAuthTokenFile,
+    expected: &AgyIdentity,
+    credential_id: Option<&str>,
+) -> Result<(), CoreError> {
+    // A positive contradiction cannot be overwritten by fallback metadata.
+    let observed_sub = token_sub(original);
+    let expected_sub = if expected.sub.is_empty() {
+        &observed_sub
+    } else {
+        &expected.sub
+    };
+    verify_quota_source(written, original, expected_sub)?;
+    let hash = refresh_hash(written);
+    if (!expected.email.is_empty()
+        && !written.id_token_email.is_empty()
+        && !same_name(&expected.email, &written.id_token_email))
+        || hash != refresh_hash(original)
+            && (vault
+                .credentials
+                .iter()
+                .any(|s| Some(s.credential_id.as_str()) != credential_id && s.refresh_hash == hash)
+                || vault.pending_refresh.iter().any(|(source, token)| {
+                    source != source_hash && (source == &hash || refresh_hash(token) == hash)
+                }))
+    {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
+    Ok(())
+}
+
+fn exact_isolated_rotation_route(before: &AgyOAuthTokenFile, after: &AgyOAuthTokenFile) -> bool {
+    if before.auth_method_str() != after.auth_method_str()
+        || before.project_id != after.project_id
+        || before.wif_provider != after.wif_provider
+        || before.license_type.as_deref().map(str::to_ascii_lowercase)
+            != after.license_type.as_deref().map(str::to_ascii_lowercase)
+    {
+        return false;
+    }
+    if before.auth_method_str() == Some("consumer") {
+        return before.project_id.is_none()
+            && before.effective_location().is_none()
+            && after.effective_location().is_none();
+    }
+    before.is_business()
+        && before
+            .project_id
+            .as_deref()
+            .is_some_and(acct_protocol::valid_agy_project_id)
+        && before
+            .effective_location()
+            .zip(after.effective_location())
+            .is_some_and(|(a, b)| !a.trim().is_empty() && a.eq_ignore_ascii_case(b))
+        && before
+            .license_type
+            .as_deref()
+            .is_some_and(|license| !license.trim().is_empty())
 }
 
 impl AgyStore<'_> {
     /// Run the native refresh in a private directory while holding the operation lock.
-    /// Any rotated refresh token is committed before the userinfo request.
+    /// Any rotated refresh token is retained as pending before the userinfo
+    /// request. The selected slot is not replaced until identity is verified.
     pub fn verify_in_isolated_dir(
         &self,
         vault: &mut AgyVault,
@@ -2028,8 +3323,27 @@ impl AgyStore<'_> {
         runner: &dyn AgyCliRunner,
         userinfo: &dyn UserInfoClient,
     ) -> Result<(AgyOAuthTokenFile, AgyIdentity), CoreError> {
+        #[cfg(any(unix, test))]
+        let layout_evidence = {
+            #[cfg(unix)]
+            let simulated = true;
+            #[cfg(all(windows, test))]
+            let simulated = runner.simulate_unix_layout();
+            if simulated {
+                Some(runner.unix_refresh_layout(self.paths)?)
+            } else {
+                None
+            }
+        };
+        #[cfg(any(unix, test))]
+        let native_layout = layout_evidence.map(|(layout, _)| layout);
         let fingerprint = refresh_hash(&candidate);
-        let source_hash = vault.pending_source(&fingerprint);
+        let source_hash = if credential_id.is_some() {
+            fingerprint.clone()
+        } else {
+            vault.pending_source(&fingerprint)
+        };
+        let original = candidate.clone();
         if let Some(id) = credential_id {
             let slot = vault.slot(id).ok_or_else(|| {
                 CoreError::InvalidArgs("AGY credential slot does not exist".into())
@@ -2039,9 +3353,18 @@ impl AgyStore<'_> {
                     "AGY refresh token does not match the selected slot".into(),
                 ));
             }
-        } else if let Some(pending) = vault.pending_refresh.get(&source_hash) {
+        }
+        if let Some(pending) = vault.pending_refresh.get(&source_hash) {
             candidate = pending.clone();
         }
+        verify_refresh_candidate(
+            vault,
+            &source_hash,
+            &original,
+            &candidate,
+            expected,
+            credential_id,
+        )?;
         let dir = self.isolated_dir("verify-")?;
         for attempt in 0..2 {
             // AGY may rewrite the credential without its optional metadata, so merge
@@ -2049,31 +3372,135 @@ impl AgyStore<'_> {
             // metadata an earlier rotation reported.
             let attempt_metadata = candidate.clone();
             let original_hash = refresh_hash(&candidate);
+            let mut grant = self.acquire_grant(&candidate)?;
             candidate.token.access_token.clear();
             candidate.token.expiry = EXPIRED.into();
+            #[cfg(any(unix, test))]
+            if let Some(layout) = native_layout {
+                unix_layout::write_isolated(dir.path(), layout, &candidate)?;
+            } else {
+                write_isolated_token(dir.path(), &candidate)?;
+            }
+            #[cfg(all(windows, not(test)))]
             write_isolated_token(dir.path(), &candidate)?;
+            let before = prelaunch_vault_digest(self)?;
+            grant.begin()?;
             let run = catch_unwind(AssertUnwindSafe(|| runner.refresh(dir.path())));
+            let run = match run {
+                Ok(Err(error @ CoreError::ProviderNotStarted(_))) => {
+                    return Err(cancel_unstarted_isolated(
+                        self,
+                        grant,
+                        dir,
+                        before,
+                        &candidate,
+                        #[cfg(any(unix, test))]
+                        native_layout,
+                        attempt != 0,
+                        error,
+                    ));
+                }
+                other => other,
+            };
+            let _presence = match lock_present_conversations(dir.path()) {
+                Ok(presence) => presence,
+                Err(error) => return Err(preserve_isolated_dir(dir, error)),
+            };
+            #[cfg(any(unix, test))]
+            let mut alternate_written = false;
+            #[cfg(all(windows, not(test)))]
+            let alternate_written = false;
             let written = (|| {
-                let mut written = read_isolated_token(dir.path())?;
-                if let Some(token) = written
-                    .as_mut()
-                    .filter(|token| refresh_hash(token) != original_hash)
-                {
-                    // Commit the rotation with its metadata before userinfo can fail.
-                    merge_token_metadata(token, &attempt_metadata);
-                    vault.stash_refresh(source_hash.clone(), credential_id, token.clone())?;
-                    if let Some(id) = credential_id {
-                        let slot = vault.slot_mut(id)?;
-                        slot.health = CredentialHealth::Unverified;
-                        let sub = slot.account_sub.clone();
-                        vault.update_status(&sub);
+                #[cfg(any(unix, test))]
+                let mut written = if let Some(layout) = native_layout {
+                    let sources = unix_layout::Sources::read(dir.path())?;
+                    let changed = isolated_layout_changed(
+                        &sources,
+                        layout,
+                        layout_evidence.is_some_and(|(_, allow)| allow),
+                        matches!(&run, Ok(Ok(()))),
+                    )?;
+                    alternate_written = changed;
+                    let result = sources.cli.as_deref().map(parse_cli_token).transpose()?;
+                    let actual = result.as_ref().ok_or_else(|| {
+                        CoreError::blocked(
+                            "AGY removed the isolated credential; preserve the home for recovery",
+                        )
+                    })?;
+                    if changed {
+                        let prior_subject = prior_verified_layout_subject(
+                            credential_id.and_then(|id| vault.slot(id)),
+                            &attempt_metadata,
+                            &expected.sub,
+                        )?;
+                        let observed_subject = actual.id_token.as_deref().and_then(extract_jwt_sub);
+                        let old_jwt_subject = attempt_metadata
+                            .id_token
+                            .as_deref()
+                            .and_then(extract_jwt_sub);
+                        if old_jwt_subject
+                            .as_deref()
+                            .is_some_and(|subject| subject != prior_subject)
+                            || observed_subject
+                                .as_deref()
+                                .is_some_and(|subject| subject != prior_subject)
+                            || !exact_isolated_rotation_route(&attempt_metadata, actual)
+                            || attempt_metadata.id_token_email.is_empty()
+                            || !same_name(&attempt_metadata.id_token_email, &actual.id_token_email)
+                        {
+                            return Err(CoreError::AgyIdentityMismatch);
+                        }
                     }
-                    self.save(vault)?;
+                    result
+                } else {
+                    read_isolated_token(dir.path())?
+                };
+                #[cfg(all(windows, not(test)))]
+                let mut written = read_isolated_token(dir.path())?;
+                if let Some(token) = written.as_mut() {
+                    let checked = verify_refresh_candidate(
+                        vault,
+                        &source_hash,
+                        &original,
+                        token,
+                        expected,
+                        credential_id,
+                    )
+                    .and_then(|_| {
+                        verify_refresh_candidate(
+                            vault,
+                            &source_hash,
+                            &attempt_metadata,
+                            token,
+                            expected,
+                            credential_id,
+                        )
+                    });
+                    if refresh_hash(token) != original_hash {
+                        // Retain even a conflicting grant as *unassigned* recovery
+                        // evidence. Do not decorate a conflicting grant with the
+                        // old slot's identity/route or publish it as that slot.
+                        if checked.is_ok() {
+                            merge_token_metadata(token, &attempt_metadata);
+                        }
+                        vault.stash_refresh(source_hash.clone(), None, token.clone())?;
+                        if let Some(id) = credential_id {
+                            let slot = vault.slot_mut(id)?;
+                            slot.health = CredentialHealth::Unverified;
+                            let sub = slot.account_sub.clone();
+                            vault.update_status(&sub);
+                        }
+                        self.save(vault)?;
+                    }
+                    checked?;
                 }
                 Ok::<_, CoreError>(written)
             })();
             let written = match written {
                 Ok(written) => written,
+                Err(error) if alternate_written => {
+                    return Err(uncertain_isolated_grant(dir, error))
+                }
                 Err(error) => return Err(preserve_isolated_dir(dir, error)),
             };
             let result = match run {
@@ -2086,18 +3513,32 @@ impl AgyStore<'_> {
                 }
                 _ => error,
             });
+            let observed = written
+                .as_ref()
+                .map(|token| Fingerprint::from_refresh(&token.token.refresh_token))
+                .transpose()?;
             match result {
                 Ok(()) => {
-                    let mut token = written
-                        .filter(|token| !token.token.access_token.is_empty())
-                        .ok_or_else(|| {
+                    let Some(mut token) =
+                        written.filter(|token| !token.token.access_token.is_empty())
+                    else {
+                        return Err(uncertain_isolated_grant(
+                            dir,
                             CoreError::CommandFailed(
                                 "AGY did not write a refreshed access token".into(),
-                            )
-                        })?;
+                            ),
+                        ));
+                    };
                     merge_token_metadata(&mut token, &attempt_metadata);
-                    let identity = userinfo.userinfo(&token.token.access_token)?;
-                    if identity.sub.trim().is_empty()
+                    let identity = match userinfo.userinfo(&token.token.access_token) {
+                        Err(error) if alternate_written => {
+                            return Err(uncertain_isolated_grant(dir, error))
+                        }
+                        result => result?,
+                    };
+                    if (alternate_written
+                        && verified_sub(&expected.sub) != Some(identity.sub.as_str()))
+                        || identity.sub.trim().is_empty()
                         || identity.email.trim().is_empty()
                         || identity.sub.starts_with("unverified:")
                         || !expected.sub.is_empty()
@@ -2105,13 +3546,28 @@ impl AgyStore<'_> {
                             && expected.sub != identity.sub
                         || !expected.email.is_empty()
                             && !same_name(&expected.email, &identity.email)
+                        || token
+                            .id_token
+                            .as_deref()
+                            .and_then(extract_jwt_sub)
+                            .is_some_and(|sub| sub != identity.sub)
                     {
-                        return Err(CoreError::AgyIdentityMismatch);
+                        return Err(if alternate_written {
+                            uncertain_isolated_grant(dir, CoreError::AgyIdentityMismatch)
+                        } else {
+                            CoreError::AgyIdentityMismatch
+                        });
                     }
                     token.id_token_email.clone_from(&identity.email);
+                    grant.finish(observed, true)?;
                     return Ok((token, identity));
                 }
-                Err(CoreError::CredentialInvalid(_)) if attempt == 0 => {
+                Err(CoreError::CredentialInvalid(_))
+                    if attempt == 0
+                        && written
+                            .as_ref()
+                            .is_some_and(|token| refresh_hash(token) != original_hash) =>
+                {
                     if let Some(mut token) = written {
                         // Retry from the token this attempt wrote, metadata included.
                         merge_token_metadata(&mut token, &attempt_metadata);
@@ -2119,7 +3575,17 @@ impl AgyStore<'_> {
                     }
                     thread::sleep(Duration::from_millis(500));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if !matches!(error, CoreError::CredentialInvalid(_))
+                        && account_action_details(&error).is_none()
+                        && written
+                            .as_ref()
+                            .is_none_or(|token| refresh_hash(token) == original_hash)
+                    {
+                        return Err(uncertain_isolated_grant(dir, error));
+                    }
+                    return Err(error);
+                }
             }
         }
         unreachable!("the second attempt always returns")
@@ -2151,7 +3617,25 @@ impl AgyStore<'_> {
             sub: account.sub.clone(),
             email: account.email.clone(),
         };
-        let pending_key = vault.pending_source(&slot.refresh_hash);
+        let original_hash = slot.refresh_hash.clone();
+        let mut resolved_sources = std::collections::HashSet::from([original_hash]);
+        // A verified replacement resolves the preceding rotations of this
+        // exact slot, including a second rotation after an assigned one.
+        loop {
+            let ancestors: Vec<_> = vault
+                .pending_refresh
+                .iter()
+                .filter(|(source, token)| {
+                    !resolved_sources.contains(*source)
+                        && resolved_sources.contains(&refresh_hash(token))
+                })
+                .map(|(source, _)| source.clone())
+                .collect();
+            if ancestors.is_empty() {
+                break;
+            }
+            resolved_sources.extend(ancestors);
+        }
         let result = self.verify_in_isolated_dir(
             vault,
             slot.token_payload.clone(),
@@ -2167,6 +3651,14 @@ impl AgyStore<'_> {
                 return Err(error);
             }
             Err(error @ CoreError::CredentialInvalid(_)) => {
+                if vault
+                    .slot(id)
+                    .is_some_and(|slot| vault.requires_pending_verification(slot))
+                {
+                    // The old grant may already have been superseded. Retain
+                    // the exact slot and the unconfirmed pending replacement.
+                    return Err(CoreError::RecoveryRequired("The pending AGY credential could not be verified. Preserve the saved slot and pending authorization; verify again or resolve the credential locally".into()));
+                }
                 vault.revoke_slot(id)?;
                 self.save(vault)?;
                 return Err(error);
@@ -2184,17 +3676,30 @@ impl AgyStore<'_> {
         slot.health = CredentialHealth::Valid;
         slot.last_verified_at = Utc::now().timestamp();
         vault.merge_verified(&expected.sub, &identity);
-        vault.pending_refresh.remove(&pending_key);
+        vault
+            .pending_refresh
+            .retain(|source, _| !resolved_sources.contains(source));
         self.save(vault)?;
         Ok(identity)
     }
 }
 
+#[cfg(test)]
 pub fn verify_with(
     paths: &Paths,
     alias: &str,
     runner: &dyn AgyCliRunner,
     userinfo: &dyn UserInfoClient,
+) -> Result<AccountActionData, CoreError> {
+    verify_with_active(paths, alias, runner, userinfo, |_| Ok(None))
+}
+
+fn verify_with_active(
+    paths: &Paths,
+    alias: &str,
+    runner: &dyn AgyCliRunner,
+    userinfo: &dyn UserInfoClient,
+    active_reader: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
 ) -> Result<AccountActionData, CoreError> {
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
@@ -2207,7 +3712,15 @@ pub fn verify_with(
             account.alias.clone(),
         )
     };
-    let id = vault.resolve_slot(alias, &sub)?.credential_id.clone();
+    let slot = vault.resolve_slot(alias, &sub)?;
+    let id = slot.credential_id.clone();
+    if !slot.token_payload.region_is_consistent() {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
+    let live = active_reader(paths)?;
+    if GrantGuard::new(&vault, live.as_deref())?.contains(&vault, &id) {
+        return Err(shared_slot_error());
+    }
     let identity = match store.verify_slot(&mut vault, &id, runner, userinfo) {
         Ok(identity) => identity,
         Err(error) => {
@@ -2239,45 +3752,418 @@ pub fn verify_with(
 
 pub fn verify(paths: &Paths, alias: &str) -> Result<AccountActionData, CoreError> {
     let binary = super::quota::resolve_binary(None)?;
-    verify_with(
+    verify_with_active(
         paths,
         alias,
         &NativeAgyRunner { binary: &binary },
         &GoogleUserInfo,
+        read_active_token,
     )
 }
 
 pub fn login(paths: &Paths, alias: &str, json: bool) -> Result<AccountActionData, CoreError> {
+    login_bound(paths, alias, json, None, None)
+}
+
+fn login_selection_error<T>(reason: &'static str, message: &'static str) -> Result<T, CoreError> {
+    Err(CoreError::PreflightBlocked {
+        message: message.into(),
+        details: Some(serde_json::json!({"reason": reason})),
+    })
+}
+
+pub fn login_bound(
+    paths: &Paths,
+    alias: &str,
+    json: bool,
+    billing: Option<&AgyLoginBilling>,
+    expected_identity: Option<&str>,
+) -> Result<AccountActionData, CoreError> {
+    login_advanced(
+        paths,
+        alias,
+        json,
+        AgyLoginBinding {
+            billing,
+            expected_identity,
+            region_from: None,
+            attempt: None,
+        },
+    )
+}
+#[derive(Debug, Clone, Copy)]
+pub struct AgyLoginBinding<'a> {
+    pub billing: Option<&'a AgyLoginBilling>,
+    pub expected_identity: Option<&'a str>,
+    pub region_from: Option<&'a str>,
+    pub attempt: Option<&'a str>,
+}
+pub fn login_advanced(
+    paths: &Paths,
+    alias: &str,
+    json: bool,
+    binding: AgyLoginBinding<'_>,
+) -> Result<AccountActionData, CoreError> {
+    login_advanced_with_manual_code(paths, alias, json, binding, false)
+}
+
+pub fn login_advanced_with_manual_code(
+    paths: &Paths,
+    alias: &str,
+    json: bool,
+    binding: AgyLoginBinding<'_>,
+    manual_code: bool,
+) -> Result<AccountActionData, CoreError> {
+    let AgyLoginBinding {
+        billing,
+        expected_identity,
+        region_from,
+        attempt,
+    } = binding;
+    validate_login_selection(json, billing, expected_identity)?;
+    login_coordination::validate_extra(billing, expected_identity, region_from, attempt)?;
+    validate_manual_code(json, billing, manual_code)?;
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
     validate_alias(alias)?;
     let binary = super::quota::resolve_binary(None)?;
-    login_with(&store, alias, json, &NativeAgyRunner { binary: &binary })
+    let probe = || {
+        read_explicit_ambient_token(paths)?
+            .as_deref()
+            .map(|raw| parse_cli_token(raw).map(|token| refresh_hash(&token)))
+            .transpose()
+    };
+    login_with_checks(
+        &store,
+        alias,
+        json,
+        &NativeAgyRunner { binary: &binary },
+        AgyLoginSelection {
+            manual_code,
+            billing,
+            expected_identity,
+            region_from,
+            attempt,
+            ambient_hash: &probe,
+        },
+        |vault, id| {
+            let live = read_active_token(paths)?;
+            let shared = GrantGuard::new(vault, live.as_deref())?;
+            if shared.contains(vault, id) {
+                let (processes, service) = super::health();
+                if service.as_ref().is_none_or(|service| service.running)
+                    || processes.iter().any(|process| process.running)
+                {
+                    return Err(CoreError::blocked(
+                        "Close the shared AGY client before reauthorizing its current credential",
+                    ));
+                }
+            }
+            // Bind a live, exactly matched grant to its slot before replacing the
+            // saved grant; the old shared record remains pending until switch.
+            Ok(live
+                .as_deref()
+                .zip(shared.live_slot.as_deref())
+                .filter(|(_, observed)| *observed == id)
+                .and_then(|(raw, _)| {
+                    let token = parse_cli_token(raw).ok()?;
+                    let slot = vault.slot(id)?;
+                    (refresh_hash(&token) == slot.refresh_hash)
+                        .then(|| ActiveAgyRecord::new(slot, &token, raw))
+                }))
+        },
+    )
+}
+
+// Explicit login cannot safely pick the first of disagreeing Linux/WSL
+// native login files. Leave legacy status and discovery precedence unchanged.
+fn read_explicit_ambient_token(paths: &Paths) -> Result<Option<Vec<u8>>, CoreError> {
+    #[cfg(windows)]
+    return read_active_token(paths);
+    #[cfg(unix)]
+    super::windows::select_active_sources(explicit_login_sources(&paths.gemini_dir())?)
+}
+
+fn explicit_login_sources(dir: &Path) -> Result<[Option<Vec<u8>>; 2], CoreError> {
+    #[cfg(unix)]
+    {
+        let sources = unix_layout::Sources::read(dir)?;
+        Ok([
+            sources.cli.filter(|raw| !raw.is_empty()),
+            sources.desktop.filter(|raw| !raw.is_empty()),
+        ])
+    }
+    #[cfg(windows)]
+    Ok([
+        read_bytes(&dir.join(TOKEN_PATH), true)?.filter(|raw| !raw.is_empty()),
+        read_bytes(&dir.join(JETSKI_TOKEN_PATH), true)?.filter(|raw| !raw.is_empty()),
+    ])
+}
+
+fn read_bound_login_token(
+    dir: &Path,
+    billing: &AgyLoginBilling,
+    source: Option<&AgyCredentialSlot>,
+) -> Result<Option<AgyOAuthTokenFile>, CoreError> {
+    #[cfg(windows)]
+    require_unified_isolated_profile(dir)?;
+    let mut selected: Option<AgyOAuthTokenFile> = None;
+    let sources = match explicit_login_sources(dir) {
+        Ok(sources) => sources,
+        Err(CoreError::PreflightBlocked { ref message, .. })
+            if message == super::windows::STORAGE_CONFLICT_MESSAGE =>
+        {
+            return login_selection_error("agy_login_billing_mismatch", "The isolated AGY login sources disagree about the authorization; the credential was not saved");
+        }
+        Err(error) => return Err(error),
+    };
+    for raw in sources.into_iter().flatten() {
+        let token = parse_cli_token(&raw)?;
+        if !token_matches_billing(&token, billing) {
+            return login_selection_error("agy_login_billing_mismatch", "The isolated AGY authorization did not confirm the selected billing type, Google Cloud project or location; the credential was not saved");
+        }
+        login_coordination::validate_region_result(source, &token)?;
+        if selected.as_ref().is_some_and(|prior| {
+            refresh_hash(&token) != refresh_hash(prior)
+                || token_sub(&token) != token_sub(prior)
+                || !token
+                    .id_token_email
+                    .eq_ignore_ascii_case(&prior.id_token_email)
+                || token.conflicts_with(prior)
+                || token.region_conflicts_with(prior)
+                || token
+                    .license_type
+                    .as_ref()
+                    .zip(prior.license_type.as_ref())
+                    .is_some_and(|(actual, expected)| actual != expected)
+        }) {
+            return login_selection_error("agy_login_billing_mismatch", "The isolated AGY login sources disagree about the authorization; the credential was not saved");
+        }
+        if selected.is_none() {
+            selected = Some(token);
+        }
+    }
+    Ok(selected)
 }
 
 fn read_login_token(dir: &Path) -> Result<Option<AgyOAuthTokenFile>, CoreError> {
     // Only this fresh sign-in directory belongs to the login attempt. Never
     // fall back to the ambient Credential Manager or an earlier active login.
-    for path in [TOKEN_PATH, JETSKI_TOKEN_PATH] {
-        if let Some(raw) = read_bytes(&dir.join(path), true)?.filter(|b| !b.is_empty()) {
-            return parse_cli_token(&raw).map(Some);
-        }
+    #[cfg(windows)]
+    {
+        require_unified_isolated_profile(dir)?;
+        super::windows::select_active_sources([
+            read_bytes(&dir.join(TOKEN_PATH), true)?.filter(|raw| !raw.is_empty()),
+            read_bytes(&dir.join(JETSKI_TOKEN_PATH), true)?.filter(|raw| !raw.is_empty()),
+        ])?
+        .as_deref()
+        .map(parse_cli_token)
+        .transpose()
     }
-    Ok(None)
+    #[cfg(unix)]
+    {
+        unix_layout::Sources::read(dir)?
+            .selected()?
+            .as_deref()
+            .map(parse_cli_token)
+            .transpose()
+    }
 }
 
+#[cfg(test)]
 fn login_with(
     store: &AgyStore<'_>,
     alias: &str,
     json: bool,
     runner: &dyn AgyCliRunner,
 ) -> Result<AccountActionData, CoreError> {
+    login_with_guard(store, alias, json, runner, |_, _| Ok(None))
+}
+
+fn validate_login_selection(
+    json: bool,
+    billing: Option<&AgyLoginBilling>,
+    expected_identity: Option<&str>,
+) -> Result<(), CoreError> {
+    if expected_identity.is_some_and(|id| !acct_protocol::valid_agy_credential_identity(id))
+        || expected_identity.is_some() && billing.is_none()
+        || billing.is_some_and(|route| !route.is_valid())
+    {
+        return Err(CoreError::InvalidArgs(
+            "AGY billing/credential selection is invalid".into(),
+        ));
+    }
+    if json && matches!(billing, Some(AgyLoginBilling::Gcp { .. })) {
+        return login_selection_error(
+            "agy_login_terminal_required",
+            "Google Cloud project login requires a visible interactive terminal",
+        );
+    }
+    Ok(())
+}
+
+fn validate_manual_code(
+    json: bool,
+    billing: Option<&AgyLoginBilling>,
+    manual_code: bool,
+) -> Result<(), CoreError> {
+    if manual_code && (json || matches!(billing, Some(AgyLoginBilling::Gcp { .. }))) {
+        return Err(CoreError::InvalidArgs("--no-browser requires non-JSON ordinary Google subscription authorization; Google Cloud project selection uses the native interactive flow".into()));
+    }
+    Ok(())
+}
+
+fn token_matches_billing(token: &AgyOAuthTokenFile, billing: &AgyLoginBilling) -> bool {
+    // Legacy credentials can use region instead of location. A positive
+    // contradiction is not a trustworthy result for a new explicit choice.
+    if !token.region_is_consistent() {
+        return false;
+    }
+    billing.matches(
+        token.auth_method_str(),
+        token.project_id.as_deref(),
+        token.effective_location(),
+    )
+}
+
+#[cfg(test)]
+fn login_with_guard(
+    store: &AgyStore<'_>,
+    alias: &str,
+    json: bool,
+    runner: &dyn AgyCliRunner,
+    guard: impl Fn(&AgyVault, &str) -> Result<Option<ActiveAgyRecord>, CoreError>,
+) -> Result<AccountActionData, CoreError> {
+    login_with_guard_bound(store, alias, json, runner, None, None, guard)
+}
+
+#[cfg(test)]
+fn login_with_guard_bound(
+    store: &AgyStore<'_>,
+    alias: &str,
+    json: bool,
+    runner: &dyn AgyCliRunner,
+    billing: Option<&AgyLoginBilling>,
+    expected_identity: Option<&str>,
+    guard: impl Fn(&AgyVault, &str) -> Result<Option<ActiveAgyRecord>, CoreError>,
+) -> Result<AccountActionData, CoreError> {
+    login_with_checks(
+        store,
+        alias,
+        json,
+        runner,
+        AgyLoginSelection {
+            manual_code: false,
+            billing,
+            expected_identity,
+            region_from: None,
+            attempt: None,
+            ambient_hash: &|| Ok(None),
+        },
+        guard,
+    )
+}
+
+struct AgyLoginSelection<'a> {
+    manual_code: bool,
+    billing: Option<&'a AgyLoginBilling>,
+    expected_identity: Option<&'a str>,
+    region_from: Option<&'a str>,
+    attempt: Option<&'a str>,
+    ambient_hash: &'a dyn Fn() -> Result<Option<String>, CoreError>,
+}
+
+fn login_with_checks(
+    store: &AgyStore<'_>,
+    alias: &str,
+    json: bool,
+    runner: &dyn AgyCliRunner,
+    selection: AgyLoginSelection<'_>,
+    guard: impl Fn(&AgyVault, &str) -> Result<Option<ActiveAgyRecord>, CoreError>,
+) -> Result<AccountActionData, CoreError> {
+    let AgyLoginSelection {
+        manual_code,
+        billing,
+        expected_identity,
+        region_from,
+        attempt,
+        ambient_hash,
+    } = selection;
+    validate_login_selection(json, billing, expected_identity)?;
+    login_coordination::validate_extra(billing, expected_identity, region_from, attempt)?;
+    validate_manual_code(json, billing, manual_code)?;
+    #[cfg(any(unix, test))]
+    let native_layout = runner_unix_layout(runner, store.paths)?;
     let mut vault = store.load()?;
+    login_coordination::prepare_attempt(&mut vault, attempt, Utc::now().timestamp())?;
+    let expected = reauth_slot(&vault, alias)?.cloned();
+    let source =
+        login_coordination::region_source(&vault, region_from, billing, expected.is_some())?;
+    let previous_ids: BTreeSet<String> = if billing.is_some() {
+        vault
+            .credentials
+            .iter()
+            .map(|slot| slot.credential_id.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    if let Some(billing) = billing {
+        if expected.as_ref().map(|slot| slot.credential_id.as_str()) != expected_identity
+            || expected
+                .as_ref()
+                .is_some_and(|slot| !token_matches_billing(&slot.token_payload, billing))
+        {
+            return login_selection_error("agy_login_selection_changed", "The selected AGY alias, saved credential, or billing route changed; refresh before authorizing");
+        }
+    }
+    let _idle = if let Some(slot) = expected.as_ref() {
+        if let Some(active) = guard(&vault, &slot.credential_id)? {
+            vault.active = Some(active);
+        }
+        if vault.switch_pending_conflict(slot)
+            || vault
+                .pending_refresh
+                .values()
+                .any(|p| refresh_hash(p) == slot.refresh_hash)
+        {
+            return Err(CoreError::blocked(
+                "Resolve the pending AGY credential rotation before reauthorizing this slot",
+            ));
+        }
+        store.check_slot_idle(&slot.credential_id)?
+    } else {
+        None
+    };
+    // A private directory alone cannot prove the provider issued a distinct
+    // grant. Observe the local shared source before and after the explicit
+    // authorization; do not retain or export either credential's bytes.
+    let before = if billing.is_some() {
+        ambient_hash()?
+    } else {
+        None
+    };
     let dir = store.isolated_dir("login-")?;
-    runner.login(dir.path(), json)?;
+    runner.login_with_manual_code(dir.path(), json, billing, manual_code)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let token = loop {
-        if let Some(token) = read_login_token(dir.path())? {
+        #[cfg(any(unix, test))]
+        if let Some(layout) = native_layout {
+            let sources = match unix_layout::Sources::read(dir.path()) {
+                Err(CoreError::PreflightBlocked { ref message, .. })
+                    if billing.is_some() && message == super::windows::STORAGE_CONFLICT_MESSAGE =>
+                {
+                    return login_selection_error("agy_login_billing_mismatch", "The isolated AGY login sources disagree about the authorization; the credential was not saved");
+                }
+                other => other?,
+            };
+            sources.require_layout(layout)?;
+        }
+        let observed = match billing {
+            Some(route) => read_bound_login_token(dir.path(), route, source.as_ref())?,
+            None => read_login_token(dir.path())?,
+        };
+        if let Some(token) = observed {
             break token;
         }
         if Instant::now() >= deadline {
@@ -2285,23 +4171,331 @@ fn login_with(
         }
         thread::sleep(Duration::from_millis(80));
     };
-    let alias = register(
-        &mut vault,
-        token,
-        Some(alias),
-        CredentialSource::NativeAgyLogin,
-    )?;
+    if billing.is_some_and(|route| !token_matches_billing(&token, route)) {
+        return login_selection_error("agy_login_billing_mismatch", "The isolated AGY authorization did not confirm the selected billing type, Google Cloud project or location; the credential was not saved");
+    }
+    if billing.is_some()
+        && (token_sub(&token).starts_with("unverified:") || token.id_token_email.is_empty())
+    {
+        return Err(CoreError::CredentialInvalid("The isolated AGY authorization did not return a verifiable Google account identity; the credential was not saved".into()));
+    }
+    if billing.is_some() {
+        let after = ambient_hash()?;
+        let candidate = refresh_hash(&token);
+        if before.as_ref() == Some(&candidate)
+            || after.as_ref() == Some(&candidate)
+            || vault.pending_refresh.contains_key(&candidate)
+            || vault
+                .pending_refresh
+                .values()
+                .any(|pending| refresh_hash(pending) == candidate)
+        {
+            return login_selection_error("agy_login_grant_overlap", "The isolated AGY authorization reused a current shared or pending refresh authorization; it was not saved. Authorize an independent login");
+        }
+    }
+    login_coordination::validate_region_result(source.as_ref(), &token)?;
+    let alias = if let Some(expected) = expected {
+        let sub = token_sub(&token);
+        // Do not infer identity from the displayed email or an omitted route.
+        // Only the same proven subject and explicit billing route can replace
+        // the exact selected slot.
+        if sub.starts_with("unverified:")
+            || expected.account_sub != sub
+            || token.auth_method.is_none()
+            || expected.token_payload.auth_method.is_none()
+            || !token.replacement_route_matches(&expected.token_payload)
+            || !same_name(
+                &token.id_token_email,
+                &expected.token_payload.id_token_email,
+            )
+        {
+            return Err(CoreError::CredentialInvalid(
+                "The new AGY login does not match the selected verified identity and billing route"
+                    .into(),
+            ));
+        }
+        let hash = refresh_hash(&token);
+        if vault
+            .credentials
+            .iter()
+            .any(|slot| slot.credential_id != expected.credential_id && slot.refresh_hash == hash)
+        {
+            return Err(CoreError::blocked(
+                "The new AGY grant already belongs to another saved credential slot",
+            ));
+        }
+        if hash == expected.refresh_hash {
+            return Err(CoreError::blocked("The new AGY login did not establish a distinct grant. Keep the existing slot and confirm the native login state"));
+        }
+        let id = expected.credential_id;
+        match guard(&vault, &id) {
+            Ok(Some(active)) => vault.active = Some(active),
+            Ok(None) => (),
+            Err(error) => return Err(preserve_isolated_dir(dir, error).login_save()),
+        }
+        let slot = vault.slot_mut(&id)?;
+        slot.token_payload = token;
+        slot.refresh_hash = hash;
+        slot.health = CredentialHealth::Unverified;
+        slot.last_verified_at = 0;
+        slot.updated_at = Utc::now().timestamp();
+        slot.source = CredentialSource::NativeAgyLogin;
+        vault.update_status(&sub);
+        alias.to_owned()
+    } else {
+        let sub = token_sub(&token);
+        let hash = refresh_hash(&token);
+        if vault.accounts.iter().any(|a| {
+            (a.sub == sub
+                && (a.disabled
+                    || a.status == AccountStatus::Revoked
+                    || !same_name(&a.email, &token.id_token_email)))
+                || (a.sub != sub && same_name(&a.email, alias))
+        }) || email_shadowed_by_other_owner(&vault, &sub, &token.id_token_email)
+        {
+            return Err(CoreError::blocked("The saved AGY identity or alias is disabled, revoked or ambiguous; resolve the existing account before adding a new authorization"));
+        }
+        if vault
+            .credentials
+            .iter()
+            .any(|slot| slot.refresh_hash == hash)
+        {
+            return Err(CoreError::blocked(
+                "The newly authorized AGY grant already belongs to a saved slot",
+            ));
+        }
+        // Keep an existing route's alias stable when a new independent grant
+        // is added for the same account and route.
+        if source.is_some()
+            || vault.credentials.iter().any(|slot| {
+                slot.account_sub == sub && slot.token_payload.same_display_route(&token)
+            })
+        {
+            vault.check_alias(alias, &sub)?;
+            let id = vault.add_slot(&sub, token, CredentialSource::NativeAgyLogin);
+            vault.slot_mut(&id)?.selector = Some(alias.to_owned());
+            alias.to_owned()
+        } else {
+            register(
+                &mut vault,
+                token,
+                Some(alias),
+                CredentialSource::NativeAgyLogin,
+            )?
+        }
+    };
+    let confirmed_identity = if let Some(billing) = billing {
+        let selected = reauth_slot(&vault, &alias)?
+            .filter(|slot| token_matches_billing(&slot.token_payload, billing))
+            .filter(|slot| match expected_identity {
+                Some(id) => slot.credential_id == id,
+                None => !previous_ids.contains(&slot.credential_id),
+            });
+        let Some(selected) = selected else {
+            return login_selection_error("agy_login_selection_changed", "The saved result did not resolve to the intended AGY credential and billing route; the credential was not saved");
+        };
+        Some(selected.credential_id.clone())
+    } else {
+        None
+    };
+    if let Some(attempt) = attempt {
+        let selected = confirmed_identity
+            .as_ref()
+            .and_then(|id| vault.slot(id))
+            .ok_or_else(|| {
+                CoreError::InvalidConfig("AGY login attempt has no confirmed credential".into())
+            })?;
+        let receipt = login_coordination::make_receipt(
+            attempt,
+            &alias,
+            region_from,
+            selected,
+            Utc::now().timestamp(),
+        )?;
+        vault.login_receipts.insert(attempt.into(), receipt);
+    }
     store
         .save(&vault)
         .map_err(|error| preserve_isolated_dir(dir, error).login_save())?;
-    Ok(action_data(AccountAction::Login, alias))
+    let mut receipt = action_data(AccountAction::Login, alias);
+    receipt.login_identity = confirmed_identity;
+    Ok(receipt)
+}
+
+fn reauth_slot<'a>(
+    vault: &'a AgyVault,
+    alias: &str,
+) -> Result<Option<&'a AgyCredentialSlot>, CoreError> {
+    // A direct slot identifier is precise; otherwise the visible route must
+    // identify exactly one existing credential (including a revoked one).
+    if let Some(slot) = vault.slot(alias) {
+        if vault
+            .accounts
+            .iter()
+            .any(|account| account.sub == slot.account_sub && account.disabled)
+        {
+            return Err(CoreError::blocked("The AGY account is disabled"));
+        }
+        return Ok(Some(slot));
+    }
+    let mut candidates = vault.credentials.iter().filter(|slot| {
+        vault
+            .accounts
+            .iter()
+            .find(|account| account.sub == slot.account_sub)
+            .is_some_and(|account| same_name(slot.alias(account), alias))
+    });
+    let Some(slot) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some() {
+        return Err(CoreError::blocked("More than one saved credential uses this AGY alias. Reauthorize the exact intended slot"));
+    }
+    if vault
+        .accounts
+        .iter()
+        .any(|account| account.sub == slot.account_sub && account.disabled)
+    {
+        return Err(CoreError::blocked("The AGY account is disabled"));
+    }
+    Ok(Some(slot))
+}
+
+// The aliases and credential IDs alone cannot prove independent refresh grants:
+// imported or restored entries may refer to the same grant under different identities.
+pub(super) struct GrantGuard {
+    pub(super) live_slot: Option<String>,
+    pub(super) live_hash: Option<String>,
+}
+
+impl GrantGuard {
+    pub(super) fn new(vault: &AgyVault, live: Option<&[u8]>) -> Result<Self, CoreError> {
+        Ok(Self {
+            live_slot: live_slot_id(vault, live)?,
+            live_hash: live
+                .map(parse_cli_token)
+                .transpose()?
+                .as_ref()
+                .map(refresh_hash),
+        })
+    }
+
+    pub(super) fn contains(&self, vault: &AgyVault, id: &str) -> bool {
+        if is_shared_slot(vault, id, self.live_slot.as_deref()) {
+            return true;
+        }
+        let Some(slot) = vault.slot(id) else {
+            return true;
+        };
+        let mut hashes = std::collections::HashSet::from([slot.refresh_hash.clone()]);
+        // Follow known rotations both directions, including chains.
+        loop {
+            let size = hashes.len();
+            for (previous, token) in &vault.pending_refresh {
+                let next = refresh_hash(token);
+                if hashes.contains(previous) || hashes.contains(&next) {
+                    hashes.insert(previous.clone());
+                    hashes.insert(next);
+                }
+            }
+            if hashes.len() == size {
+                break;
+            }
+        }
+        self.live_hash.as_ref().is_some_and(|h| hashes.contains(h))
+            || vault.active.as_ref().is_some_and(|active| {
+                hashes.contains(&active.refresh_hash)
+                    || hashes.contains(&active.backed_up_refresh_hash)
+                    || vault
+                        .slot(&active.credential_id)
+                        .is_some_and(|other| hashes.contains(&other.refresh_hash))
+            })
+            || vault
+                .credentials
+                .iter()
+                .any(|other| other.credential_id != id && hashes.contains(&other.refresh_hash))
+    }
+}
+
+fn is_shared_slot(vault: &AgyVault, id: &str, observed: Option<&str>) -> bool {
+    observed == Some(id)
+        || vault
+            .active
+            .as_ref()
+            .is_some_and(|active| active.credential_id == id)
+}
+
+pub(super) fn shared_slot_error() -> CoreError {
+    CoreError::blocked("This AGY grant is reserved for the shared login. Use an independently authorized isolated credential instead")
+}
+
+pub(super) fn live_slot_id(
+    vault: &AgyVault,
+    raw: Option<&[u8]>,
+) -> Result<Option<String>, CoreError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let token = parse_cli_token(raw)?;
+    Ok(vault
+        .active_slot(raw, &token)
+        .or_else(|| vault.matching_slot(None, &refresh_hash(&token)))
+        .map(|slot| slot.credential_id.clone()))
 }
 
 /// A prepared isolated AGY home for one `acct run agy` invocation.
 struct RunPlan {
+    grant: Option<GrantUse>,
     slot: AgyCredentialSlot,
     dir: PathBuf,
     _home_lock: OperationLock,
+    #[cfg(unix)]
+    layout: UnixLayout,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RunPhase {
+    Prepared,
+    DispatchPending,
+    AbortedBeforeNative,
+    Completed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantRunMarker {
+    phase: RunPhase,
+    original_slot: String,
+    original_grant: String,
+    persisted_slot: Option<String>,
+    observed_token: Option<String>,
+}
+impl GrantRunMarker {
+    fn new(plan: &RunPlan) -> Result<Self, CoreError> {
+        let original = Fingerprint::from_saved_hash(&plan.slot.refresh_hash)?;
+        Ok(Self {
+            phase: RunPhase::Prepared,
+            original_slot: String::from_utf8(plan.marker()?)
+                .map_err(|_| CoreError::blocked("Invalid AGY run marker"))?,
+            original_grant: original.private_hex(),
+            persisted_slot: None,
+            observed_token: None,
+        })
+    }
+    fn save(&self, path: &Path) -> Result<(), CoreError> {
+        atomic_write(
+            path,
+            &[b"grant-v2:".as_slice(), encode_json(self)?.as_slice()].concat(),
+        )
+    }
+}
+
+impl RunPlan {
+    fn marker(&self) -> Result<Vec<u8>, CoreError> {
+        let digest = sha256(&encode_json(&self.slot)?);
+        #[cfg(unix)]
+        return Ok(format!("{}:{digest}", self.layout.platform()).into_bytes());
+        #[cfg(windows)]
+        Ok(digest.into_bytes())
+    }
 }
 
 pub fn retry_settings(paths: &Paths) -> Result<acct_protocol::AgyRetrySettings, CoreError> {
@@ -2349,6 +4543,7 @@ pub fn run(
         no_job_bind,
         args,
         settings.enabled.then_some(settings.timeout_secs),
+        read_active_token,
     )
 }
 
@@ -2379,7 +4574,7 @@ fn require_run_finished(dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn lock_present_conversations(home: &Path) -> Result<Vec<OperationLock>, CoreError> {
+pub(super) fn lock_present_conversations(home: &Path) -> Result<Vec<OperationLock>, CoreError> {
     let dir = home.join("antigravity-cli/presence");
     reject_reparse_or_symlink(&dir)?;
     let mut guards = Vec::new();
@@ -2413,24 +4608,138 @@ pub fn recover_run(paths: &Paths, alias: &str) -> Result<Value, CoreError> {
     let marker = dir.join(RUN_PENDING);
     let before =
         read_bytes(&marker, true)?.ok_or_else(|| CoreError::blocked("No pending AGY run"))?;
-    let written = read_isolated_token(&dir)?.ok_or_else(|| {
+    let phased: Option<GrantRunMarker> = before
+        .strip_prefix(b"grant-v2:")
+        .map(|bytes| decode_json(bytes, "AGY managed run marker"))
+        .transpose()?;
+    let (managed_grant, before) = if let Some(record) = &phased {
+        (true, record.original_slot.as_bytes())
+    } else if let Some(legacy_marker) = before.strip_prefix(b"grant-v1:") {
+        (true, legacy_marker)
+    } else {
+        (false, before.as_slice())
+    };
+    #[cfg(unix)]
+    let (layout, recorded) = if let Some(digest) = before.strip_prefix(b"linux-unified:") {
+        (UnixLayout::Unified, digest)
+    } else if let Some(digest) = before.strip_prefix(b"linux:") {
+        (UnixLayout::Legacy, digest)
+    } else {
+        (UnixLayout::Legacy, before)
+    };
+    #[cfg(windows)]
+    let recorded = before;
+    #[cfg(unix)]
+    let isolated = unix_layout::read_isolated(&dir, Some(layout))?;
+    #[cfg(windows)]
+    let isolated = read_isolated_token(&dir)?;
+    let written = isolated.ok_or_else(|| {
         CoreError::RecoveryRequired(
             "Missing AGY child token. Preserve the home for recovery".into(),
         )
     })?;
-    if written != slot.token_payload && before != sha256(&encode_json(slot)?).as_bytes() {
+    let slot_digest = sha256(&encode_json(slot)?);
+    let original_matches = recorded == slot_digest.as_bytes();
+    let observed = Fingerprint::from_refresh(&written.token.refresh_token)?;
+    let recovery_grant = if let Some(record) = &phased {
+        let original = Fingerprint::from_saved_hash(&record.original_grant)?;
+        match record.phase {
+            RunPhase::Prepared | RunPhase::AbortedBeforeNative => {
+                if !original_matches
+                    || observed != original
+                    || written != slot.token_payload
+                    || record.persisted_slot.is_some()
+                    || record.observed_token.is_some()
+                {
+                    return Err(CoreError::RecoveryRequired("The original prepared AGY profile changed; preserve it for manual recovery".into()));
+                }
+                let grant = GrantUse::recover_if_present(
+                    &paths.data_dir,
+                    store.grant_profile()?,
+                    GrantProvider::Agy,
+                    original,
+                )?;
+                grant.cancel_before_dispatch()?;
+                remove_file(&marker)?;
+                return Ok(serde_json::json!({"action":"recovered","alias":alias}));
+            }
+            RunPhase::Completed => {
+                if record.persisted_slot.as_deref() != Some(slot_digest.as_str())
+                    || record.observed_token.as_deref()
+                        != Some(sha256(&encode_json(&written)?).as_str())
+                {
+                    return Err(CoreError::RecoveryRequired("The completed AGY writeback no longer matches its original profile; preserve the evidence".into()));
+                }
+                let grant = GrantUse::recover_if_present(
+                    &paths.data_dir,
+                    store.grant_profile()?,
+                    GrantProvider::Agy,
+                    original,
+                )?;
+                grant.finish(Some(observed), true)?;
+                remove_file(&marker)?;
+                return Ok(serde_json::json!({"action":"recovered","alias":alias}));
+            }
+            RunPhase::DispatchPending => {
+                if record.persisted_slot.is_some() || record.observed_token.is_some() {
+                    return Err(CoreError::RecoveryRequired("The pending AGY run record is inconsistent; preserve it for manual recovery".into()));
+                }
+                Some(GrantUse::recover(
+                    &paths.data_dir,
+                    store.grant_profile()?,
+                    GrantProvider::Agy,
+                    original,
+                )?)
+            }
+        }
+    } else if managed_grant && original_matches {
+        Some(GrantUse::recover(
+            &paths.data_dir,
+            store.grant_profile()?,
+            GrantProvider::Agy,
+            Fingerprint::from_saved_hash(&slot.refresh_hash)?,
+        )?)
+    } else {
+        None
+    };
+    let original_grant = phased
+        .as_ref()
+        .map(|r| Fingerprint::from_saved_hash(&r.original_grant))
+        .transpose()?
+        .or_else(|| {
+            original_matches
+                .then(|| Fingerprint::from_saved_hash(&slot.refresh_hash).ok())
+                .flatten()
+        });
+    let pending_retained = vault.requires_pending_verification(slot)
+        && vault.pending_refresh.get(&slot.refresh_hash) == Some(&written);
+    if written != slot.token_payload && !pending_retained && !original_matches {
         return Err(CoreError::RecoveryRequired(
             "AGY slot changed. Preserve the isolated home for manual recovery".into(),
         ));
     }
+    if pending_retained {
+        remove_file(&marker)?;
+        return Err(pending_run_verification());
+    }
     let plan = RunPlan {
+        grant: None,
         slot: slot.clone(),
         dir,
         _home_lock: home_lock,
+        #[cfg(unix)]
+        layout,
     };
     drop(lock);
-    finish_run(&store, &plan)?;
+    let (pending, observed, _, _) = finish_run_with_observation(&store, &plan)?;
     remove_file(&marker)?;
+    drop(recovery_grant); // A stopped writer is not a positive provider receipt.
+    if pending {
+        return Err(pending_run_verification());
+    }
+    if managed_grant && original_grant.is_none_or(|original| observed == original) {
+        return Err(CoreError::RecoveryRequired("Recovered the original AGY isolated home, but the previous authorization use is still unconfirmed. Sign in again directly to the intended AGY account; do not retry a copied old grant.".into()));
+    }
     Ok(serde_json::json!({"action":"recovered", "alias":alias}))
 }
 
@@ -2442,7 +4751,14 @@ pub fn run_with_timeout(
     seconds: u64,
 ) -> Result<RunResult, CoreError> {
     check_timeout(seconds)?;
-    run_configured(paths, target, no_job_bind, args, Some(seconds))
+    run_configured(
+        paths,
+        target,
+        no_job_bind,
+        args,
+        Some(seconds),
+        read_active_token,
+    )
 }
 
 fn run_configured(
@@ -2451,6 +4767,7 @@ fn run_configured(
     no_job_bind: bool,
     args: &[OsString],
     seconds: Option<u64>,
+    active_reader: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
 ) -> Result<RunResult, CoreError> {
     let (program, rest) = args
         .split_first()
@@ -2460,26 +4777,105 @@ fn run_configured(
             "acct run agy manages --gemini_dir. Remove it from the child arguments".into(),
         ));
     }
-    let store = AgyStore::new(paths);
-    let plan = prepare_run(paths, &store, target)?;
-    let mut command = crate::process::command_for(program);
     let native = is_agy_program(program.as_os_str());
+    #[cfg(all(unix, not(test)))]
+    let (layout, binary) = {
+        let binary = if native {
+            let candidate = Path::new(program);
+            if candidate.components().count() > 1 {
+                super::quota::resolve_binary(Some(candidate))?
+            } else {
+                super::quota::resolve_binary(None)?
+            }
+        } else {
+            super::quota::resolve_binary(None)?
+        };
+        let version = super::quota::detected_version(&binary, 3)?;
+        (
+            unix_layout::choose_layout(&paths.gemini_dir(), &version)?,
+            binary,
+        )
+    };
+    #[cfg(all(unix, test))]
+    let layout = unix_layout::choose_layout(&paths.gemini_dir(), "1.5.27")?;
+    let store = AgyStore::new(paths);
+    let mut plan = prepare_run_with_active(
+        paths,
+        &store,
+        target,
+        active_reader,
+        #[cfg(unix)]
+        layout,
+    )?;
+    #[cfg(all(unix, not(test)))]
+    let mut command = if native {
+        crate::process::command_for(binary.as_os_str())
+    } else {
+        crate::process::command_for(program)
+    };
+    #[cfg(any(windows, test))]
+    let mut command = crate::process::command_for(program);
     if native {
-        // `agy.exe` rejects `--gemini_dir` after the subcommand, so it goes first.
+        // Use the exact managed OAuth home. Unified provider scope markers
+        // must be private to this child, not written into the user's config.
         command.arg(gemini_flag(&plan.dir));
+        #[cfg(unix)]
+        if plan.layout == UnixLayout::Unified {
+            isolated_unix_env(&mut command, &plan.dir);
+        }
         #[cfg(windows)]
-        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        command.env(super::windows::FILE_MODE_ENV, "1");
+        clear_alternative_auth(&mut command);
     }
     command.args(rest);
     command.stdin(Stdio::inherit());
     let marker = plan.dir.join(RUN_PENDING);
-    atomic_write(&marker, sha256(&encode_json(&plan.slot)?).as_bytes())?;
-    let child = watchdog::run(
+    let mut grant = plan
+        .grant
+        .take()
+        .ok_or_else(|| CoreError::blocked("Missing AGY managed grant lease"))?;
+    let mut record = GrantRunMarker::new(&plan)?;
+    record.save(&marker)?;
+    grant.begin()?;
+    record.phase = RunPhase::DispatchPending;
+    record.save(&marker)?;
+    let child = match watchdog::run(
         &mut command,
         no_job_bind,
         seconds.map(Duration::from_secs),
         native.then_some(&plan.dir),
-    );
+    ) {
+        Err(watchdog::RunFailure::BeforeSpawn(error)) => {
+            let cleanup = (|| {
+                // The durable abort must precede clearing the exact old grant.
+                // A crash can then be recovered without treating DispatchPending
+                // as proof of no native call.
+                record.phase = RunPhase::AbortedBeforeNative;
+                record.save(&marker)?;
+                let _presence = lock_present_conversations(&plan.dir)?;
+                let _lock = lock_run_writeback(&store)?;
+                #[cfg(unix)]
+                let actual = unix_layout::read_isolated(&plan.dir, Some(plan.layout))?;
+                #[cfg(windows)]
+                let actual = read_isolated_token(&plan.dir)?;
+                if actual.as_ref() != Some(&plan.slot.token_payload)
+                    || store.load()?.slot(&plan.slot.credential_id) != Some(&plan.slot)
+                {
+                    return Err(CoreError::RecoveryRequired("The original AGY profile changed before launch; preserve it for local review".into()));
+                }
+                grant.cancel_before_dispatch()?;
+                remove_file(&marker)
+            })();
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(problem) => Err(CoreError::RecoveryRequired(format!(
+                    "AGY did not launch. {error}. Could not finish clearing the original no-dispatch record: {problem}. Inspect the original isolated home."
+                ))),
+            };
+        }
+        Err(watchdog::RunFailure::MayHaveStarted(error)) => Err(error),
+        Ok(result) => Ok(result),
+    };
     if let Err(error @ CoreError::RecoveryRequired(_)) = child {
         return Err(error);
     }
@@ -2488,10 +4884,40 @@ fn run_configured(
     let _presence = lock_present_conversations(&plan.dir).map_err(|_| CoreError::RecoveryRequired(
         "Cannot confirm AGY stopped writing. Stop all writers, then use acct jobs recover-agy --confirmed-stopped <slot>".into()
     ))?;
-    let token_persistence_error = finish_run(&store, &plan)
-        .and_then(|_| remove_file(&marker))
+    let stopped = child.is_ok();
+    // A timeout, cancellation or non-successful child exit is not proof the
+    // original grant's use completed. Positive stop plus a durable rotated
+    // token still permits the new grant independently; the old stays fenced.
+    let verified_completion = child
+        .as_ref()
+        .is_ok_and(|outcome| outcome.exit_code == 0 && outcome.natural_completion);
+    let original = Fingerprint::from_saved_hash(&plan.slot.refresh_hash)?;
+    let token_persistence_error = finish_run_with_observation(&store, &plan)
+        .and_then(|(pending, observed, token_digest, slot_digest)| {
+            if verified_completion && !pending {
+                record.phase = RunPhase::Completed;
+                record.persisted_slot = Some(slot_digest);
+                record.observed_token = Some(token_digest);
+                record.save(&marker)?;
+            }
+            grant.finish(Some(observed), verified_completion && !pending)?;
+            // The durable Completed phase makes a crash after clearing the
+            // grant but before deleting this marker safely recoverable.
+            if stopped && (verified_completion || observed != original) {
+                remove_file(&marker)?;
+            }
+            if pending {
+                return Err(pending_run_verification());
+            }
+            if !verified_completion && observed == original {
+                return Err(CoreError::RecoveryRequired(
+                    "The AGY run did not establish completed use of its original grant. Confirm all writers stopped, then recover the original isolated slot with acct jobs recover-agy --confirmed-stopped <slot>, or sign in again directly to the intended account.".into(),
+                ));
+            }
+            Ok(())
+        })
         .err();
-    let (exit_code, ids) = child.map_err(|error| match &token_persistence_error {
+    let watchdog::RunOutcome { exit_code, ids, .. } = child.map_err(|error| match &token_persistence_error {
         Some(persistence) => CoreError::CommandFailed(format!(
             "AGY child execution or capture failed. {error}. Could not persist AGY credentials. {persistence}"
         )),
@@ -2499,18 +4925,42 @@ fn run_configured(
     })?;
     Ok(RunResult {
         exit_code,
-        binding_error: bind_run_jobs(&store, &plan, ids).err(),
+        binding_error: if token_persistence_error.is_some() && !ids.is_empty() {
+            Some(CoreError::RecoveryRequired("AGY job identity has not been confirmed. Verify the saved credential before binding new conversations".into()))
+        } else {
+            bind_run_jobs(&store, &plan, ids).err()
+        },
         token_persistence_error,
     })
 }
 
 /// Release the vault lock before spawning, but keep the home locked through writeback.
+#[cfg(test)]
 fn prepare_run(
     paths: &Paths,
     store: &AgyStore<'_>,
     target: RunTarget<'_>,
 ) -> Result<RunPlan, CoreError> {
+    prepare_run_with_active(
+        paths,
+        store,
+        target,
+        |_| Ok(None),
+        #[cfg(unix)]
+        UnixLayout::Legacy,
+    )
+}
+
+fn prepare_run_with_active(
+    paths: &Paths,
+    store: &AgyStore<'_>,
+    target: RunTarget<'_>,
+    active_reader: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
+    #[cfg(unix)] layout: UnixLayout,
+) -> Result<RunPlan, CoreError> {
     let _lock = store.lock_clear()?;
+    #[cfg(unix)]
+    unix_layout::Sources::read(&paths.gemini_dir())?.require_layout(layout)?;
     let vault = store.load()?;
     let (configured_root, root) = prepare_homes_root(paths)?;
     let _jobs_lock = headless::lock_jobs(&paths.data_dir)?;
@@ -2523,7 +4973,22 @@ fn prepare_run(
             // still use the credential's own home.
             let legacy = (!is_managed_home_name(&legacy_name))
                 .then(|| resolve_run_home(&root, &legacy_name).ok())
-                .flatten()
+                .flatten();
+            #[cfg(windows)]
+            if let Some(dir) = legacy.as_ref() {
+                // A known previous Windows layout is not just an unrelated
+                // alias home. Block before making a second managed profile.
+                require_unified_isolated_profile(dir)?;
+            }
+            #[cfg(unix)]
+            if let Some(dir) = legacy.as_ref() {
+                let sources = unix_layout::Sources::read(dir)?;
+                sources.require_layout(layout)?;
+                if sources.desktop.is_some() {
+                    return Err(CoreError::blocked("A legacy AGY home has a desktop credential source; preserve it for local review"));
+                }
+            }
+            let legacy = legacy
                 .filter(|dir| legacy_slot(&vault, dir).is_ok_and(|matched| matched == Some(slot)));
             (account, slot, legacy)
         }
@@ -2535,10 +5000,23 @@ fn prepare_run(
             (bound.account, bound.slot, bound.legacy)
         }
     };
+    if !slot.token_payload.region_is_consistent() {
+        return Err(CoreError::AgyIdentityMismatch);
+    }
+    if vault.requires_pending_verification(slot) {
+        return Err(CoreError::blocked("This AGY slot has a pending unverified refresh. Verify the saved account before running an isolated child"));
+    }
+    let live = active_reader(paths)?;
+    if GrantGuard::new(&vault, live.as_deref())?.contains(&vault, &slot.credential_id) {
+        return Err(shared_slot_error());
+    }
     let home_lock = lock_run_home(&root, &slot.credential_id)?;
+    let grant = store.acquire_grant(&slot.token_payload)?;
     let name = managed_home_name(&slot.credential_id);
     let dir = resolve_run_home(&root, &name)?;
     if let Some(legacy) = legacy {
+        #[cfg(unix)]
+        unix_layout::Sources::read(&legacy)?.require_layout(layout)?;
         let mut changed = false;
         for binding in jobs.values_mut().filter(|binding| {
             binding.provider == AccountProvider::Agy
@@ -2582,13 +5060,28 @@ fn prepare_run(
     create_private_dir(&dir)?;
     let dir = resolve_run_home(&root, &name)?;
     require_run_finished(&dir)?;
+    #[cfg(unix)]
+    {
+        let sources = unix_layout::Sources::read(&dir)?;
+        sources.require_layout(layout)?;
+        if sources.desktop.is_some() {
+            return Err(CoreError::blocked("An isolated AGY CLI home also contains a desktop credential; preserve it for local review"));
+        }
+        if unix_layout::read_isolated(&dir, Some(layout))?.as_ref() != Some(&slot.token_payload) {
+            unix_layout::write_isolated(&dir, layout, &slot.token_payload)?;
+        }
+    }
+    #[cfg(windows)]
     if read_isolated_token(&dir)?.as_ref() != Some(&slot.token_payload) {
         write_isolated_token(&dir, &slot.token_payload)?;
     }
     Ok(RunPlan {
+        grant: Some(grant),
         slot: slot.clone(),
         dir,
         _home_lock: home_lock,
+        #[cfg(unix)]
+        layout,
     })
 }
 
@@ -2779,13 +5272,30 @@ fn lock_run_writeback(store: &AgyStore<'_>) -> Result<OperationLock, CoreError> 
 }
 
 /// Persist any token the child rotated into its isolated home.
-fn finish_run(store: &AgyStore<'_>, plan: &RunPlan) -> Result<(), CoreError> {
-    let Some(written) = read_isolated_token(&plan.dir)? else {
-        return Ok(());
+fn pending_run_verification() -> CoreError {
+    CoreError::RecoveryRequired("The child rotated its AGY authorization, but its identity or billing route was not confirmed. The pending credential is preserved separately; verify the saved account before running again".into())
+}
+
+#[cfg(test)]
+fn finish_run(store: &AgyStore<'_>, plan: &RunPlan) -> Result<bool, CoreError> {
+    finish_run_with_observation(store, plan).map(|(pending, _, _, _)| pending)
+}
+
+fn finish_run_with_observation(
+    store: &AgyStore<'_>,
+    plan: &RunPlan,
+) -> Result<(bool, Fingerprint, String, String), CoreError> {
+    #[cfg(unix)]
+    let written = unix_layout::read_isolated(&plan.dir, Some(plan.layout))?;
+    #[cfg(windows)]
+    let written = read_isolated_token(&plan.dir)?;
+    let Some(written) = written else {
+        return Err(CoreError::RecoveryRequired(
+            "The AGY child credential was removed; preserve the home for local recovery".into(),
+        ));
     };
-    if written == plan.slot.token_payload {
-        return Ok(());
-    }
+    let observed = Fingerprint::from_refresh(&written.token.refresh_token)?;
+    let token_digest = sha256(&encode_json(&written)?);
     let result = (|| {
         let _lock = lock_run_writeback(store)?;
         let mut vault = store.load()?;
@@ -2795,31 +5305,24 @@ fn finish_run(store: &AgyStore<'_>, plan: &RunPlan) -> Result<(), CoreError> {
                 "The AGY vault slot changed while the child was running",
             ));
         }
-        let token = &plan.slot.token_payload;
-        let written_sub = written.id_token.as_deref().and_then(extract_jwt_sub);
-        let identity_matches = match (verified_sub(&plan.slot.account_sub), written_sub) {
-            (Some(expected), Some(actual)) => expected == actual,
-            _ => {
-                token.id_token_email.is_empty()
-                    || written.id_token_email.is_empty()
-                    || same_name(&token.id_token_email, &written.id_token_email)
-            }
+        let pending = if written == plan.slot.token_payload && written.region_is_consistent() {
+            false
+        } else {
+            let pending =
+                vault.record_isolated_token(id, &plan.slot.token_payload, written.clone())?;
+            store.save(&vault)?;
+            pending
         };
-        let refresh = refresh_hash(&written);
-        if !identity_matches
-            || written.conflicts_with(token)
-            || refresh != plan.slot.refresh_hash
-                && vault
-                    .credentials
-                    .iter()
-                    .any(|slot| slot.credential_id != *id && slot.refresh_hash == refresh)
-        {
-            return Err(CoreError::AgyIdentityMismatch);
+        let slot_digest = sha256(&encode_json(
+            vault.slot(id).ok_or_else(job_identity_mismatch)?,
+        )?);
+        let actual = store.load()?;
+        if actual.slot(id) != vault.slot(id) {
+            return Err(CoreError::RecoveryRequired(
+                "AGY vault writeback could not be read back exactly".into(),
+            ));
         }
-        let mut persisted = written.clone();
-        merge_token_metadata(&mut persisted, token);
-        vault.record_isolated_token(id, token, persisted)?;
-        store.save(&vault)
+        Ok((pending, observed, token_digest, slot_digest))
     })();
     result.map_err(|error| preserve_run_rotation(store, plan, written, error))
 }
@@ -2846,7 +5349,13 @@ fn preserve_run_rotation(
         )),
         Err(snapshot_error) => CoreError::RecoveryRequired(format!(
             "{error}. Could not save a recovery snapshot: {snapshot_error}. The child's token is in {}",
-            plan.dir.join(TOKEN_PATH).display()
+            {
+                #[cfg(unix)]
+                let path=plan.layout.cli();
+                #[cfg(windows)]
+                let path=TOKEN_PATH;
+                plan.dir.join(path).display().to_string()
+            }
         )),
     }
 }

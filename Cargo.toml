@@ -6,12 +6,13 @@ members = [
     "crates/acct-path-guard",
     "crates/acct-cli",
     "crates/acct-transport",
+    "crates/acct-peer",
 ]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }

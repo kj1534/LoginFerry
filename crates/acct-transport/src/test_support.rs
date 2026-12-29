@@ -19,6 +19,7 @@ pub struct MockTransport {
     calls: Mutex<Vec<(NodeTarget, ExecRequest)>>,
     scripts: Mutex<Vec<(NodeTarget, String)>>,
     stdin_scripts: Mutex<Vec<(NodeTarget, String, Vec<u8>)>>,
+    peer_staged_calls: Mutex<usize>,
 }
 
 impl MockTransport {
@@ -35,6 +36,7 @@ impl MockTransport {
             calls: Mutex::new(Vec::new()),
             scripts: Mutex::new(Vec::new()),
             stdin_scripts: Mutex::new(Vec::new()),
+            peer_staged_calls: Mutex::new(0),
         }
     }
 
@@ -93,6 +95,13 @@ impl MockTransport {
             .clone()
     }
 
+    pub fn peer_staged_calls(&self) -> usize {
+        *self
+            .peer_staged_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Scripts that were fed stdin, with the exact bytes they received.
     pub fn stdin_scripts(&self) -> Vec<(NodeTarget, String, Vec<u8>)> {
         self.stdin_scripts
@@ -129,6 +138,34 @@ impl Transport for MockTransport {
             Some(handler) => handler(target, script),
             None => Err(TransportError::UnsupportedTarget),
         }
+    }
+
+    fn exec_peer_scope_probe(
+        &self,
+        target: &NodeTarget,
+        script: &str,
+        timeout_secs: u64,
+    ) -> Result<crate::peer_bootstrap::SshScopeReply, TransportError> {
+        Ok(crate::peer_bootstrap::SshScopeReply {
+            output: self.exec_script(target, script, timeout_secs)?,
+            host_keys: vec![
+                "ssh-ed25519 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            ],
+        })
+    }
+
+    fn exec_peer_with_stdin(
+        &self,
+        target: &NodeTarget,
+        command: &crate::peer_bootstrap::PeerStdinCommand,
+        stdin: &[u8],
+        timeout_secs: u64,
+    ) -> Result<ExecOutput, TransportError> {
+        *self
+            .peer_staged_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) += 1;
+        self.exec_script_with_stdin(target, command.script(), stdin, timeout_secs)
     }
 
     fn exec_script_with_stdin(

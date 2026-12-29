@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the current desktop and CLI version from the default branch
+        description: Build, sign and create a verified release draft from the default branch
         type: boolean
         default: false
 
@@ -41,12 +41,26 @@ jobs:
             exit 1
           fi
           cargo fmt --all -- --check
-          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+          cargo fmt --manifest-path apps/desktop-native/Cargo.toml -- --check
           node --test scripts/cospan/agy-bin.test.mjs scripts/release/sign-updates.test.mjs scripts/release/collect-licenses.test.mjs
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  validate-windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run strict Windows workspace checks
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
 
   linux-cli:
     # Keep the statically linked musl revision aligned with the shipped notices.
@@ -104,7 +118,7 @@ jobs:
           retention-days: 5
 
   desktop:
-    needs: [validate, linux-cli]
+    needs: [validate, validate-windows, linux-cli]
     runs-on: windows-2025
     timeout-minutes: 75
     outputs:
@@ -124,26 +138,20 @@ jobs:
       - id: version
         shell: pwsh
         run: |
-          $config = Get-Content -Raw apps/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json
+          $config = Get-Content -Raw apps/desktop-native/installer/tauri.conf.json | ConvertFrom-Json
           $version = $config.version
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A stable release version is required' }
-          if ((Get-Content -Raw apps/desktop/package.json | ConvertFrom-Json).version -ne $version) { throw 'Version mismatch' }
+          if ([regex]::Match((Get-Content -Raw apps/desktop-native/Cargo.toml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value -ne $version) { throw 'Version mismatch' }
           if (-not (Test-Path "docs/release-$version.md")) { throw 'The versioned release notes are missing' }
           "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Install frontend dependencies
-        run: npm --prefix apps/desktop ci
-      - name: Run desktop and rendering tests
+      - name: Install pinned packaging and signing tools
+        run: npm --prefix scripts/release ci
+      - name: Run native desktop and rendering tests
         shell: pwsh
         run: |
-          if (-not (Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe') -and
-              -not (Test-Path 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')) {
-              throw 'A browser is required for the desktop tests.'
-          }
-          npm --prefix apps/desktop test
+          cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --lib
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
       - name: Build test installers without an updater
         if: "!inputs.publish"
         shell: pwsh
@@ -196,7 +204,7 @@ jobs:
         with:
           name: signed-release
           path: assets
-      - name: Verify release files and publish a new tag via a draft
+      - name: Verify release files and create a signed draft for final inspection
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -212,11 +220,20 @@ jobs:
           test "$(find . -name '*.sig' | wc -l)" = 2
           test "$(find . -name '*.tar.gz' | wc -l)" = 2
           tag="v$VERSION"
+          # A pre-existing bare tag must not bind this draft to an older build.
+          # ls-remote exit 2 means the exact reference is absent; network or
+          # other errors are release blockers, not evidence of absence.
+          tag_check=0
+          git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$tag" >/dev/null || tag_check=$?
+          if [ "$tag_check" -ne 2 ]; then
+            echo "Cannot prove release tag $tag is absent (status $tag_check); no draft created." >&2
+            exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists. Its files have not been changed." >&2
             exit 1
           fi
           gh release create "$tag" ./* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --draft --title "LoginFerry（号渡） $tag" \
+            --draft --title "LoginFerry $tag" \
             --notes "安装与升级请参阅 [$tag 发布说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/release-$VERSION.md)。"
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "Verified signed draft $tag created. Promote only after checking the final asset set and upgrade acceptance."

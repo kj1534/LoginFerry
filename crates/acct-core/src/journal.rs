@@ -142,7 +142,7 @@ impl<'a> Journal<'a> {
     }
 
     /// The most recent switch on this device only, never a user-chosen backup.
-    pub(crate) fn recent_switch(&self) -> Result<Record, CoreError> {
+    fn latest_switch_path(&self) -> Result<PathBuf, CoreError> {
         let dir = self.path.with_file_name("backups");
         reject_reparse_or_symlink(&dir)?;
         let missing =
@@ -161,6 +161,18 @@ impl<'a> Journal<'a> {
         }
         let path = latest.ok_or_else(missing)?;
         reject_reparse_or_symlink(&path)?;
+        Ok(path)
+    }
+    /// Long-lived resumes bind the original journal object, not a wall-clock
+    /// freshness deadline, when observing the settled native result.
+    pub(crate) fn switch_generation(&self) -> Result<[u8; 32], CoreError> {
+        crate::native_lock::marker_version(&self.latest_switch_path()?)?
+            .ok_or_else(|| CoreError::blocked("The original switch record is unavailable"))
+    }
+    pub(crate) fn recent_switch(&self) -> Result<Record, CoreError> {
+        let missing =
+            || CoreError::blocked("Switch the desktop account immediately before resuming");
+        let path = self.latest_switch_path()?;
         if fs::metadata(&path)?
             .modified()?
             .elapsed()
@@ -181,6 +193,7 @@ impl<'a> Journal<'a> {
         home: &Path,
         vault_path: &Path,
         rollback: bool,
+        before_write: impl FnOnce() -> Result<(), CoreError>,
     ) -> Result<bool, CoreError> {
         let recover = || {
             let Some(raw) = read_bytes(&self.path, true)? else {
@@ -220,6 +233,15 @@ impl<'a> Journal<'a> {
                 ));
             }
             if rollback || now != record.new {
+                // Historical journals may predate native-resource ownership.
+                // Establish it only after verifying the record's home, backend,
+                // and every live target, and before the first rollback write.
+                if ROLLBACK
+                    .into_iter()
+                    .any(|target| now.get(target) != record.old.get(target))
+                {
+                    before_write()?;
+                }
                 for target in ROLLBACK {
                     if now.get(target) != record.old.get(target) {
                         files.write(target, record.old.get(target), now.get(target))?;

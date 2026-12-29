@@ -357,7 +357,7 @@ fn probe_error(error: &TransportError) -> String {
 
 pub(crate) fn ssh_connection_failed(error: &TransportError) -> bool {
     matches!(
-        error,
+        error.root_cause(),
         TransportError::CommandFailed {
             exit_code: Some(255),
             ..

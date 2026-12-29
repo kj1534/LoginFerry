@@ -1,5 +1,6 @@
 //! Explicit foreground service, reachable only on the same loopback port.
 //! One pairing per process. The browser keeps the capability in memory.
+mod host_overview;
 mod http;
 mod operations;
 
@@ -65,6 +66,7 @@ fn limited() -> Response {
 }
 
 struct Session {
+    host_overview: bool,
     key: hmac::Key,
     pairing: Option<hmac::Tag>,
     capability: Option<hmac::Tag>,
@@ -76,7 +78,7 @@ struct Session {
 }
 
 impl Session {
-    fn new() -> io::Result<(Self, String)> {
+    fn new(host_overview: bool) -> io::Result<(Self, String)> {
         let code: String = random::<16>()?
             .iter()
             .map(|byte| ALPHABET[(byte & 31) as usize] as char)
@@ -86,6 +88,7 @@ impl Session {
         let now = Instant::now();
         Ok((
             Self {
+                host_overview,
                 key,
                 pairing,
                 capability: None,
@@ -139,7 +142,8 @@ impl Session {
             self.pairing = None;
             self.denied = 0;
             self.deadline = now + SESSION_TTL;
-            return Ok(json!({"session":token,"seconds":SESSION_TTL.as_secs()}));
+            return Ok(json!({"session":token,"seconds":SESSION_TTL.as_secs(),
+                "host_overview":self.host_overview}));
         }
         if !self.valid(self.capability.as_ref(), &request.token) {
             return Err(Response::error("401 Unauthorized", "expired"));
@@ -149,6 +153,13 @@ impl Session {
             self.capability = None;
             self.deadline = now;
             return Ok(json!({}));
+        }
+        if request.route == "/api/host-overview" {
+            if !self.host_overview {
+                return Err(Response::error("404 Not Found", "not_found"));
+            }
+            let _: Empty = decode(&request.body)?;
+            return host_overview::read(paths);
         }
         self.operations.handle(paths, request)
     }
@@ -221,7 +232,12 @@ impl Server {
     }
 }
 
-pub(super) fn run(paths: Paths, port: u16, json: bool) -> Result<(), CoreError> {
+pub(super) fn run(
+    paths: Paths,
+    port: u16,
+    json: bool,
+    host_overview: bool,
+) -> Result<(), CoreError> {
     if json || !io::stderr().is_terminal() {
         return Err(CoreError::InvalidArgs(
             "Run acct web in a private interactive terminal without --json".into(),
@@ -229,8 +245,8 @@ pub(super) fn run(paths: Paths, port: u16, json: bool) -> Result<(), CoreError> 
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let host = listener.local_addr()?.to_string();
-    let (session, code) = Session::new()?;
-    eprintln!("LoginFerry（号渡）   http://{host}\nPair within 2 minutes   {}-{}-{}-{}\nOne 15-minute session. Ctrl+C stops the server.",&code[..4],&code[4..8],&code[8..12],&code[12..]);
+    let (session, code) = Session::new(host_overview)?;
+    eprintln!("LoginFerry   http://{host}\nPair within 2 minutes   {}-{}-{}-{}\nOne 15-minute session. Ctrl+C stops the server.",&code[..4],&code[4..8],&code[8..12],&code[12..]);
     drop(code);
     Server {
         host,
@@ -238,7 +254,7 @@ pub(super) fn run(paths: Paths, port: u16, json: bool) -> Result<(), CoreError> 
         state: Mutex::new(session),
     }
     .serve(listener)?;
-    eprintln!("LoginFerry（号渡） session closed.");
+    eprintln!("LoginFerry session closed.");
     Ok(())
 }
 

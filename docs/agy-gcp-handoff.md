@@ -1,35 +1,26 @@
-# AGY 项目计费凭据兼容性排查交接
+# AGY 订阅与项目计费验收口径
 
-2026-12-12 · Windows · 历史排查记录
+本页适用于 LoginFerry 0.4.0 候选版。真实项目授权与跨设备切换仍需单独验收；保存的项目元数据不代表原厂授权已经成功，也不代表已发生或未发生项目计费。
 
-> 2026-12-15 更新。原四组问题及当前验证边界见[实施台账](implementation-ledger.md)。本页保留当时的现象和待办，便于区分早期复现与当前版本。
+## 识别原生授权
 
-## 已复现
+- 区分消费订阅与 Google Cloud 项目，核对原生授权主体、计费路线、项目 ID 和有效区域。消费订阅不得带有残留项目或区域证据；无法确认时先原生重新授权，不自动重写凭据。
+- 同一 Google 账号可以有不同计费授权槽。使用明确别名区分，不从邮箱、文件名、项目名称或版本号推断授权有效。
+- 版本与文件布局是两项证据。Linux/WSL 的 AGY 1.6.4 可见旧版与统一文件名，只有原生版本及单一可核实 CLI 文件共同满足条件时才选定布局。两套来源冲突、真实桌面来源不明或无法核对时保留现有文件。符合严格同用户、同实体条件的 Hub 相对链接只用于状态、名单核对，不支持 Hub 切号。
+- Windows 明确区分纯文件模式和 Windows Credential Manager 模式。凭据管理器不可访问不等于授权不存在；需要目标用户的交互式会话时应先完成原生核对。
 
-AGY CLI 1.5.18 通过 Google Cloud 登录并选择 Pay As You Go 后，凭据包含以下字段（项目 ID 已替换，仅列出相关元数据）。
+## 新增、重新授权和切换
 
-```json
-{"auth_method":"gcp","project_id":"example-project","region":"global"}
-```
+添加项目账号时在隔离的原生登录入口选择目标 Google Cloud 项目，按需指定区域和计费方案。原厂登录不一定提供选择入口，单一计划可能直接完成其他路线的授权；遇到这种情况，取消本次添加或在原生客户端重新核对，不自动把订阅凭据保存为项目账号。
 
-1. 用新版切号器在独立数据目录执行 `accounts import agy`、`accounts verify agy` 和 `switch agy`，均成功。AGY App 2.40.0 显示 Agent Platform、正确项目和 global。CLI 1.5.29 和桌面端均能推理。
-2. 在主库执行 `accounts save agy` 后，`accounts list agy --json` 显示活跃账号为 `gcp`，项目 ID 正确，`location` 缺失。原始凭据仍保留 `region`。
-3. 同一凭据运行原生 `agy usage --json` 返回 `no quota summary is available for this account`。需补测 `acct quota agy` 对该错误的处理。
+重新授权已有账号时，原凭据槽、账号身份和计费路径必须仍匹配。本次新增或重新授权结束后，核对保存结果，再明确选择是否切换现有共用登录。需在服务停止写入后处理的变更，必须按本机预检和恢复流程执行。
 
-## 同邮箱的订阅与 GCP 凭据
+现代 Linux 共享 CLI 切换将生效凭据和 `settings.json` 的 `gcp.project`、`gcp.location` 纳入同一恢复事务。切入项目时使用授权中已核实的项目和区域，切回消费订阅时只清除这两个字段。无关设置保持不变。写入或恢复证据不足时保留事务；旧版无法识别新事务，不可用旧版回滚。
 
-同一邮箱下已有双别名往返切换成功的案例。两次实测使用了不同的账号和录入方式，仍需确认哪些条件决定账号归并。下表用 A、B 代替真实账号，别名也已替换。
+## 验收与未支持场景
 
-| 案例 | 操作 | 结果 |
-| --- | --- | --- |
-| A | 同邮箱另取别名登录，随后用 `accounts save agy` 保存当前 GCP 登录 | 另取别名登录时更新了账号级别名。保存后列表只显示一条 GCP 记录，原订阅凭据是否仍可选待查。 |
-| B | 已有 Consumer 别名 `personal`，用 `accounts import agy` 导入隔离登录生成的 GCP 凭据 | 复用 `personal` 返回 `AGY account alias is already in use`。改用 `personal-gcp` 后，列表同时显示同邮箱的两条记录。 |
+在隔离环境使用合成授权先验证两种布局、同邮箱不同计费槽、拒绝错误项目与区域、切换后读回及失败恢复，再按确认的真实项目进行独立原生登录。项目账号不使用消费额度摘要，因此不能根据消费额度结果判断项目授权有效。
 
-案例 B 依次执行 `acct switch agy personal-gcp` → `acct switch agy personal` → `acct switch agy personal-gcp`。每次用 `agy login --status` 核对，依次显示目标 Google Cloud 项目、Google OAuth、原目标项目，全程无需重新授权。
+Remote Control、CLI Hub 及其他原生常驻服务是否支持指定计费路线，由原厂版本和实际运行状态决定。LoginFerry 不保证切换后服务仍能使用该路线，也不自动启停 Hub；无法确认写入者已停止、授权有效或服务兼容性时保持阻断。
 
-## 修复与验收
-
-- [凭据解析](../crates/acct-core/src/agy/slots.rs) 目前只将 `business` 识别为项目计费。兼容 `gcp`，区域优先读取 `location`，缺失时读取 `region`。覆盖已有库与新导入凭据，保留原生字段和扩展字段，验证保存、重启、切换后仍能读回项目与区域。
-- [查额](../crates/acct-core/src/agy/quota.rs) 和 [桌面登录状态](../crates/acct-core/src/agy/mod.rs) 需统一项目计费判断。覆盖两种字段组合，确保缺少消费级配额摘要时显示项目计费，仍能识别授权失效与账号验证要求。检查 `agy.onboarding.lastLoginIsGcpTos`、桌面展示和 [CLI 契约](cli-contract.md)。
-- 在 [账号归并逻辑](../crates/acct-core/src/agy/slots.rs) 中沿 `token_sub`、`check_alias`、`ensure_account` 核对两次实测。分别查清同邮箱两份凭据的 `sub` 是否一致、是否使用临时身份，以及登录、保存、导入各自如何选择账号和凭据槽。区分账号改名、列表聚合和凭据被替换。
-- 在 [凭据槽测试](../crates/acct-core/src/agy/slots/tests.rs) 中固定同一组凭据，分别走登录、保存和导入路径。覆盖同邮箱同 `sub`、不同 `sub` 和缺失 `sub`，核对别名冲突后的原记录、重载后的可选凭据及往返切换后的认证方式和项目 ID。根据复现结果决定是否需要新增多凭据选择功能。
+详细操作见[原生桌面说明](../apps/desktop-native/DESIGN.md)、[CLI 维护与凭据布局](maintenance.md)及[验证范围](implementation-ledger.md)。

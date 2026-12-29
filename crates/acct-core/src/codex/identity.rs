@@ -92,9 +92,25 @@ pub fn parse_auth(raw: &[u8]) -> Result<Identity, CoreError> {
     })
 }
 
+/// Compare grants only inside the local account manager. Never expose a
+/// refresh token or its digest as a selectable or cacheable identity.
+pub(crate) fn same_refresh_grant(left: &[u8], right: &[u8]) -> Result<bool, CoreError> {
+    // The refresh grant, not the mutable account/workspace metadata, determines
+    // whether these profiles compete for the same provider authorization.
+    let left: Value = crate::vault::decode_json(left, "authentication")?;
+    let right: Value = crate::vault::decode_json(right, "authentication")?;
+    Ok(nonempty(&left["tokens"]["refresh_token"])
+        .zip(nonempty(&right["tokens"]["refresh_token"]))
+        .is_some_and(|(left, right)| left == right))
+}
+
 pub fn refreshed_at(raw: &[u8]) -> DateTime<Utc> {
+    known_refreshed_at(raw).unwrap_or(DateTime::UNIX_EPOCH)
+}
+
+pub(crate) fn known_refreshed_at(raw: &[u8]) -> Option<DateTime<Utc>> {
     crate::vault::decode_json::<Value>(raw, "authentication")
         .ok()
         .and_then(|obj| DateTime::parse_from_rfc3339(obj["last_refresh"].as_str()?).ok())
-        .map_or(DateTime::UNIX_EPOCH, |time| time.to_utc())
+        .map(|time| time.to_utc())
 }

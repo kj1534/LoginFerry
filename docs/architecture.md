@@ -1,4 +1,4 @@
-# LoginFerry（号渡）架构设计
+# LoginFerry 架构设计
 
 每台设备保管自己的登录凭据。桌面端负责选择设备和账号，设备上的 `acct` 执行查询、切换和运行。
 
@@ -39,7 +39,7 @@ flowchart TD
 
 1. **单向依赖**：`acct-core` 独立于 `acct-transport` 与桌面框架。`acct-cli` 与桌面应用在编译期共享 `acct-protocol` 数据模型，保证 JSON 契约一致。
 2. **一端一槽的凭据持有模型**：各节点及同一台机器上物理隔离的目录（如 Codex 桌面 `~/.codex` 与无头 `~/.codex-accounts/<alias>`）各自独立登录并持有独立的凭据槽，跨节点与跨目录之间不拷贝同一份 `auth.json` 或 `refresh_token`。全局多端视图与统一操作由桌面应用聚合各节点 `acct --json` 提供。
-3. **短生命周期与显式操作**：`acct` 按需启动并在执行后退出，不常驻后台。默认 AGY 登录仅按明确操作切换。项目计费行直接读取项目元数据，消费额度通过原生 `agy usage --json` 读取。
+3. **短生命周期与显式操作**：`acct` 按需启动并在执行后退出，不常驻后台。默认 AGY 登录仅按明确操作切换。项目计费行直接读取项目元数据；只有具备独立授权的非共用消费账号才使用隔离的原生 `agy usage --json`，共用登录暂不查额。
 4. **AGY 隔离运行与统一作业绑定**：`acct run agy` 为每个账号准备由凭据 ID 哈希派生的 `<data-dir>/agy-homes/slot-<hash>`（并可安全迁移校验一致的旧 `<alias>` 目录），在单槽位运行锁下写入 `refresh_token` 并以 `--gemini_dir=<dir>` 交给子进程（同时拒绝调用方重复传入 `--gemini_dir`），退出后结合 vault 变更快照校验回写轮换结果。Windows 通过 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 让原生 CLI 使用文件令牌而非 Credential Manager，因此隔离运行不触碰本机活跃凭据。Codex 与 AGY 的 `job_id -> { provider, alias, home_dir, created_at, ... }` 绑定共用同一份 `<data-dir>/jobs.json`，`acct run ... --for-job` 据此恢复并校验作业所属账号与隔离目录。
 
 ## 2. Cargo Workspace 结构
@@ -67,7 +67,7 @@ LoginFerry/
 │   │   ├── agy/
 │   │   │   ├── quota.rs        # 消费账号通过 agy usage 查额，项目计费行返回项目元数据
 │   │   │   ├── linux.rs        # systemd user daemon 管控、/proc 进程判定、SQLite WAL 只读空闲检查、linger 探测与启用、app_storage.json 同步与三阶段回滚
-│   │   │   ├── windows.rs      # Windows Credential Manager (gemini:antigravity) + 双文件与 app_storage.json 同步 + language_server 热切
+│   │   │   ├── windows.rs      # AGY 1.6.x Windows 统一凭据布局、纯文件 / Credential Manager 模式与事务恢复
 │   │   │   └── slots.rs        # 本地 1:N 凭据槽管理（保留 auth_method/project_id/location/user_tier/writer_id）、隔离 login/verify 与令牌轮换回写
 │   │   ├── app/
 │   │   │   └── diagnostics.rs  # 只读 doctor 诊断与本地会话摘要发现（Codex jobs.json / AGY 会话库）
@@ -85,7 +85,7 @@ LoginFerry/
 │       ├── redact.rs           # 跨机输出与错误文本的敏感信息脱敏
 │       └── process.rs          # 隐藏控制台的进程执行与跨平台命令行转义
 ├── apps/
-│   └── desktop/                # Windows 桌面应用（Tauri 2 + React 19 + TypeScript，消费 acct-transport）
+│   └── desktop-native/         # Windows 原生 CPUI Rust 桌面，消费 acct-transport
 ├── scripts/release/            # 手动多平台打包脚本（PowerShell + bash，不依赖 CI）
 └── docs/                       # 架构与契约文档
 ```
@@ -100,7 +100,7 @@ LoginFerry/
 | **Codex 桌面目录** | `%USERPROFILE%\.codex` | `~/.codex` | 仅桌面切号模式读写；保留 `config.toml` 与 `state_5.sqlite` 原样 |
 | **Codex 无头目录** | `%USERPROFILE%\.codex-accounts\<alias>` | `~/.codex-accounts/<alias>` | 与桌面端物理隔离；初始化时确保 `config.toml` 写入 `cli_auth_credentials_store = "file"` |
 | **Magpie 配置源** | `%USERPROFILE%\.pi\agent\{models,auth}.json` | `~/.pi/agent/{models,auth}.json` | 只读复用既有 Pi 网关地址与密钥，不在 `acct` 内重复存放 |
-| **AGY 隔离目录** | `<data-dir>\agy-homes\slot-<hash>` | `<data-dir>/agy-homes/slot-<hash>` | `acct run agy` 使用；以 `--gemini_dir` 指向，按需写入 `antigravity-cli/antigravity-oauth-token`（可安全迁移校验一致的旧 `<alias>` 目录） |
+| **AGY 隔离目录** | `<data-dir>\agy-homes\slot-<hash>` | `<data-dir>/agy-homes/slot-<hash>` | `acct run agy` 使用；Windows 使用 AGY 1.6.x 的统一文件名，Linux/WSL 沿用原文件名。只有已核验布局与凭据一致的旧别名目录才可迁移；Windows 旧凭据布局保留并阻断再次启动。 |
 | **AGY 临时隔离目录** | `<data-dir>\verify\<prefix>-*` | `<data-dir>/verify/<prefix>-*` | `login-` / `verify-` / `quota-` 前缀的一次性私有目录，结束即删除，令牌落库失败时保留 |
 
 ### 事务与凭据安全机制
@@ -109,9 +109,9 @@ LoginFerry/
 - **Codex 桌面切号边界**：严格沿用既有保护机制——切号前核实当前用户无运行中的 Codex 桌面进程；对 `.codex-global-state.sqlite` 校验 `PRAGMA user_version = 1` 与 `settings(scope, key, value)` 结构，以 `BEGIN IMMEDIATE` 做行级 CAS 增量更新并保留未知 scope；切号前后比对 `config.toml` 内容与修改时间；记录两阶段恢复日志，异常中断后若目标文件未被外部改写则精确回滚。
 - **AGY 切号边界**：
   - Linux/WSL：操作锁内先通过 `/proc` 与只读 SQLite WAL 检查（避免只读打开生成辅助文件）确认会话空闲；隔离刷新产生新 `refresh_token` 后先持久化再核验身份；停 `antigravity-cli-daemon.service`、原子替换令牌并同步 `app_storage.json` 登录标志（`agy.onboarding.lastLoginUsername` / `agy.onboarding.lastLoginIsGcpTos`）、按三阶段事务重启或回滚。
-  - Windows：同步更新 Credential Manager 键 `gemini:antigravity`（校验 UTF-8 长度不超过 2,560 字节并在写后回读校验）、`%USERPROFILE%\.gemini\jetski-standalone-oauth-token`、`%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` 与桌面 `app_storage.json` 标志（符号链接防护 + 事务备份回滚）；热切时重启 `language_server` 子进程并在退出后补写凭据防止旧进程回写。
-- **零常驻定时预热与唤醒规划**：`acct schedule warmup` 直接注册 Windows `schtasks`、Linux `systemd --user` timer 或用户级 `crontab` 定期触发 `acct warmup codex`，不向任务定义写入密钥；`acct jobs resume` 与 `acct wakeup plan` 结合 `jobs.json` 与限额重置窗口计算原槽位续聊或跨账号重开建议。
-- **AGY 隔离操作边界**：`acct run agy`、`accounts login agy`、`accounts verify agy` 与非活跃账号查额都在独立目录中运行原生 CLI，令牌以文件形式落盘并以 `--gemini_dir=<dir>` 指定（`agy.exe` 只接受子命令前的该参数）；Windows 同时设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，使这些路径既不读写 Credential Manager 的 `gemini:antigravity`，也不触碰 `%USERPROFILE%\.gemini`，与切号写路径严格分离。隔离目录中的令牌轮换先回写凭据库再丢弃临时目录，落库失败时保留目录并在错误信息中给出路径。
+  - Windows（AGY 1.6.x）：按当前会话的 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` 区分纯文件与 Credential Manager 模式。统一文件布局为 `antigravity-cli/antigravity-oauth-token-unified` 和 `jetski-standalone-oauth-token-unified`，Credential Manager 目标为 `gemini:antigravity-unified`。仅 Credential Manager 模式使用 2,560 字节约束；纯文件模式独立校验文件。存储不一致、当前与用户配置冲突或无法核验影响切换的残留时停止操作。使用按模式区分的事务及桌面登录状态保护；旧布局事务不能直接按新路径恢复。运行中的外部进程的凭据模式未知时，先退出相关应用再执行纯文件切换。
+- **零常驻定时预热与唤醒规划**：`acct schedule warmup` 注册 Windows `schtasks`、Linux `systemd --user` timer 或用户级 `crontab`。Windows 新任务由同版本、同目录的 GUI 子系统 `acct-scheduled.exe` 按固定参数启动受控后台 CLI；历史任务仍可识别、关闭或由用户重新配置，不自动迁移。Linux 保留现有入口。任务定义不含凭据；恢复规划结合 `jobs.json` 与已有状态。
+- **AGY 隔离操作边界**：`acct run agy`、`accounts login agy`、`accounts verify agy` 与非活跃账号查额在独立目录中运行原生 CLI，`--gemini_dir=<dir>` 必须位于 Windows AGY 子命令之前。Windows 启动隔离命令时设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，采用统一文件布局；Linux/WSL 使用原隔离布局。隔离路径不访问共用 Credential Manager 或当前用户的默认 `.gemini` 目录。轮换后的凭据先完成受控写回；无法安全回写时保留目录，交接制品排除凭据文件。
 - **脱敏输出**：日志、错误详情与 `--json` 输出统一经 `redact` 过滤令牌、JWT 与授权头。
 
 - **桌面端存储**：`desktop.lock` 在多个桌面实例之间串行化节点编辑、默认配置初始化和时间线更新。桌面端在同目录写入临时文件，同步后原子替换。操作时间线保留最近 200 条有效记录，读取时跳过损坏的行并重新脱敏。
@@ -128,12 +128,12 @@ Google `sub` 标识身份，`credential_id` 标识凭据与隔离目录，`selec
 
 ## 4. 桌面状态与查额
 
-桌面每次读取设备状态时调用一次 `acct --json status --overview`。账号与当前身份来自同一批登录记录。该路径跳过会话表、作业绑定和工具版本查询。只有明确拒绝这个新参数的旧版远端才分开读取状态和账号。体检和查额分别由用户发起。
+新桌面在读取设备状态时使用 `acct --json status --overview --provider-errors`。账号与可核实的当前身份来自同一批登录记录。若遇到已分类的 AGY 凭据读取错误且 Codex 正常，返回 Codex 名单与 AGY 专属错误，AGY 名单未取得而不是空；客户端显示部分失败并阻断 AGY 操作，允许查阅凭据体检。旧版本仅在明确拒绝新参数时采用原有严格查询。该路径跳过会话表、作业绑定、额度和工具版本查询。
 
 请求指定的 CLI 路径优先，其次是本机偏好。未设置时依次查找运行程序同目录的 CLI、PATH 和按用户安装的副本。显式路径无效时直接报错。后台调用通过隐藏进程运行，Windows 使用 `CREATE_NO_WINDOW`，远端非交互 PowerShell 使用 `CreateNoWindow`。用户明确打开的终端保留交互环境。
 
 
-`quota all` 分别收集各提供方的结果与错误。Codex 查额、预热、AGY 隔离查额和 Magpie 多网关查询每批最多并发 4 项，结果按原顺序合并。AGY 在操作锁内顺序保存查询产生的令牌变动，正在隔离运行的槽位会阻止并发验证和刷新。Magpie 网关共用一次查询的时间预算。
+`quota all` 分别收集各提供方的结果与错误。Codex、Magpie 及明确隔离的操作按原有并发预算；AGY 直接批量查额在同设备操作锁内复用版本检查，各独立凭据按顺序执行和保存查询产生的轮换。正在隔离运行或与共用登录共享同一轮换凭据的槽不能再作为独立刷新源。桌面只合并同设备、提供方、作用域下用户所选的账号，保留每行身份、时间与错误。
 
 ### Codex
 
@@ -143,15 +143,25 @@ Google `sub` 标识身份，`credential_id` 标识凭据与隔离目录，`selec
 
 ### AGY 与 Magpie
 
-AGY 的 `--direct` 只查询明确选择的账号。项目计费行返回 `project_billing`，消费额度不适用。消费账号使用 AGY 1.5.27 或后续版本的 `usage --json`。非当前账号使用临时隔离目录。Windows 注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。正常退出前先保存令牌轮换，无法安全回写时保留目录供恢复。项目计费行无需查询消费额度，凭据有效性仍由单独验证检查。
+AGY 的 `--direct` 只查询明确选择的账号。项目计费行返回 `project_billing`，消费额度不适用；凭据有效性仍由单独验证检查。Windows 适用 AGY 1.6.x 统一布局，Linux/WSL 消费账号需要支持 `usage --json` 的 AGY，并核实具体版本及原生凭据布局；未知布局不发起写入。仅独立授权的非共用账号使用临时隔离目录查额；Windows 查额前核对当前生效的存储模式及相应原生来源。在纯文件模式下只核对可识别的文件来源、当前模式和原生写入进程条件，不读取、修改、清理或迁移 Windows Credential Manager（WCM）条目。凭据管理器模式按实际可访问的原生来源核对，访问失败不是缺失。隔离进程注入纯文件模式。正常退出前验证身份并保存轮换结果，无法安全回写时保留目录供恢复。原生 `agy usage` 可能写入凭据，共用登录也不能复制后刷新，故共用消费账号返回明确的安全门禁而非启动原生 CLI。无法确认存储时同样不发起查额。
 
-Magpie 从设备配置读取网关和密钥，对归一化地址去重，再请求 `GET /v1/magpie/quotas` 和 `GET /v1/models`。可选的倍率、活动期和备注来自 `magpie-annotations.toml`，输出中分别标注实时和人工来源。
+[官方额度命令](https://antigravity.google/docs/cli/commands/usage/)说明了主动刷新与脚本输出，并未承诺查询不会触及本地授权；[官方认证说明](https://antigravity.google/docs/install/?tab=cli)明确本地多个客户端共用认证层。现阶段从已登录的原生客户端查看额度，而不是从 LoginFerry 启动第二个共享授权刷新器。
+
+Magpie 从设备配置读取网关和密钥，对归一化地址去重，再请求 `GET /v1/magpie/quotas` 和 `GET /v1/models`。桌面按选中网关过滤实际请求，旧 CLI 不支持过滤时提示升级而不扩大范围；共享网关的读数保留来源设备，不能据 URL 推断不同设备的授权相同，也不跨重启持久化未知授权身份的读数。可选的倍率、活动期和备注来自 `magpie-annotations.toml`，输出中分别标注实时和人工来源。
 
 ## 5. 服务管控与运行检查
 
 - **linger 探测**：Linux/WSL 通过 `id -un` 解析有效用户名后执行 `loginctl show-user <user> -p Linger --value`，命令不可用或输出无法解析时回退到 `/var/lib/systemd/linger/<user>` 标记文件；结果进入 `acct status` 的 `providers.agy.linger_enabled` 与 `acct service agy status` 的 `details.linger_enabled`。Windows 不探测，字段省略。`acct service agy enable-linger` 执行 `loginctl enable-linger <user>` 后重新探测，只有探测到 `true` 才报告成功。
-- **AGY 服务状态**：Linux/WSL 通过 `systemctl --user show antigravity-cli-daemon.service` 读取 `ActiveState` / `SubState` / `MainPID` / `LoadState`，结合 `/proc` 与只读 SQLite WAL 判定 `activity`（`no_active_instances` / `idle` / `busy` / `unknown`）与外部进程数；`start` / `stop` / `restart` 在操作锁内执行并等待状态收敛。Windows 只做只读汇总：`antigravity-desktop`、`language_server`、`agy` 进程分组，以及 Credential Manager、`jetski-standalone-oauth-token` 与 `antigravity-cli/antigravity-oauth-token` 三者的一致性（`credential_sync.in_sync`）。
+- **AGY 服务状态**：Linux/WSL 通过 `systemctl --user show antigravity-cli-daemon.service` 读取服务状态，结合 `/proc` 与只读 SQLite WAL 判定 `activity` 和外部进程数；服务控制在操作锁内执行并等待状态收敛。Windows 的 `service agy status` 查询进程状态和统一布局下的凭据模式、一致性与可访问性，不运行原生登录或查额，也不输出凭据值。公钥 SSH 返回 1312 表示当前会话无法访问 Credential Manager，不是未登录。当前会话和用户级配置可分别判断；已运行的外部 CLI/Desktop 模式标为未知。字段见 [CLI 契约](cli-contract.md#服务控制)。
 - **Codex 服务**：`acct service codex status` 汇总桌面进程 `details.pids`、SQLite `details.sources` 与 JSON `details.json_state.sources`（覆盖各存储中的全部 owner 候选，供 `acct switch codex --source-owner <OWNER>` 选择共享工作区来源，工作区读取失败时附 `warnings`）。`start` 校验并拉起 Codex 桌面应用启动器并确认进程存活，`stop` 复核桌面进程身份后终止并在 8 秒内复查，仍有残留时返回门禁错误。
+
+### 原生桌面状态与宿主
+
+Windows 桌面位于 `apps/desktop-native`，固定 CPUI 0.4.3，由原生控件和 CPU 渲染实现；此前的 Tauri/React 界面不再是应用运行时。普通 Rust 服务层保留 `acct-protocol` / `acct-transport` 调用边界，不直接依赖 `acct-core` 或读取提供方登录凭据。同步服务在后台线程运行；以每个设备的操作许可及全局安装排他许可管理并发，回执按完整连接、供应商、账号和已验证的身份重新核对。
+
+生产桌面数据和持久化文件仍沿用原 Windows 用户路径。原生额度历史仅保存经过确认身份的时间、数值和摘要；没有可信身份的结果不持久化。旧 WebView 本地缓存不直接读取，新应用首次可重新查额；刷新失败时保留旧读数为未确认状态，而不是可操作的新名单。
+
+`cpui-desktop` 提供托盘及单实例。固定版本附带上游 #671 Windows 管道安全回移，并在正式模式中保留旧 Tauri 单实例的同会话 mutex 兼容；未具备该机制的历史旧版、不同完整性/会话尚需实机核验，升级前必须退出旧桌面程序。隔离 `--demo` 仅使用合成节点，异名副本可用于与正式程序并行演示。
 
 ## 6. 发布打包与安装
 
@@ -159,8 +169,8 @@ Magpie 从设备配置读取网关和密钥，对归一化地址去重，再请�
 
 1. 在 x86_64 与 aarch64 Linux 分别执行 `bash scripts/release/build-release.sh --out-dir <目录>`。默认采用当前架构的 `*-unknown-linux-musl` 目标。脚本检查 ELF 无 `INTERP` 与 `NEEDED`，在本机架构上运行 `acct --version`，生成含根级 `acct` 和四份许可材料的归档、同名 `.info` 和 SHA-256 清单。`.info` 记录版本与归档摘要，供 Windows 打包核对。
 2. 在 Windows 执行 `pwsh -File scripts/release/build-release.ps1 -OutDir <目录>`。也可传 `-WslDistro` 或 `-SshLinuxHosts` 取得 Linux 归档。远端仓库默认位于 `$HOME/AccountSwitcher`，可用 `-SshRepoPath` 指定。仅构建 CLI 时使用 `-SkipDesktop`。
-3. 脚本核对工作区版本、Windows CLI 版本、桌面版本与 Linux 包摘要，动态生成 Tauri 资源表。桌面同目录包含 `acct.exe`，`licenses/` 附项目许可、第三方通知与清单以及 Windows、Linux 两套 Rust 版权原文。`offline/<版本>/` 包含 Windows ZIP、Linux 归档和只列这些归档的 `SHA256SUMS.txt`。CLI 构建缓存由 `CARGO_TARGET_DIR` 指定，桌面缓存可用 `ACCT_DESKTOP_TARGET_DIR` 单独指定。
-4. 最终输出目录的 `SHA256SUMS.txt` 覆盖归档及安装器。摘要校验用于发现文件损坏，不能代替签名。本地脚本仅传 `-Publish` 或 `--publish` 才会上传，仓库由命令参数或 `ACCT_RELEASE_REPO` 指定。正式桌面版还需两个 Linux 架构的归档、固定 HTTPS 地址和验签公钥。独立签名步骤检查构建摘要，生成签名和更新清单。发布先创建草稿，上传成功后再公开。配置见[安装与更新](install-and-update.md)。
+3. 脚本核对工作区版本、Windows CLI 和静默任务辅助程序的版本、桌面版本与 Linux 包摘要，动态生成仅供 Windows 安装器打包的资源表（沿用旧安装模板，应用本体不使用 Tauri/WebView2）。桌面同目录包含 `acct.exe`、`acct-scheduled.exe`，`licenses/` 附项目及依赖许可和清单。Windows ZIP 同时含这两个同版可执行文件；`offline/<版本>/` 包含归档及对应摘要。构建缓存可用 `CARGO_TARGET_DIR`、`ACCT_DESKTOP_TARGET_DIR` 分别设置。
+4. 最终输出目录的 `SHA256SUMS.txt` 覆盖归档及安装器。摘要校验用于发现文件损坏，不能代替签名。本地脚本仅传 `-Publish` 或 `--publish` 才会上传，仓库由命令参数或 `ACCT_RELEASE_REPO` 指定。正式桌面版还需两个 Linux 架构的归档、固定 HTTPS 地址和验签公钥。独立签名步骤检查构建摘要，生成签名和更新清单。正式发布走默认分支 CI：先建立待核验草稿，确认标签、构建来源、签名、资产及升级验收后再公开。手动脚本的发布选项会直接上传并公开，不用于候选验收。配置见[安装与更新](install-and-update.md)。
 
 ### 设备纳管与安装
 
@@ -174,12 +184,18 @@ Magpie 从设备配置读取网关和密钥，对归一化地址去重，再请�
 
 ## 7. 历史分阶段计划
 
-下表保留初始规划和当时的验收目标。当前范围与已完成的验证以[需求及验收记录](implementation-ledger.md)为准。项目未借本轮发布迁移四端或改写外部编排配置。
+下表保留初始规划和当时的验收目标。当前范围与待验收项见[验证范围与发布前检查](implementation-ledger.md)。安装或更新不会自动迁移其他设备，也不改写外部编排配置。
 
 | 阶段 | 交付范围 | 完成标志 |
 | :--- | :--- | :--- |
 | **Phase 0：工程骨架** | 初始化 Rust Cargo Workspace（`acct-protocol`、`acct-core`、`acct-cli`、`acct-transport`）与构建测试基线 | Windows 单文件 `acct.exe` 可构建运行，`cargo test` 全绿 |
 | **Phase 1：Codex 完整闭环与统一查额** | 移植 `CodexSwitcher` 核心（身份、SQLite CAS、工作区过滤、DPAPI、两阶段回滚）；实现 Codex 无头隔离、`app-server` 查额与 rollout 降级、`warmup`、`run` 与 `--for-job` 绑定；实现 AGY `agy usage --json` 查额与 Magpie 查额及标注叠加 | 覆盖原 `CodexSwitcher` 核心单测场景；四端部署 `acct` 并接入多模型编排查额与派单 |
 | **Phase 2：AGY 全量切号与 WorkBuddy 收口** | 将 Linux/WSL 事务切号与服务管控迁入 `acct-core/agy`；实现 Windows `CredWriteW` 与热切；补齐 Windows 隔离 login/verify/查额与 Linux linger 探测/启用；核实并落实 WorkBuddy 独立自动签到 | Linux/WSL 对齐历史 `test_backend` 核心用例；Windows 实机验证热切与回滚；四端退役 `aswap` 并停用 `Antigravity Tools` |
-| **Phase 3：Windows 桌面应用与跨机 Transport** | 落地 `acct-transport`（Local/SSH/WSL 调度、设备发现、GitHub Release 安装器与手动多平台打包脚本）；将 Tauri 2 + React 19 前端演进为统一桌面端（覆盖 Codex/AGY/Magpie 四端视图、引导补登、人工切号与 Chrome Profile 联动） | 桌面端可单界面管理四端状态与切号，自身零业务硬编码 |
+| **Phase 3：Windows 桌面应用与跨机 Transport** | 落地 `acct-transport`（Local/SSH/WSL 调度、设备发现、GitHub Release 安装器与手动多平台打包脚本）；原桌面端完成统一管理；原生 CPUI 桌面延续该服务边界（覆盖 Codex/AGY/Magpie 四端视图、引导补登、人工切号与 Chrome Profile 联动） | 桌面端可单界面管理四端状态与切号，自身零业务硬编码 |
 | **Phase 4：`cospan --account` 剥离与收口** | 四端以 `acct` 承接 Codex 编排连续稳定运行 7 天（或累计不少于 20 次跨号/续聊/flow 作业）无串号、无刷新冲突后，从个人 `cospan` fork 移除 `--account` 并清理 `legacy/` | `cospan` fork 瘦身并同步四端，仓库文档与测试收敛定版 |
+
+### Codex 授权独立与重置事件
+
+刷新授权相同即存在本机竞争风险，不以邮箱、别名或账号 owner 的不同替代授权比较。当前共用登录及其保存归档、登记的独立槽共同参与原生操作准入。仅直接 HTTP 与离线读数不启动原生客户端；外部未受管客户端与远端不遵守本机槽锁，各端独立登录仍是必要条件。跨端一次性诊断按随机挑战比较可核实刷新授权，不复制原始凭据，不提供跨端排他锁。
+
+受管 Codex 作业在稳定身份与目录均确认时记录绑定；历史未记录身份的作业不自动续跑。按重置事件预热保存经直接读数确认的未来 5h 窗口、随机延迟和一次性申领状态；信号不完整、迟到、额度不足或保护门禁阻断时不发送。桌面批量切号预检复用每台设备只读预检并隔离回执，不提供原子提交。

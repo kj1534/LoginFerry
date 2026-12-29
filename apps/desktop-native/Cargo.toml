@@ -1,0 +1,63 @@
+[package]
+name = "account-switcher-desktop"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "LoginFerry 原生 Rust 桌面端"
+
+[lib]
+name = "account_switcher_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "account-switcher-desktop"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+acct-path-guard = { path = "../../crates/acct-path-guard" }
+acct-protocol = { path = "../../crates/acct-protocol" }
+acct-peer = { path = "../../crates/acct-peer" }
+acct-transport = { path = "../../crates/acct-transport" }
+cpui = "=0.4.3"
+cpui-desktop = "=0.4.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+toml = "0.8"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+rfd = "0.15"
+tempfile = "3"
+zeroize = "1"
+base64 = "0.22"
+minisign-verify = "0.3"
+sha2 = "0.10"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Foundation", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+cpui-test = "=0.4.3"
+cpui-render = "=0.4.3"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# CPUI remains at the published 0.4.3; only the upstream Windows
+# single-instance security fix is backported (see vendor attribution).
+[patch.crates-io]
+cpui-desktop = { path = "vendor/cpui-desktop" }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "=0.3.7"

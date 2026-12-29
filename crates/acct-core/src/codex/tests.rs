@@ -22,6 +22,7 @@ use crate::{
     CoreError,
 };
 
+mod archive_grant;
 mod desktop;
 mod direct;
 mod execution;
@@ -54,7 +55,7 @@ pub(crate) fn auth(name: &str, generation: u8) -> Vec<u8> {
         "auth_mode": "chatgpt",
         "tokens": {
             "id_token": jwt, "access_token": format!("synthetic-access-{generation}"),
-            "refresh_token": format!("synthetic-refresh-{generation}"), "account_id": name
+            "refresh_token": format!("synthetic-refresh-{name}-{generation}"), "account_id": name
         },
         "last_refresh": format!("2026-11-{generation:02}T00:00:00Z")
     }))
@@ -93,6 +94,11 @@ struct Fixture {
     service: Service,
     a: String,
     b: String,
+}
+
+pub(crate) fn batch_desktop_fixture() -> (TempDir, Service) {
+    let fixture = Fixture::new(StateBackend::Json);
+    (fixture.tmp, fixture.service)
 }
 
 impl Fixture {

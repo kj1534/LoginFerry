@@ -33,7 +33,7 @@ def emit(frame):
 
 def fixture(args):
     if args == ["--version"]:
-        print("1.5.31")
+        print("1.6.4" if os.name == "nt" else "1.5.31")
         return
     root = Path(os.environ["FIXTURE_ROOT"]).resolve()
     assert Path.cwd().resolve() == root
@@ -43,7 +43,8 @@ def fixture(args):
     if os.name == "nt":
         assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
     app = home / "antigravity-cli"
-    token = app / "antigravity-oauth-token"
+    token = app / ("antigravity-oauth-token-unified" if os.name == "nt"
+                   else "antigravity-oauth-token")
     auth = json.loads(token.read_text())
     group = auth["auth_method"]
     refresh = auth["token"]["refresh_token"]
@@ -121,8 +122,12 @@ def sandbox(root, acct, stub, node, mode):
     cid = str(uuid.uuid4())
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "LANG") if k in os.environ}
     env.update({k: str(root) for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME")})
+    system_paths = ([str(Path(env["SystemRoot"]) / "System32"), env["SystemRoot"]]
+                    if os.name == "nt" else [os.defpath])
+    deny = root / "deny.mjs"
+    deny.write_text("throw Error('unexpected target in offline fixture');\n", encoding="utf-8")
     env.update({
-        "PATH": os.pathsep.join([str(stub.parent), str(node.parent), os.defpath]),
+        "PATH": os.pathsep.join([str(stub.parent), str(node.parent), *system_paths]),
         "AGY_BIN": str(Path(__file__).resolve().with_name("agy-bin.mjs")),
         "ACCT_BIN": str(acct), "ACCT_AGY_EXECUTABLE": str(stub),
         "ACCT_AGY_SLOT": "cloud", "ACCT_AGY_FALLBACK": "personal", "ACCT_DATA_DIR": str(root / "data"),
@@ -132,6 +137,8 @@ def sandbox(root, acct, stub, node, mode):
         "FIXTURE_PYTHON": sys.executable, "FIXTURE_SCRIPT": str(Path(__file__).resolve()),
         "FIXTURE_ROOT": str(root), "FIXTURE_ID": cid, "FIXTURE_MODE": mode,
     })
+    for target in ("CODEX", "CLAUDE", "DSH", "PI", "GROK", "CODEBUDDY"):
+        env[target + "_BIN"] = str(deny)
     for group, alias in [("gcp", "cloud"), ("consumer", "personal")]:
         auth = {"auth_method": group, "id_token": "header.eyJzdWIiOiIxMjMifQ.signature",
                 "id_token_email": "fixture@example.test", "token": {"refresh_token": group}}

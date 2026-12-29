@@ -1,10 +1,12 @@
 //! Desktop and headless Codex accounts.
 
+pub mod grants;
 pub mod headless;
 pub mod identity;
 pub mod platform;
 pub mod quota;
 pub mod resume;
+pub mod resume_lease;
 pub mod service;
 pub mod state_db;
 pub mod workspace;

@@ -31,14 +31,16 @@ use windows_sys::Win32::{
     },
 };
 
+use super::{direct_spawn_error, unconfirmed, RunFailure};
+
 pub(super) struct Tree(OwnedHandle);
 
 impl Tree {
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+    pub(super) fn spawn(command: &mut Command) -> Result<(Child, Self), RunFailure> {
         // SAFETY: the job is anonymous, private and immediately owned on success.
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(RunFailure::BeforeSpawn(io::Error::last_os_error().into()));
         }
         let tree = Self(unsafe { OwnedHandle::from_raw_handle(job) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -53,7 +55,7 @@ impl Tree {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(RunFailure::BeforeSpawn(io::Error::last_os_error().into()));
         }
         // An explicitly interactive run keeps its existing terminal.
         let console = if io::stdin().is_terminal() {
@@ -61,7 +63,10 @@ impl Tree {
         } else {
             CREATE_NO_WINDOW
         };
-        let mut child = command.creation_flags(CREATE_SUSPENDED | console).spawn()?;
+        let mut child = command
+            .creation_flags(CREATE_SUSPENDED | console)
+            .spawn()
+            .map_err(direct_spawn_error)?;
         // SAFETY: both handles are held until after the process has joined the job.
         let attached = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
         let started = if attached == 0 {
@@ -72,35 +77,52 @@ impl Tree {
         if let Err(error) = started {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error);
+            return Err(RunFailure::MayHaveStarted(unconfirmed(error)));
         }
         Ok((child, tree))
     }
 
-    pub(super) fn stop(&self) -> io::Result<()> {
-        let job = self.0.as_raw_handle();
+    fn active_count(&self) -> io::Result<u32> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the output is valid for the requested information class.
+        if unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses)
+    }
+
+    pub(super) fn stop(&self, root_finished: bool) -> io::Result<bool> {
+        // Query before termination. Allow a short grace for the job accounting
+        // of an already exited root to settle; no member has been stopped yet.
+        let grace = Instant::now() + Duration::from_millis(100);
+        loop {
+            if self.active_count()? == 0 {
+                return Ok(true);
+            }
+            if !root_finished || Instant::now() >= grace {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // A successful root exit is not positive completion when any member
+        // of its private Job still needs forced termination.
         // SAFETY: this job only contains the isolated child and its descendants.
-        if unsafe { TerminateJobObject(job, 124) } == 0 {
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 124) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let start = Instant::now();
         loop {
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            // SAFETY: the output is valid for the requested information class.
-            if unsafe {
-                QueryInformationJobObject(
-                    job,
-                    JobObjectBasicAccountingInformation,
-                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if info.ActiveProcesses == 0 {
-                return Ok(());
+            if self.active_count()? == 0 {
+                return Ok(false);
             }
             if start.elapsed() > Duration::from_secs(5) {
                 return Err(io::Error::new(

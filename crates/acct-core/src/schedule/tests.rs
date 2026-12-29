@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     fs,
     path::Path,
@@ -143,9 +143,12 @@ struct RunCall {
 #[derive(Default)]
 struct MockRuntime {
     platform: Option<SchedulePlatform>,
+    native_boot: Cell<[u8; 32]>,
     exe: PathBuf,
+    missing_windows_launcher: bool,
     home: PathBuf,
     lock_dir: PathBuf,
+    legacy_lock_dir: Option<PathBuf>,
     config_home: Option<PathBuf>,
     linger: Option<bool>,
     files: RefCell<BTreeMap<PathBuf, String>>,
@@ -156,6 +159,7 @@ struct MockRuntime {
     scripted: RefCell<Vec<(Vec<String>, RunOutput)>>,
     sequences: RefCell<Vec<(Vec<String>, VecDeque<RunOutput>)>>,
     failures: RefCell<Vec<(Vec<String>, String)>>,
+    recovery_failures: RefCell<Vec<(Vec<String>, String)>>,
     allowed: RefCell<Vec<String>>,
     unavailable: RefCell<Vec<String>>,
     unusable: RefCell<Vec<String>>,
@@ -175,6 +179,7 @@ impl MockRuntime {
         };
         Self {
             platform: Some(platform),
+            native_boot: Cell::new([1; 32]),
             exe,
             home,
             lock_dir: test_lock_dir(),
@@ -231,6 +236,16 @@ impl MockRuntime {
         self.failures.borrow_mut().push((key, message.to_string()));
     }
 
+    /// A native command whose original tree could not be confirmed stopped.
+    fn fail_recovery(&self, program: &str, args: &[&str], message: &str) {
+        let key = std::iter::once(program.to_string())
+            .chain(args.iter().map(|arg| arg.to_string()))
+            .collect();
+        self.recovery_failures
+            .borrow_mut()
+            .push((key, message.to_string()));
+    }
+
     /// A program that is not installed at all.
     fn mark_unavailable(&self, program: &str) {
         self.unavailable.borrow_mut().push(program.to_string());
@@ -270,12 +285,27 @@ impl MockRuntime {
 }
 
 impl ScheduleRuntime for MockRuntime {
+    fn fleet_machine_id(&self) -> Result<String, CoreError> {
+        Ok("synthetic-machine-id".into())
+    }
+    fn native_boot_generation(&self) -> Result<[u8; 32], CoreError> {
+        Ok(self.native_boot.get())
+    }
     fn platform(&self) -> SchedulePlatform {
         self.platform.expect("mock platform")
     }
 
     fn exe_path(&self) -> Result<PathBuf, CoreError> {
         Ok(self.exe.clone())
+    }
+
+    fn windows_scheduled_exe(&self, exe: &Path) -> Result<PathBuf, CoreError> {
+        if self.missing_windows_launcher {
+            return Err(CoreError::CommandFailed(
+                "Missing scheduler companion".into(),
+            ));
+        }
+        Ok(exe.with_file_name(WINDOWS_LAUNCHER))
     }
 
     fn home_dir(&self) -> Result<PathBuf, CoreError> {
@@ -325,6 +355,15 @@ impl ScheduleRuntime for MockRuntime {
             .and_then(|(_, outputs)| outputs.pop_front())
         {
             return Ok(output);
+        }
+        if let Some((_, message)) = self
+            .recovery_failures
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(expected, _)| *expected == key)
+        {
+            return Err(CoreError::RecoveryRequired(message.clone()));
         }
         if let Some((_, message)) = self
             .failures
@@ -380,8 +419,12 @@ impl ScheduleRuntime for MockRuntime {
         self.linger
     }
 
-    fn lock_dir(&self) -> PathBuf {
-        self.lock_dir.clone()
+    fn lock_dir(&self) -> Result<PathBuf, CoreError> {
+        Ok(self.lock_dir.clone())
+    }
+
+    fn legacy_lock_dir(&self) -> Option<PathBuf> {
+        self.legacy_lock_dir.clone()
     }
 }
 
@@ -542,9 +585,12 @@ fn scheduled_command_rejects_unsafe_paths() {
 #[test]
 fn scheduled_command_carries_targets_and_data_dir() {
     let plan = Plan {
+        fleet_tick: None,
+        after_reset: false,
         jitter_mins: 0,
         schedule: Schedule::Interval(240),
         targets: Targets::Accounts(vec!["alpha".into(), "beta".into()]),
+        bindings: None,
     };
     let command = scheduled_command(
         Path::new("/usr/local/bin/acct"),
@@ -638,9 +684,12 @@ fn relative_paths_are_resolved_before_the_command_is_built() {
     );
 
     let plan = Plan {
+        fleet_tick: None,
+        after_reset: false,
         jitter_mins: 0,
         schedule: Schedule::Interval(240),
         targets: Targets::All,
+        bindings: None,
     };
     let command = scheduled_command(&resolved, &resolved, &plan).unwrap();
     let expected = resolved.to_string_lossy();
@@ -691,6 +740,7 @@ fn windows_interval_mapping_uses_native_schedules() {
         let call = runtime.last("schtasks.exe");
         assert_eq!(&call.args[..3], ["/Create", "/TN", TASK_NAME]);
         assert_eq!(call.args[3], "/TR");
+        assert!(call.args[4].contains("acct-scheduled.exe"));
         assert!(call.args[4].contains("warmup codex --all"));
         assert_eq!(call.args[5..], args(&trigger)[..]);
         assert!(data.enabled);
@@ -700,8 +750,75 @@ fn windows_interval_mapping_uses_native_schedules() {
         assert_eq!(data.cron, None);
         assert!(data.all);
         assert_eq!(data.command.as_deref(), Some(call.args[4].as_str()));
-        assert_eq!(data.warning, None);
+        assert!(data.warning.as_deref().unwrap().contains("fixed snapshot"));
     }
+}
+
+#[test]
+fn missing_windows_companion_never_creates_a_console_task() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let mut runtime = MockRuntime::windows();
+    runtime.missing_windows_launcher = true;
+    let request = WarmupScheduleRequest {
+        all: true,
+        ..Default::default()
+    };
+    let error = warmup_enable_with(&paths, request, &runtime).unwrap_err();
+    assert!(error.to_string().contains("scheduler companion"));
+    assert!(runtime.calls("schtasks.exe").is_empty());
+}
+
+#[test]
+fn windows_companion_requires_the_same_directory_regular_binaries() {
+    let tmp = tempdir();
+    let acct = tmp.path().join("acct.exe");
+    let helper = tmp.path().join(WINDOWS_LAUNCHER);
+    std::fs::write(&acct, b"fixture").unwrap();
+    assert!(windows_scheduled_exe(&acct).is_err());
+    std::fs::create_dir(&helper).unwrap();
+    assert!(windows_scheduled_exe(&acct).is_err());
+    std::fs::remove_dir(&helper).unwrap();
+    std::fs::write(&helper, b"fixture").unwrap();
+    assert_eq!(windows_scheduled_exe(&acct).unwrap(), helper);
+    assert!(windows_scheduled_exe(&tmp.path().join("renamed.exe")).is_err());
+}
+
+#[test]
+fn windows_companion_accepts_only_the_fixed_scheduled_cli_shape() {
+    let tmp = tempdir();
+    let base = vec![
+        "--json".to_owned(),
+        "--data-dir".to_owned(),
+        tmp.path().to_string_lossy().into_owned(),
+        "warmup".to_owned(),
+        "codex".to_owned(),
+    ];
+    for accepted in [
+        vec!["--all"],
+        vec!["first", "second"],
+        vec!["first", "--jitter-mins", "15"],
+    ] {
+        let mut candidate = base.clone();
+        candidate.extend(args(&accepted));
+        assert!(validate_windows_scheduled_args(&candidate).is_ok());
+    }
+    for rejected in [
+        vec![],
+        vec!["--all", "first"],
+        vec!["--help"],
+        vec!["--all", "--jitter-mins", "0"],
+        vec!["first", "--timeout-secs", "90"],
+        vec!["first", "--jitter-mins", "1441"],
+    ] {
+        let mut candidate = base.clone();
+        candidate.extend(args(&rejected));
+        assert!(validate_windows_scheduled_args(&candidate).is_err());
+    }
+    let mut candidate = base;
+    candidate[3] = "quota".into();
+    candidate.push("--all".into());
+    assert!(validate_windows_scheduled_args(&candidate).is_err());
 }
 
 #[test]
@@ -834,6 +951,19 @@ fn windows_status_propagates_real_query_failures() {
     );
     let error = warmup_status_with(&paths(&tmp), &runtime).unwrap_err();
     assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+}
+
+#[test]
+fn windows_status_keeps_legacy_and_companion_task_definitions_readable() {
+    let old = parse_task_xml(INTERVAL_XML);
+    let companion_xml = INTERVAL_XML.replace("acct.exe", WINDOWS_LAUNCHER);
+    let new = parse_task_xml(&companion_xml);
+    assert_eq!(new.enabled, old.enabled);
+    assert_eq!(new.all, old.all);
+    assert_eq!(new.accounts, old.accounts);
+    assert_eq!(new.interval_mins, old.interval_mins);
+    assert_eq!(new.cron, old.cron);
+    assert!(new.command.unwrap().contains(WINDOWS_LAUNCHER));
 }
 
 #[test]
@@ -1003,7 +1133,12 @@ fn windows_disable_propagates_real_deletion_failures() {
     // The task list cannot be read either, so absence is not confirmed.
     runtime.script("schtasks.exe", &["/Query", "/FO", "CSV", "/NH"], denied);
     let error = warmup_disable_with(&paths, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "disable",
+        "Could not list the Windows scheduled tasks",
+    );
 }
 
 #[test]
@@ -1183,8 +1318,9 @@ fn systemd_enable_and_status_round_trip() {
     let service = runtime.file_text(SERVICE_PATH).expect("service unit");
     assert!(service.contains("Type=oneshot"));
     let exec = unit_value(&service, "ExecStart").expect("ExecStart");
+    let command = split_systemd_command(&exec);
     assert_eq!(
-        split_systemd_command(&exec),
+        &command[..command.len() - 1],
         args(&[
             "/usr/local/bin/acct",
             "--json",
@@ -1193,8 +1329,11 @@ fn systemd_enable_and_status_round_trip() {
             "warmup",
             "codex",
             "alpha",
+            "--fleet-tick",
         ])
     );
+    assert!(fleet::valid_id(command.last().unwrap()));
+    assert!(fleet::gate(&paths, &runtime, command.last().map(String::as_str)).is_ok());
 
     let systemctl: Vec<Vec<String>> = runtime
         .calls("systemctl")
@@ -1364,7 +1503,11 @@ fn crontab_enable_preserves_existing_entries_and_round_trips_status() {
         "MAILTO=ops@example.test\n0 1 * * * '/usr/bin/backup' >/dev/null 2>&1\n# BEGIN AccountSwitcher-Warmup-Codex\n"
     ));
     assert!(stdin.contains("0 */4 * * * '/usr/local/bin/acct' '--json' '--data-dir'"));
-    assert!(stdin.contains("'warmup' 'codex' '--all' >/dev/null 2>&1"));
+    assert!(stdin.contains("'warmup' 'codex' '--all' '--fleet-tick'"));
+    let command = data.command.as_deref().unwrap();
+    let ticket = split_command(command).last().unwrap().clone();
+    assert!(fleet::valid_id(&ticket));
+    assert!(stdin.contains(&format!("'{ticket}' >/dev/null 2>&1")));
     assert!(stdin.trim_end().ends_with(CRON_END));
 
     runtime.script_success("crontab", &["-l"], &stdin);
@@ -1693,6 +1836,244 @@ fn real_runtime_keeps_the_os_error_kind_of_an_unstartable_binary() {
 }
 
 #[test]
+fn scheduler_native_effect_classifies_only_known_reads() {
+    use NativeScheduleEffect::*;
+    for (program, argv, stdin) in [
+        ("systemctl", &["--user", "show", "--all"][..], false),
+        ("systemctl", &["--user", "show-environment"][..], false),
+        (
+            "systemctl",
+            &[
+                "--user",
+                "list-jobs",
+                "--no-pager",
+                "--no-legend",
+                "--plain",
+            ][..],
+            false,
+        ),
+        (
+            "systemctl",
+            &["--user", "is-enabled", SYSTEMD_TIMER][..],
+            false,
+        ),
+        (
+            "systemctl",
+            &["--user", "is-active", SYSTEMD_TIMER][..],
+            false,
+        ),
+        (
+            "schtasks.exe",
+            &["/Query", "/TN", TASK_NAME, "/XML"][..],
+            false,
+        ),
+        ("schtasks.exe", &["/Query", "/FO", "CSV", "/NH"][..], false),
+        ("crontab", &["-l"][..], false),
+    ] {
+        assert_eq!(
+            native_schedule_effect(program, &args(argv), stdin),
+            ReadOnly
+        );
+    }
+    for (program, argv, stdin) in [
+        ("systemctl", &["--user", "daemon-reload"][..], false),
+        (
+            "systemctl",
+            &["--user", "enable", "--now", SYSTEMD_TIMER][..],
+            false,
+        ),
+        ("systemctl", &["--user", "enable", SYSTEMD_TIMER][..], false),
+        (
+            "systemctl",
+            &["--user", "disable", "--now", SYSTEMD_TIMER][..],
+            false,
+        ),
+        (
+            "systemctl",
+            &["--user", "disable", SYSTEMD_TIMER][..],
+            false,
+        ),
+        ("systemctl", &["--user", "start", SYSTEMD_TIMER][..], false),
+        ("systemctl", &["--user", "stop", SYSTEMD_TIMER][..], false),
+        ("schtasks.exe", &["/Create", "/TN", TASK_NAME][..], false),
+        ("schtasks.exe", &["/Delete", "/TN", TASK_NAME][..], false),
+        ("crontab", &["-"][..], true),
+        ("crontab", &["-l"][..], true),
+        ("systemctl", &["--user", "unexpected"][..], false),
+        ("systemctl", &["--user", "list-jobs"][..], false),
+    ] {
+        assert_eq!(
+            native_schedule_effect(program, &args(argv), stdin),
+            Mutation
+        );
+    }
+}
+
+#[test]
+fn scheduler_mutation_timeout_is_uncertain_even_after_client_tree_stops() {
+    for with_stdin in [false, true] {
+        // This only runs the existing synthetic pipe-holder; no real
+        // systemd, native scheduler or crontab invocation takes place.
+        let (program, arguments) = pipe_holding_child();
+        let mut command = std::process::Command::new(&program);
+        command.args(&arguments);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(500);
+        let result = if with_stdin {
+            RealRuntime.run_with_stdin_within(
+                "synthetic scheduler write",
+                command,
+                "input",
+                deadline,
+                NativeScheduleEffect::Mutation,
+            )
+        } else {
+            RealRuntime.run_captured_within(
+                "synthetic scheduler write",
+                command,
+                deadline,
+                NativeScheduleEffect::Mutation,
+            )
+        };
+        let error = result.unwrap_err();
+        assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error}");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            error.to_string().contains("client tree stopped"),
+            "cleanup must actually be verified: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("native scheduler may have changed"),
+            "{error}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn scheduler_mutation_definite_not_started_and_completed_nonzero_keep_original_result() {
+    let tmp = tempdir();
+    let unavailable = tmp.path().join("synthetic-missing-scheduler");
+    let command = std::process::Command::new(unavailable);
+    let error = RealRuntime
+        .run_captured_within(
+            "synthetic scheduler write",
+            command,
+            Instant::now() + Duration::from_secs(5),
+            NativeScheduleEffect::Mutation,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+        "{error}"
+    );
+    #[cfg(windows)]
+    let command = {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/c", "exit", "/b", "7"]);
+        cmd
+    };
+    #[cfg(unix)]
+    let command = {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 7"]);
+        cmd
+    };
+    let output = RealRuntime
+        .run_captured_within(
+            "synthetic scheduler write",
+            command,
+            Instant::now() + Duration::from_secs(5),
+            NativeScheduleEffect::Mutation,
+        )
+        .unwrap();
+    assert!(!output.success);
+}
+
+#[test]
+#[allow(clippy::zombie_processes)] // the synthetic wrapper's original child belongs to the owned supervisor/Job
+fn scheduler_success_requires_positive_owned_descendant_evidence() {
+    const MODE: &str = "LF_SCHEDULE_EXIT_FIXTURE_MODE";
+    const ROOT: &str = "LF_SCHEDULE_EXIT_FIXTURE_ROOT";
+    const TEST: &str =
+        "schedule::tests::scheduler_success_requires_positive_owned_descendant_evidence";
+    if let Ok(mode) = std::env::var(MODE) {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        match mode.as_str() {
+            "helper" => {
+                fs::write(root.join("started"), b"synthetic helper started").unwrap();
+                // The wrapper exits before its own helper exits abnormally.
+                // Linux subreaper must observe the adopted helper's status;
+                // Windows Job must likewise retain a descendant handle.
+                std::thread::sleep(Duration::from_millis(400));
+                std::process::exit(7);
+            }
+            "wrapper" => {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", TEST, "--nocapture"])
+                    .env(MODE, "helper")
+                    .env(ROOT, &root);
+                let _child = cmd.spawn().unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                while !root.join("started").exists() {
+                    assert!(Instant::now() < until, "synthetic helper did not start");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            "root-only" => {}
+            _ => panic!("unexpected synthetic mode"),
+        }
+        return;
+    }
+    for effect in [
+        NativeScheduleEffect::ReadOnly,
+        NativeScheduleEffect::Mutation,
+    ] {
+        let tmp = tempdir();
+        let command = |mode| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST, "--nocapture"])
+                .env(MODE, mode)
+                .env(ROOT, tmp.path());
+            cmd
+        };
+        let normal = RealRuntime
+            .run_captured_within(
+                "synthetic scheduler",
+                command("root-only"),
+                Instant::now() + Duration::from_secs(5),
+                effect,
+            )
+            .unwrap();
+        assert!(normal.success);
+        let err = RealRuntime
+            .run_captured_within(
+                "synthetic scheduler",
+                command("wrapper"),
+                Instant::now() + Duration::from_secs(5),
+                effect,
+            )
+            .unwrap_err();
+        assert!(tmp.path().join("started").is_file());
+        assert!(
+            err.to_string()
+                .contains("complete process-tree success was not confirmed"),
+            "{err}"
+        );
+        match effect {
+            NativeScheduleEffect::ReadOnly => {
+                assert!(matches!(err, CoreError::CommandFailed(_)), "{err}")
+            }
+            NativeScheduleEffect::Mutation => {
+                assert!(matches!(err, CoreError::RecoveryRequired(_)), "{err}")
+            }
+        }
+    }
+}
+
+#[test]
 fn run_captured_times_out_when_a_grandchild_keeps_the_pipe_open() {
     // A scheduler wrapper that starts the real work in the background exits at
     // once, but the grandchild inherits stdout: the reader then never sees EOF,
@@ -1702,7 +2083,12 @@ fn run_captured_times_out_when_a_grandchild_keeps_the_pipe_open() {
     command.args(&arguments);
     let start = Instant::now();
     let error = RealRuntime
-        .run_captured_within(&program, command, start + Duration::from_millis(500))
+        .run_captured_within(
+            &program,
+            command,
+            start + Duration::from_millis(500),
+            NativeScheduleEffect::ReadOnly,
+        )
         .unwrap_err();
     assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
     assert!(error.to_string().contains("timed out"), "{error}");
@@ -1725,6 +2111,7 @@ fn run_with_stdin_times_out_when_a_grandchild_keeps_the_pipe_open() {
             command,
             "input",
             start + Duration::from_millis(500),
+            NativeScheduleEffect::ReadOnly,
         )
         .unwrap_err();
     assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
@@ -1733,6 +2120,77 @@ fn run_with_stdin_times_out_when_a_grandchild_keeps_the_pipe_open() {
         "blocked for {:?} past the deadline",
         start.elapsed()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::zombie_processes)] // synthetic wrapper intentionally leaves its child to the owned subreaper
+fn scheduler_cancellation_reaps_started_detached_pipe_owner() {
+    use std::os::unix::process::CommandExt;
+    const MODE: &str = "LF_SCHEDULE_TREE_FIXTURE_MODE";
+    const ROOT: &str = "LF_SCHEDULE_TREE_FIXTURE_ROOT";
+    const TEST: &str = "schedule::tests::scheduler_cancellation_reaps_started_detached_pipe_owner";
+    if let Ok(mode) = std::env::var(MODE) {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        if mode == "helper" {
+            fs::write(root.join("ready"), std::process::id().to_string()).unwrap();
+            // If the scheduler returned without stopping the helper, this
+            // synthetic late mutation would eventually occur.
+            std::thread::sleep(Duration::from_secs(8));
+            fs::write(root.join("late"), b"unexpected late mutation").unwrap();
+        } else {
+            assert_eq!(mode, "wrapper");
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST, "--nocapture"])
+                .env(MODE, "helper")
+                .env(ROOT, &root);
+            // SAFETY: only this synthetic child detaches from the test PGID.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let _helper = cmd.spawn().unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            while !root.join("ready").exists() {
+                assert!(Instant::now() < until, "synthetic helper did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        return;
+    }
+    let tmp = tempdir();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", TEST, "--nocapture"])
+        .env(MODE, "wrapper")
+        .env(ROOT, tmp.path());
+    let start = Instant::now();
+    let error = RealRuntime
+        .run_captured_within(
+            "synthetic scheduler",
+            command,
+            start + Duration::from_millis(1500),
+            NativeScheduleEffect::ReadOnly,
+        )
+        .unwrap_err();
+    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5), "{}", error);
+    let pid: u32 = fs::read_to_string(tmp.path().join("ready"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // No signal or process scan in the assertion: the actual synthetic
+    // process must have been fully reaped, not merely have closed its pipe.
+    assert!(
+        matches!(fs::metadata(format!("/proc/{pid}")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!tmp.path().join("late").exists());
 }
 
 /// A command that exits immediately while a grandchild keeps its stdout open.
@@ -1761,7 +2219,13 @@ fn run_with_stdin_reports_a_child_that_never_read_its_input() {
     let input = "x".repeat(2 * 1024 * 1024);
     let start = Instant::now();
     let error = RealRuntime
-        .run_with_stdin_within(&program, command, &input, start + Duration::from_secs(20))
+        .run_with_stdin_within(
+            &program,
+            command,
+            &input,
+            start + Duration::from_secs(20),
+            NativeScheduleEffect::ReadOnly,
+        )
         .unwrap_err();
     assert!(matches!(error, CoreError::Io(_)), "{error}");
     assert!(
@@ -1845,7 +2309,7 @@ fn schedule_transitions_take_the_schedule_lock() {
     runtime.allow("systemctl");
     no_crontab(&runtime);
 
-    let lock_dir = runtime.lock_dir();
+    let lock_dir = runtime.lock_dir().unwrap();
     let lock = OperationLock::at(&lock_dir, "schedule.lock").unwrap();
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
     assert!(
@@ -1879,7 +2343,7 @@ fn schedule_lock_is_per_user_not_per_data_dir() {
         Some(tmp.path().join("desktop")),
         None,
     );
-    let lock_dir = runtime.lock_dir();
+    let lock_dir = runtime.lock_dir().unwrap();
     let lock = OperationLock::at(&lock_dir, "schedule.lock").unwrap();
     let error = warmup_enable_with(&other, WarmupScheduleRequest::default(), &runtime).unwrap_err();
     assert!(
@@ -1895,6 +2359,304 @@ fn schedule_lock_is_per_user_not_per_data_dir() {
 
     warmup_enable_with(&other, WarmupScheduleRequest::default(), &runtime).unwrap();
     assert!(lock_dir.join("schedule.lock").exists());
+}
+
+#[test]
+fn scheduler_principal_root_shares_lock_and_identity_across_environment_and_data() {
+    let tmp = tempdir();
+    for platform in [SchedulePlatform::Windows, SchedulePlatform::Linux] {
+        let prefix = tmp.path().join(format!("{platform:?}"));
+        let base = prefix.join("os-profile");
+        let mut a = MockRuntime::new(platform);
+        let mut b = MockRuntime::new(platform);
+        let mut independent = MockRuntime::new(platform);
+        a.lock_dir = scheduler_root_from_base(&base, platform);
+        b.lock_dir = scheduler_root_from_base(&base, platform);
+        independent.lock_dir = scheduler_root_from_base(&prefix.join("other-user"), platform);
+        a.legacy_lock_dir = Some(a.lock_dir.clone());
+        let foreign = scheduler_root_from_base(&prefix.join("shell-profile"), platform);
+        b.legacy_lock_dir = Some(foreign.clone());
+
+        let first = Paths::from_dirs(
+            base.clone(),
+            prefix.join("data-a"),
+            None,
+            Some(prefix.join("config-a")),
+        );
+        let second = Paths::from_dirs(
+            prefix.join("shell-profile"),
+            prefix.join("data-b"),
+            None,
+            Some(prefix.join("config-b")),
+        );
+        let lock = schedule_lock(&a).unwrap();
+        assert!(schedule_lock(&b).is_err());
+        assert!(warmup_status_with(&second, &b).is_err());
+        assert!(b.runs.borrow().is_empty());
+        assert!(schedule_lock(&independent).is_ok());
+        assert_eq!(
+            fleet::scheduler_id(&a).unwrap(),
+            fleet::scheduler_id(&b).unwrap()
+        );
+        assert_ne!(
+            fleet::scheduler_id(&a).unwrap(),
+            fleet::scheduler_id(&independent).unwrap()
+        );
+        assert!(!foreign.exists());
+        assert!(!first.data_dir.exists());
+        assert!(!second.data_dir.exists());
+        drop(lock);
+        assert!(schedule_lock(&b).is_ok());
+        match platform {
+            SchedulePlatform::Windows => {
+                absent_task(&a, &["/Query", "/TN", TASK_NAME, "/XML"]);
+                absent_task(&b, &["/Query", "/TN", TASK_NAME, "/XML"]);
+            }
+            SchedulePlatform::Linux => {
+                no_crontab(&a);
+                no_crontab(&b);
+            }
+        }
+        let receipt = fleet::configure(&first, "primary", &a)
+            .unwrap()
+            .fleet
+            .unwrap();
+        let observed = warmup_status_with(&second, &b).unwrap();
+        assert_eq!(observed.fleet, Some(receipt));
+        assert!(fleet::status(&independent).unwrap().is_none());
+        assert!(!foreign.exists());
+    }
+}
+
+#[test]
+fn actual_scheduler_root_accessor_ignores_shell_home_and_localappdata() {
+    // Resolve only the OS profile/root metadata, not the actual task, lock,
+    // fleet record or credentials. Never mutate process-wide environment.
+    const ROOT: &str = "LOGIN_FERRY_SCHEDULER_ROOT_FIXTURE";
+    const PROFILE: &str = "LOGIN_FERRY_SCHEDULER_PROFILE_OVERRIDE_FIXTURE";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let expected = PathBuf::from(root);
+        let altered_profile = std::env::var_os(PROFILE).as_deref() == Some(OsStr::new("yes"));
+        match RealRuntime.lock_dir() {
+            Ok(actual) => {
+                assert_eq!(actual, expected);
+                assert_ne!(RealRuntime.legacy_lock_dir().unwrap(), actual);
+                println!("scheduler-root: same OS principal");
+            }
+            Err(CoreError::PreflightBlocked { message, .. })
+                if cfg!(windows)
+                    && altered_profile
+                    && message == "Cannot resolve the OS user profile directory" =>
+            {
+                // Windows Shell may refuse to resolve its known folder in an
+                // artificially inconsistent USERPROFILE. This must fail
+                // closed rather than return any environment-derived root.
+                println!("scheduler-root: explicit profile-resolution block");
+            }
+            Err(error) => panic!("Cannot verify the unchanged OS scheduler root: {error}"),
+        }
+        return;
+    }
+    let expected = RealRuntime.lock_dir().unwrap();
+    let alternate = tempdir();
+    for altered_profile in [false, true] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "schedule::tests::actual_scheduler_root_accessor_ignores_shell_home_and_localappdata",
+                "--nocapture",
+            ])
+            .env(ROOT, &expected)
+            .env(PROFILE, if altered_profile { "yes" } else { "no" })
+            .env("HOME", alternate.path())
+            .env("LOCALAPPDATA", alternate.path());
+        if altered_profile {
+            command.env("USERPROFILE", alternate.path());
+        }
+        let output = command.output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && report.contains("running 1 test")
+                && report.contains("1 passed"),
+            "scheduler-root child (altered USERPROFILE={altered_profile}) status={}\nstdout:\n{report}\nstderr:\n{stderr}",
+            output.status
+        );
+        let same = report.contains("scheduler-root: same OS principal");
+        let explicitly_blocked =
+            report.contains("scheduler-root: explicit profile-resolution block");
+        assert!(
+            same || (cfg!(windows) && altered_profile && explicitly_blocked),
+            "scheduler-root child did not prove a permitted result:\n{report}\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn foreign_legacy_scheduler_records_are_not_migrated_or_read_as_authority() {
+    let tmp = tempdir();
+    let mut runtime = MockRuntime::linux();
+    runtime.lock_dir = scheduler_root_from_base(&tmp.path().join("principal"), runtime.platform());
+    let former = scheduler_root_from_base(&tmp.path().join("alternate-home"), runtime.platform());
+    runtime.legacy_lock_dir = Some(former.clone());
+    fs::create_dir_all(&former).unwrap();
+    // Presence alone is sufficient; no read/parse/copy of an unknown role.
+    let record = former.join(fleet::STATE);
+    let fixture = b"synthetic old authority";
+    fs::write(&record, fixture).unwrap();
+    let p = paths(&tmp);
+    let id = fleet::scheduler_id(&runtime).unwrap();
+    let expected = "earlier warmup scheduler record or lock";
+    assert!(warmup_status_with(&p, &runtime)
+        .unwrap_err()
+        .to_string()
+        .contains(expected));
+    assert!(
+        warmup_enable_with(&p, WarmupScheduleRequest::default(), &runtime)
+            .unwrap_err()
+            .to_string()
+            .contains(expected)
+    );
+    assert!(warmup_disable_with(&p, &runtime)
+        .unwrap_err()
+        .to_string()
+        .contains(expected));
+    assert!(fleet::configure_checked(&p, "primary", &id, None, &runtime)
+        .unwrap_err()
+        .to_string()
+        .contains(expected));
+    assert!(fleet::reserve_periodic(
+        &p,
+        &runtime,
+        &[],
+        true,
+        0,
+        &"f".repeat(32),
+        chrono::Local::now()
+    )
+    .unwrap_err()
+    .to_string()
+    .contains(expected));
+    assert!(runtime.runs.borrow().is_empty());
+    assert!(!runtime.lock_dir.join(fleet::STATE).exists());
+    assert_eq!(fs::read(&record).unwrap(), fixture);
+    fs::remove_file(record).unwrap();
+    fs::write(former.join("schedule.lock"), b"").unwrap();
+    assert!(schedule_lock(&runtime).is_err());
+    assert!(runtime.runs.borrow().is_empty());
+}
+
+#[test]
+fn linux_rejects_foreign_unit_paths_and_nondefault_xdg_without_changing_files() {
+    let tmp = tempdir();
+    let principal = tmp.path().join("principal");
+    let alternate = tmp.path().join("former");
+    assert!(verify_linux_config_scope(&principal, Some(&alternate), None).is_ok());
+    assert!(verify_linux_config_scope(&principal, None, Some(&principal.join(".config"))).is_ok());
+    assert!(
+        verify_linux_config_scope(&principal, None, Some(&alternate.join(".other-config")))
+            .is_err()
+    );
+    let foreign = alternate.join(".config/systemd/user");
+    fs::create_dir_all(&foreign).unwrap();
+    let fixture = foreign.join(SYSTEMD_TIMER);
+    fs::write(&fixture, b"synthetic unit").unwrap();
+    assert!(verify_linux_config_scope(&principal, Some(&alternate), None).is_err());
+    assert_eq!(fs::read(fixture).unwrap(), b"synthetic unit");
+    assert!(!principal.exists());
+}
+
+#[test]
+fn linux_manager_fragment_must_be_the_actual_default_unit_file() {
+    let tmp = tempdir();
+    let dir = tmp.path().join("systemd/user");
+    fs::create_dir_all(&dir).unwrap();
+    let runtime = MockRuntime::linux();
+    runtime.script_success("systemctl", &["--user", "show-environment"], "");
+    let fixture = dir.join(SYSTEMD_TIMER);
+    fs::write(&fixture, b"synthetic timer").unwrap();
+    let show = |name: &str, output: &str| {
+        runtime.script_success(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                "--all",
+                "--property=LoadState",
+                "--property=FragmentPath",
+                "--property=DropInPaths",
+                name,
+            ],
+            output,
+        );
+    };
+    let valid_timer = format!(
+        "LoadState=loaded\nFragmentPath={}\nDropInPaths=\n",
+        fixture.display()
+    );
+    let absent = "LoadState=not-found\nFragmentPath=\nDropInPaths=\n";
+    show(SYSTEMD_TIMER, &valid_timer);
+    show(SYSTEMD_SERVICE, absent);
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_ok());
+
+    // Even an exact default main fragment is unsafe under an effective drop-in.
+    let override_path = dir.join(format!("{SYSTEMD_TIMER}.d/override.conf"));
+    let overridden = format!(
+        "LoadState=loaded\nFragmentPath={}\nDropInPaths={}\n",
+        fixture.display(),
+        override_path.display()
+    );
+    show(SYSTEMD_TIMER, &overridden);
+    let error = verify_linux_manager_scope(&runtime, &dir).unwrap_err();
+    assert!(error.to_string().contains("drop-in overrides"));
+    show(SYSTEMD_TIMER, &valid_timer);
+    let service = dir.join(SYSTEMD_SERVICE);
+    fs::write(&service, b"synthetic service").unwrap();
+    show(
+        SYSTEMD_SERVICE,
+        &format!(
+            "LoadState=loaded\nFragmentPath={}\nDropInPaths={}\n",
+            service.display(),
+            dir.join(format!("{SYSTEMD_SERVICE}.d/override.conf"))
+                .display()
+        ),
+    );
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    show(SYSTEMD_SERVICE, absent);
+
+    show(
+        SYSTEMD_TIMER,
+        &format!(
+            "LoadState=loaded\nFragmentPath={}\nDropInPaths=\n",
+            tmp.path().join("other.timer").display()
+        ),
+    );
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    show(
+        SYSTEMD_TIMER,
+        "LoadState=loaded\nFragmentPath=\nDropInPaths=\n",
+    );
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    show(
+        SYSTEMD_TIMER,
+        "LoadState=not-found\nFragmentPath=\nDropInPaths=\nLoadState=loaded\n",
+    );
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    // Unknown/missing or duplicated drop-in evidence cannot prove a clean unit.
+    show(SYSTEMD_TIMER, "LoadState=not-found\nFragmentPath=\n");
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    show(
+        SYSTEMD_TIMER,
+        "LoadState=not-found\nFragmentPath=\nDropInPaths=\nDropInPaths=\n",
+    );
+    assert!(verify_linux_manager_scope(&runtime, &dir).is_err());
+    assert_eq!(fs::read(fixture).unwrap(), b"synthetic timer");
+    assert!(runtime
+        .events()
+        .iter()
+        .all(|event| !event.starts_with("write ") && !event.starts_with("remove ")));
 }
 
 #[test]
@@ -1976,7 +2738,12 @@ fn linux_enable_keeps_the_previous_schedule_when_the_new_backend_fails() {
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "enable",
+        "Could not enable the systemd user timer",
+    );
     assert!(runtime
         .calls("crontab")
         .iter()
@@ -2033,7 +2800,7 @@ fn crontab_enable_failure_keeps_the_systemd_units() {
         ..Default::default()
     };
     let error = warmup_enable_with(&paths, request, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
     assert!(runtime.file_text(TIMER_PATH).is_some());
     assert!(runtime.file_text(SERVICE_PATH).is_some());
 }
@@ -2059,8 +2826,9 @@ fn systemd_cleanup_failure_rolls_back_the_new_systemd_units() {
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
-    // The systemd install is undone so the host keeps exactly one backend.
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
+    // The newly written systemd files are removed; this alone does not establish
+    // the effective scheduler state.
     assert!(runtime.file_text(TIMER_PATH).is_none());
     assert!(runtime.file_text(SERVICE_PATH).is_none());
 }
@@ -2098,7 +2866,12 @@ fn systemd_cleanup_failure_rolls_back_the_new_crontab_block() {
         ..Default::default()
     };
     let error = warmup_enable_with(&paths, request, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "enable",
+        "Could not disable the systemd user timer",
+    );
 
     // The freshly installed block is rolled back to the previous crontab.
     let writes: Vec<RunCall> = runtime
@@ -2143,7 +2916,7 @@ fn systemd_cleanup_failure_restores_the_previous_systemd_units() {
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
     // The install is rolled back to the timer that was running before it.
     assert_eq!(
         runtime.file_text(TIMER_PATH).as_deref(),
@@ -2186,7 +2959,12 @@ fn systemd_install_failure_restores_the_previous_systemd_units() {
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "enable",
+        "Could not enable the systemd user timer",
+    );
     // The overwritten unit files are put back, and the crontab is untouched.
     assert_eq!(
         runtime.file_text(TIMER_PATH).as_deref(),
@@ -2200,6 +2978,138 @@ fn systemd_install_failure_restores_the_previous_systemd_units() {
         .calls("crontab")
         .iter()
         .all(|call| call.args != ["-"]));
+}
+
+#[test]
+fn uncertain_scheduler_replacement_does_not_run_native_rollback_or_rearm() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let runtime = MockRuntime::linux();
+    runtime.allow("systemctl");
+    runtime.mark_unavailable("crontab");
+    let old = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 10,
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .unwrap();
+    let command = split_systemd_command(old.command.as_deref().unwrap());
+    let ticket = command.last().unwrap();
+    assert!(fleet::gate(&paths, &runtime, Some(ticket)).is_ok());
+    running_timer(&runtime);
+    let before = runtime.calls("systemctl").len();
+    let previous = runtime.file_text(SERVICE_PATH).unwrap();
+    runtime.fail_recovery(
+        "systemctl",
+        &["--user", "enable", "--now", SYSTEMD_TIMER],
+        "synthetic timeout, cleanup unconfirmed",
+    );
+    let error = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 20,
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .unwrap_err();
+    assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error}");
+    assert!(
+        !error.to_string().contains("previous reset schedule"),
+        "{error}"
+    );
+    assert_eq!(
+        runtime.last("systemctl").args,
+        args(&["--user", "enable", "--now", SYSTEMD_TIMER])
+    );
+    assert_eq!(
+        runtime.calls("systemctl")[before..]
+            .iter()
+            .filter(|call| call.args == args(&["--user", "enable", "--now", SYSTEMD_TIMER]))
+            .count(),
+        1
+    );
+    assert_ne!(
+        runtime.file_text(SERVICE_PATH).as_deref(),
+        Some(previous.as_str())
+    );
+    assert!(fleet::gate(&paths, &runtime, Some(ticket)).is_err());
+    let reset_ledger: serde_json::Value = serde_json::from_slice(
+        &fs::read(paths.data_dir.join("codex-reset-warmup-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(reset_ledger
+        .get("mode")
+        .is_none_or(serde_json::Value::is_null));
+}
+
+#[test]
+fn uncertain_scheduler_disable_revokes_old_dispatch_without_native_rollback() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let runtime = MockRuntime::linux();
+    runtime.allow("systemctl");
+    runtime.mark_unavailable("crontab");
+    let old = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .unwrap();
+    let command = split_systemd_command(old.command.as_deref().unwrap());
+    let ticket = command.last().unwrap();
+    assert!(fleet::gate(&paths, &runtime, Some(ticket)).is_ok());
+    running_timer(&runtime);
+    runtime.fail_recovery(
+        "systemctl",
+        &["--user", "disable", "--now", SYSTEMD_TIMER],
+        "synthetic timeout, cleanup unconfirmed",
+    );
+    let error = warmup_disable_with(&paths, &runtime).unwrap_err();
+    assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error}");
+    assert_eq!(
+        runtime.last("systemctl").args,
+        args(&["--user", "disable", "--now", SYSTEMD_TIMER])
+    );
+    assert!(fleet::gate(&paths, &runtime, Some(ticket)).is_err());
+    let reset_ledger: serde_json::Value = serde_json::from_slice(
+        &fs::read(paths.data_dir.join("codex-reset-warmup-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(reset_ledger
+        .get("mode")
+        .is_none_or(serde_json::Value::is_null));
+}
+
+#[test]
+fn unknown_rollback_result_is_not_downgraded_to_command_failure() {
+    let before = CoreError::RecoveryRequired("synthetic cleanup unknown".into());
+    assert!(matches!(
+        report_rollback(before, || panic!(
+            "must not issue rollback when original tree is unknown"
+        )),
+        CoreError::RecoveryRequired(_)
+    ));
+    let error = report_rollback(
+        CoreError::CommandFailed("synthetic command failure".into()),
+        || {
+            Err(CoreError::RecoveryRequired(
+                "synthetic rollback cleanup unknown".into(),
+            ))
+        },
+    );
+    assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error}");
 }
 
 #[test]
@@ -2278,7 +3188,12 @@ fn systemd_cleanup_failure_restores_the_units_and_the_crontab() {
         ..Default::default()
     };
     let error = warmup_enable_with(&paths, request, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "enable",
+        "Could not reload systemd user units",
+    );
 
     // The removed unit files are put back, and the previous crontab is restored.
     assert_eq!(
@@ -2434,7 +3349,12 @@ fn systemd_remove_propagates_a_real_disable_failure() {
     no_crontab(&runtime);
 
     let error = warmup_disable_with(&paths, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "disable",
+        "Could not disable the systemd user timer",
+    );
     assert!(runtime.file_text(TIMER_PATH).is_some());
     assert!(runtime.file_text(SERVICE_PATH).is_some());
 }
@@ -2459,7 +3379,12 @@ fn systemd_remove_propagates_a_daemon_reload_failure() {
     no_crontab(&runtime);
 
     let error = warmup_disable_with(&paths, &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(
+        &runtime,
+        error,
+        "disable",
+        "Could not reload systemd user units",
+    );
 }
 
 #[test]
@@ -2585,7 +3510,7 @@ fn rollback_of_a_stopped_timer_does_not_enable_it() {
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
 
     // The overwritten units are put back, and the rollback undoes the
     // activation the failed install performed.
@@ -2653,7 +3578,7 @@ fn rollback_after_a_failed_crontab_cleanup(
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
     assert_eq!(runtime.file_text(TIMER_PATH).as_deref(), Some(TIMER_TEXT));
     assert_eq!(
         runtime.file_text(SERVICE_PATH).as_deref(),
@@ -2744,7 +3669,7 @@ fn rollback_of_a_service_only_snapshot_stops_the_new_timer_before_removing_it() 
     );
 
     let error = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap_err();
-    assert!(matches!(error, CoreError::CommandFailed(_)), "{error}");
+    assert_native_recovery_pending(&runtime, error, "enable", "Could not update the crontab");
 
     // The timer the failed install activated is switched off while its unit
     // file still exists, before the rollback drops the file and reloads.
@@ -3164,4 +4089,1106 @@ fn random_delay_survives_each_scheduler_command_and_invalid_bounds_fail() {
         assert!(parsed.accounts.is_empty());
         assert_eq!(parsed.jitter_mins, 20);
     }
+}
+
+#[test]
+fn after_reset_schedule_is_explicit_five_minute_check_and_round_trips_flags() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    for request in [
+        WarmupScheduleRequest {
+            after_reset: true,
+            ..Default::default()
+        },
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            interval_mins: Some(5),
+            ..Default::default()
+        },
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            cron: Some("*/5 * * * *".into()),
+            ..Default::default()
+        },
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 301,
+            ..Default::default()
+        },
+    ] {
+        assert!(Plan::new(&paths, request).is_err());
+    }
+    let plan = Plan::new(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 300,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(plan.after_reset);
+    assert_eq!(plan.schedule.interval_mins(), Some(5));
+    let command = scheduled_command(Path::new("/bin/acct"), &paths.data_dir, &plan).unwrap();
+    for tokens in [
+        split_windows_command(&windows_command_line(&command)),
+        split_systemd_command(&systemd_exec_start(&command)),
+        split_command(&single_quoted_command(&command)),
+    ] {
+        let parsed = parse_scheduled_targets(&tokens);
+        assert!(parsed.after_reset && parsed.all);
+        assert_eq!(parsed.jitter_mins, 300);
+        assert!(parsed.accounts.is_empty());
+        validate_windows_scheduled_args(&tokens[1..]).unwrap();
+    }
+    // This uses a recording mock, not the machine scheduler; only temp data ledger is written.
+    let runtime = MockRuntime::windows();
+    runtime.allow("schtasks.exe");
+    let result = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 10,
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .unwrap();
+    assert!(result.enabled && result.after_reset);
+    assert_eq!(result.interval_mins, Some(5));
+    assert!(result.command.as_deref().unwrap().contains("--after-reset"));
+}
+
+#[test]
+fn corrupt_reset_ledger_blocks_native_enable_and_disable_before_any_scheduler_call() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(
+        paths.data_dir.join("codex-reset-warmup-v1.json"),
+        b"{bad fixture",
+    )
+    .unwrap();
+    let runtime = MockRuntime::windows();
+    runtime.allow("schtasks.exe");
+    let enable = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            ..Default::default()
+        },
+        &runtime,
+    );
+    assert!(enable.is_err());
+    assert!(warmup_disable_with(&paths, &runtime).is_err());
+    assert!(runtime.calls("schtasks.exe").is_empty());
+}
+
+#[test]
+fn failed_native_replacement_restores_only_an_exact_verified_previous_reset_task() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let mut original = MockRuntime::windows();
+    // The mock Windows task runs on both hosts. Use a native-compatible
+    // synthetic absolute path so file_name() really observes acct.exe on Unix.
+    original.exe = tmp.path().join("acct.exe");
+    original.allow("schtasks.exe");
+    let installed = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            after_reset: true,
+            all: true,
+            jitter_mins: 30,
+            ..Default::default()
+        },
+        &original,
+    )
+    .unwrap();
+    let command = split_windows_command(installed.command.as_deref().unwrap());
+    let xml = format!("<Task><Triggers><Repetition><Interval>PT5M</Interval></Repetition></Triggers><Actions><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>",
+        command[0],windows_command_line(&command[1..]));
+    let mut failing = MockRuntime::windows();
+    failing.lock_dir = original.lock_dir.clone();
+    failing.exe = original.exe.clone();
+    failing.script_success("schtasks.exe", &["/Query", "/TN", TASK_NAME, "/XML"], &xml);
+    let failure = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            interval_mins: Some(60),
+            all: true,
+            ..Default::default()
+        },
+        &failing,
+    )
+    .unwrap_err();
+    failing.script_success("schtasks.exe", &["/Query", "/TN", TASK_NAME, "/XML"], &xml);
+    let status = warmup_status_with(&paths, &failing).unwrap();
+    assert!(
+        !failure
+            .to_string()
+            .contains("previous reset schedule was not safely restored"),
+        "original reset ledger must be restored: {failure}"
+    );
+    assert!(
+        !status
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("ledger is not confirmed active")),
+        "original reset ledger must be restored: {status:?}"
+    );
+    assert!(status.enabled && status.warning.as_deref().is_some_and(|w| w.contains("dispatch is blocked")), "prior native task may be restored but its generation stays revoked: {failure}; status={status:?}");
+    assert!(
+        pending_state(&failing)
+            .get("pending_native_transition")
+            .is_none(),
+        "exact old native XML permits closing the transition"
+    );
+
+    let mut uncertain = MockRuntime::windows();
+    uncertain.lock_dir = original.lock_dir.clone();
+    uncertain.exe = original.exe.clone();
+    let foreign = xml.replace(WINDOWS_LAUNCHER, "other.exe");
+    uncertain.script_success(
+        "schtasks.exe",
+        &["/Query", "/TN", TASK_NAME, "/XML"],
+        &foreign,
+    );
+    let failed = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            interval_mins: Some(60),
+            all: true,
+            ..Default::default()
+        },
+        &uncertain,
+    )
+    .unwrap_err();
+    assert!(matches!(failed, CoreError::RecoveryRequired(_)), "{failed}");
+    assert!(failed.to_string().contains("recovery-ack"), "{failed}");
+    assert_eq!(
+        pending_state(&uncertain)["pending_native_transition"]["kind"],
+        "enable"
+    );
+    uncertain.script_success("schtasks.exe", &["/Query", "/TN", TASK_NAME, "/XML"], &xml);
+    assert!(warmup_status_with(&paths, &uncertain)
+        .unwrap()
+        .warning
+        .as_deref()
+        .is_some_and(|s| s.contains("Unresolved native warmup transition")));
+    let reset_ledger: serde_json::Value = serde_json::from_slice(
+        &fs::read(paths.data_dir.join("codex-reset-warmup-v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(reset_ledger
+        .get("mode")
+        .is_none_or(serde_json::Value::is_null));
+    assert!(matches!(
+        warmup_enable_with(&paths, WarmupScheduleRequest::default(), &uncertain),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+}
+
+mod fleet_coordination {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use std::process::{Child, Command};
+
+    fn node(root: &Path) -> (Paths, MockRuntime) {
+        let paths = Paths::from_dirs(
+            root.join("home"),
+            root.join("slots-data"),
+            Some(root.join("desktop")),
+            None,
+        );
+        let mut rt = MockRuntime::linux();
+        rt.lock_dir = root.join("scheduler-local");
+        rt.mark_unavailable("systemctl");
+        no_crontab(&rt);
+        rt.allow("crontab");
+        (paths, rt)
+    }
+    fn install(
+        paths: &Paths,
+        rt: &MockRuntime,
+        request: WarmupScheduleRequest,
+    ) -> (String, String) {
+        let result = warmup_enable_with(paths, request, rt).unwrap();
+        let command = result.command.unwrap();
+        let tokens = split_command(&command);
+        let n = tokens.iter().position(|s| s == "--fleet-tick").unwrap();
+        (tokens[n + 1].clone(), command)
+    }
+    fn fake_installed(rt: &MockRuntime, command: &str, expression: &str) {
+        rt.script_success(
+            "crontab",
+            &["-l"],
+            &format!("{CRON_BEGIN}\n{expression} {command} >/dev/null 2>&1\n{CRON_END}\n"),
+        );
+    }
+    #[test]
+    fn enrolled_nodes_have_one_explicit_authority_for_all_three_cadences() {
+        let tmp = tempdir();
+        let (a, ra) = node(&tmp.path().join("A"));
+        let (b, rb) = node(&tmp.path().join("B"));
+        let leader = fleet::configure(&a, "primary", &ra).unwrap().fleet.unwrap();
+        let peer = fleet::configure(&b, &leader.instance, &rb)
+            .unwrap()
+            .fleet
+            .unwrap();
+        assert_ne!(peer.instance, leader.instance);
+        assert_eq!(warmup_status_with(&b, &rb).unwrap().fleet, Some(peer));
+        assert!(fleet::configure(&b, "primary", &rb).is_err()); // no implicit self-election
+        for request in [
+            WarmupScheduleRequest {
+                interval_mins: Some(15),
+                all: true,
+                ..Default::default()
+            },
+            WarmupScheduleRequest {
+                cron: Some("*/5 * * * *".into()),
+                all: true,
+                ..Default::default()
+            },
+            WarmupScheduleRequest {
+                after_reset: true,
+                all: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(warmup_enable_with(&b, request.clone(), &rb).is_err());
+            let (ticket, cmd) = install(&a, &ra, request);
+            assert!(fleet::gate(&a, &ra, Some(&ticket)).is_ok());
+            assert!(fleet::gate(&b, &rb, Some(&ticket)).is_err());
+            assert!(fleet::gate(&b, &rb, None).is_err()); // unmarked timer including zero jitter
+            assert!(fleet::gate(&a, &ra, None).is_err());
+            let altered = Paths::from_dirs(
+                tmp.path().join("other-home"),
+                tmp.path().join("other-data"),
+                None,
+                None,
+            );
+            assert!(fleet::gate(&altered, &ra, Some(&ticket)).is_err());
+            fake_installed(&ra, &cmd, "*/5 * * * *");
+            assert!(fleet::configure(&a, "leave", &ra).is_err()); // remove existing schedule first
+            no_crontab(&ra);
+            warmup_disable_with(&a, &ra).unwrap();
+            assert!(fleet::gate(&a, &ra, Some(&ticket)).is_err());
+        }
+        assert!(fleet::configure(&a, "leave", &ra).unwrap().fleet.is_none());
+        assert!(fleet::gate(&b, &rb, None).is_err()); // primary leaving never promotes a peer
+    }
+    #[test]
+    fn deployed_record_cannot_be_cloned_as_a_second_primary() {
+        let tmp = tempdir();
+        let (a, ra) = node(&tmp.path().join("A"));
+        let (b, rb) = node(&tmp.path().join("B"));
+        fleet::configure(&a, "primary", &ra).unwrap();
+        fs::create_dir_all(rb.lock_dir().unwrap()).unwrap();
+        let f = "warmup-fleet-v1.json";
+        fs::copy(
+            ra.lock_dir().unwrap().join(f),
+            rb.lock_dir().unwrap().join(f),
+        )
+        .unwrap();
+        assert!(warmup_status_with(&b, &rb).is_err());
+        assert!(fleet::gate(&b, &rb, None).is_err());
+    }
+
+    // Child processes have no access to real schedulers, credentials or providers.
+    // They load two separately enrolled temporary host profiles and the same
+    // frozen native cron fixture. Only a successful durable claim writes a receipt.
+    #[test]
+    fn process_child() {
+        let Some(root) = std::env::var_os("ACCT_TEST_FLEET_FIXTURE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let (p, r) = node(&root.join(std::env::var("ACCT_TEST_FLEET_NODE").unwrap()));
+        let id = std::env::var("ACCT_TEST_FLEET_WORKER").unwrap();
+        let ticket = fs::read_to_string(root.join("ticket")).unwrap();
+        let cmd = fs::read_to_string(root.join("command")).unwrap();
+        let expr = std::env::var("ACCT_TEST_FLEET_CRON").unwrap();
+        fake_installed(&r, &cmd, &expr);
+        fs::write(root.join(format!("ready-{id}")), b"ready").unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while !root.join("go").is_file() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let at = std::env::var("ACCT_TEST_FLEET_AT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        if let Ok(Some(_)) = fleet::reserve_periodic(
+            &p,
+            &r,
+            &[],
+            true,
+            0,
+            &ticket,
+            Local.timestamp_opt(at, 0).unwrap(),
+        ) {
+            fs::write(
+                root.join(format!("claim-{id}")),
+                b"claimed before synthetic provider failure",
+            )
+            .unwrap();
+        }
+    }
+    fn fork_child(root: &Path, id: &str, node: &str, expr: &str, at: i64) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "schedule::tests::fleet_coordination::process_child",
+                "--nocapture",
+            ])
+            .env("ACCT_TEST_FLEET_FIXTURE", root)
+            .env("ACCT_TEST_FLEET_NODE", node)
+            .env("ACCT_TEST_FLEET_WORKER", id)
+            .env("ACCT_TEST_FLEET_CRON", expr)
+            .env("ACCT_TEST_FLEET_AT", at.to_string())
+            .spawn()
+            .unwrap()
+    }
+    #[test]
+    fn two_processes_race_then_restart_no_replay_for_interval_and_cron() {
+        for (request, expr) in [
+            (
+                WarmupScheduleRequest {
+                    interval_mins: Some(15),
+                    all: true,
+                    ..Default::default()
+                },
+                "*/15 * * * *",
+            ),
+            (
+                WarmupScheduleRequest {
+                    cron: Some("* * * * *".into()),
+                    all: true,
+                    ..Default::default()
+                },
+                "* * * * *",
+            ),
+        ] {
+            let tmp = tempdir();
+            let root = tmp.path();
+            let (a, ra) = node(&root.join("A"));
+            let (b, rb) = node(&root.join("B"));
+            let leader = fleet::configure(&a, "primary", &ra).unwrap().fleet.unwrap();
+            fleet::configure(&b, &leader.instance, &rb).unwrap();
+            let (ticket, cmd) = install(&a, &ra, request);
+            fs::write(root.join("command"), cmd).unwrap();
+            fs::write(root.join("ticket"), ticket).unwrap();
+            let at = 1_800_000_000;
+            let mut children = vec![
+                fork_child(root, "one", "A", expr, at),
+                fork_child(root, "two", "A", expr, at),
+                fork_child(root, "peer", "B", expr, at + 86400),
+            ];
+            let until = Instant::now() + Duration::from_secs(15);
+            while ["one", "two", "peer"]
+                .iter()
+                .any(|id| !root.join(format!("ready-{id}")).is_file())
+            {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fs::write(root.join("go"), b"go").unwrap();
+            for child in &mut children {
+                assert!(child.wait().unwrap().success());
+            }
+            assert_ne!(
+                root.join("claim-one").is_file(),
+                root.join("claim-two").is_file()
+            );
+            assert!(!root.join("claim-peer").exists());
+            assert!(fork_child(root, "restart", "A", expr, at + 1)
+                .wait()
+                .unwrap()
+                .success());
+            assert!(!root.join("claim-restart").exists());
+            assert!(fork_child(root, "backwards", "A", expr, at - 120)
+                .wait()
+                .unwrap()
+                .success());
+            assert!(!root.join("claim-backwards").exists());
+            assert!(fork_child(root, "next", "A", expr, at + 900)
+                .wait()
+                .unwrap()
+                .success());
+            assert!(root.join("claim-next").is_file());
+        }
+    }
+    #[test]
+    fn owners_not_aliases_control_dispatch_including_uncertain_errors() {
+        use crate::codex::tests::auth;
+        use acct_protocol::{AccountScope, CodexQuotaEntry, CodexQuotaSource, ExitCode};
+        let tmp = tempdir();
+        let (p, _) = node(tmp.path());
+        let h = Headless::from_paths(&p).unwrap();
+        for (alias, owner, g) in [
+            ("alpha", "same", 1),
+            ("beta", "same", 2),
+            ("gamma", "other", 1),
+        ] {
+            let home = h.init_headless_dir(alias).unwrap();
+            fs::write(home.join("auth.json"), auth(owner, g)).unwrap();
+        }
+        // Capture while all three authorized accounts exist.  The missing
+        // fourth slot simulates one originally authorized then removed.
+        let home = h.init_headless_dir("absent").unwrap();
+        fs::write(home.join("auth.json"), auth("removed", 1)).unwrap();
+        let plan = Plan::new(
+            &p,
+            WarmupScheduleRequest {
+                accounts: args(&["alpha", "beta", "gamma", "absent"]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::remove_file(home.join("auth.json")).unwrap();
+        let mut calls = vec![];
+        let (result, code, warnings, _) =
+            fleet::dispatch_batch(plan.confirmed_bindings().unwrap(), |alias, admit| {
+                h.warmup_reset_with(
+                    alias,
+                    |owner, home, _slot| admit(owner, home),
+                    |_| {
+                        calls.push(alias.to_owned());
+                        if alias == "alpha" {
+                            Err(CoreError::CommandFailed(
+                                "synthetic uncertain outcome".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |name, home| {
+                        Some(CodexQuotaEntry {
+                            alias: name.into(),
+                            quota_identity: None,
+                            scope: AccountScope::Headless,
+                            codex_home: home.display().to_string(),
+                            email: None,
+                            plan: None,
+                            source: CodexQuotaSource::LiveRpc,
+                            snapshot_at: None,
+                            ordinary_usage_allowed: None,
+                            rate_limit_reset_credits: None,
+                            windows: Default::default(),
+                            fallback_reason: None,
+                            error: None,
+                        })
+                    },
+                )
+            });
+        assert_eq!(calls, ["alpha", "gamma"]);
+        assert_eq!(code, ExitCode::PartialFailure);
+        assert_eq!(result.results.len(), 3);
+        assert_eq!(warnings.len(), 1);
+    }
+}
+
+#[test]
+fn reviewed_warmup_enable_refuses_reused_missing_unknown_and_new_targets_before_scheduler_writes() {
+    use crate::codex::tests::auth;
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let headless = Headless::from_paths(&paths).unwrap();
+    let old_raw = auth("old-user", 1);
+    let home = headless.init_headless_dir("work").unwrap();
+    let auth_file = home.join("auth.json");
+    fs::write(&auth_file, &old_raw).unwrap();
+    let expected = WarmupTargetExpectation {
+        alias: "work".into(),
+        owner: parse_auth(&old_raw).unwrap().owner(),
+        home_sha256: digest(&crate::journal::home_string(&home)),
+    };
+    let rt = MockRuntime::windows();
+    rt.allow("schtasks.exe");
+    let request =
+        |all: bool, expected_targets: Vec<WarmupTargetExpectation>| WarmupScheduleRequest {
+            accounts: if all { vec![] } else { vec!["work".into()] },
+            all,
+            expected_targets: Some(expected_targets),
+            ..Default::default()
+        };
+    let blocked = |request| {
+        assert!(warmup_enable_with(&paths, request, &rt).is_err());
+        // Slot coordination files may already exist, but the scheduler itself,
+        // fleet generation and reset ledger must not be changed.
+        assert!(rt.runs.borrow().is_empty());
+        assert!(rt.files.borrow().is_empty());
+        assert!(!rt.lock_dir().unwrap().join("warmup-fleet-v1.json").exists());
+        assert!(!paths.data_dir.join("codex-reset-warmup-v1.json").exists());
+    };
+    fs::write(&auth_file, auth("replacement-user", 1)).unwrap();
+    blocked(request(false, vec![expected.clone()]));
+    fs::write(&auth_file, &old_raw).unwrap();
+    blocked(request(
+        false,
+        vec![WarmupTargetExpectation {
+            home_sha256: "b".repeat(64),
+            ..expected.clone()
+        }],
+    ));
+    blocked(request(false, vec![expected.clone(), expected.clone()]));
+    fs::remove_file(&auth_file).unwrap();
+    blocked(request(false, vec![expected.clone()]));
+    fs::write(&auth_file, &old_raw).unwrap();
+
+    // An all-accounts confirmation cannot include a config-only or newly
+    // added registered slot that was not in the reviewed roster.
+    let other_home = headless.init_headless_dir("new").unwrap();
+    blocked(request(true, vec![expected.clone()]));
+    let other_raw = auth("another-user", 1);
+    fs::write(other_home.join("auth.json"), &other_raw).unwrap();
+    blocked(request(true, vec![expected.clone()]));
+    let other = WarmupTargetExpectation {
+        alias: "new".into(),
+        owner: parse_auth(&other_raw).unwrap().owner(),
+        home_sha256: digest(&crate::journal::home_string(&other_home)),
+    };
+    let installed = warmup_enable_with(
+        &paths,
+        request(true, vec![expected.clone(), other.clone()]),
+        &rt,
+    )
+    .unwrap();
+    assert!(installed.enabled);
+    let command = installed.command.unwrap();
+    assert!(!command.contains("--expect-targets-json"));
+    for digest in [
+        &expected.owner,
+        &expected.home_sha256,
+        &other.owner,
+        &other.home_sha256,
+    ] {
+        assert!(!command.contains(digest.as_str()));
+    }
+    let ticket = split_windows_command(&command).last().unwrap().clone();
+    let plan = fleet::bound_plan(&paths, &rt, Some(&ticket)).unwrap();
+    assert_eq!(plan.confirmed_bindings().unwrap().len(), 2);
+    assert!(plan
+        .confirmed_bindings()
+        .unwrap()
+        .iter()
+        .any(|b| b.alias == expected.alias
+            && b.owner.as_deref() == Some(expected.owner.as_str())
+            && b.home == expected.home_sha256));
+}
+
+#[test]
+fn standalone_plan_freezes_all_slots_and_never_dispatches_reused_renamed_or_unknown_aliases() {
+    use crate::codex::tests::auth;
+    use acct_protocol::ExitCode;
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let h = Headless::from_paths(&paths).unwrap();
+    for (alias, owner, generation) in [
+        ("reuse", "original", 1),
+        ("rename", "rename-owner", 1),
+        ("safe", "safe-owner", 1),
+        ("safe-copy", "safe-owner", 2),
+    ] {
+        let home = h.init_headless_dir(alias).unwrap();
+        fs::write(home.join("auth.json"), auth(owner, generation)).unwrap();
+    }
+    // A registered but unauthenticated slot is not implicitly authorized by
+    // today's plan merely because someone signs into it later.
+    h.init_headless_dir("unsigned").unwrap();
+    let rt = MockRuntime::windows();
+    rt.allow("schtasks.exe");
+    let installed = warmup_enable_with(
+        &paths,
+        WarmupScheduleRequest {
+            all: true,
+            ..Default::default()
+        },
+        &rt,
+    )
+    .unwrap();
+    assert!(installed.enabled && installed.fleet.is_none());
+    assert!(installed
+        .warning
+        .as_deref()
+        .unwrap()
+        .contains("fixed snapshot of 5"));
+    assert!(installed
+        .warning
+        .as_deref()
+        .unwrap()
+        .contains("no confirmed login"));
+    let cmd = split_windows_command(installed.command.as_deref().unwrap());
+    let ticket = cmd.last().unwrap();
+    assert!(fleet::valid_id(ticket));
+    assert!(fleet::gate(&paths, &rt, Some(ticket)).is_ok());
+    let plan = fleet::bound_plan(&paths, &rt, Some(ticket)).unwrap();
+    assert_eq!(plan.confirmed_bindings().unwrap().len(), 5);
+    assert_eq!(
+        plan.confirmed_bindings()
+            .unwrap()
+            .iter()
+            .filter(|b| b.owner.is_none())
+            .count(),
+        1
+    );
+
+    // Real managed rename/remove/login semantics for synthetic slots only.
+    h.remove("reuse").unwrap();
+    let reuse = h.init_headless_dir("reuse").unwrap();
+    fs::write(reuse.join("auth.json"), auth("replacement", 1)).unwrap();
+    h.rename("rename", "moved").unwrap();
+    fs::write(
+        h.home("unsigned").unwrap().join("auth.json"),
+        auth("new-login", 1),
+    )
+    .unwrap();
+    fs::write(
+        h.init_headless_dir("later").unwrap().join("auth.json"),
+        auth("later-owner", 1),
+    )
+    .unwrap();
+
+    let mut dispatched = vec![];
+    let (data, code, warnings, _) =
+        fleet::dispatch_batch(plan.confirmed_bindings().unwrap(), |alias, admit| {
+            h.warmup_reset_with(
+                alias,
+                |owner, home, _slot| admit(owner, home),
+                |_| {
+                    dispatched.push(alias.to_owned());
+                    Err(CoreError::CommandFailed(
+                        "synthetic uncertain outcome".into(),
+                    ))
+                },
+                |_, _| None,
+            )
+        });
+    // Only one originally bound account is called, even after uncertainty,
+    // despite a second independent grant in another originally bound slot.
+    assert_eq!(dispatched, ["safe"]);
+    assert_eq!(code, ExitCode::GeneralError);
+    assert_eq!(data.results.len(), 4);
+    assert!(data.results.iter().all(|r| r.error.is_some()));
+    assert_eq!(warnings.len(), 1);
+    assert!(data.results.iter().any(|r| r.alias == "reuse"
+        && r.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("identity or home changed")));
+    assert!(data.results.iter().any(|r| r.alias == "unsigned"
+        && r.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("no confirmed login")));
+    assert!(!data
+        .results
+        .iter()
+        .any(|r| r.alias == "later" || r.alias == "moved"));
+
+    // Reconstruct an older on-disk plan, with matching ticket/native command
+    // but no identity evidence. It must remain readable and not dispatch.
+    let state_path = rt.lock_dir().unwrap().join("warmup-fleet-v1.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    legacy["active"].as_object_mut().unwrap().remove("bindings");
+    crate::vault::atomic_write(&state_path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(fleet::gate(&paths, &rt, Some(ticket)).is_err());
+    assert!(fleet::gate(&paths, &rt, None).is_err());
+    let xml = format!("<Task><Triggers><Repetition><Interval>PT240M</Interval></Repetition></Triggers><Actions><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>", cmd[0], windows_command_line(&cmd[1..]));
+    rt.script_success("schtasks.exe", &["/Query", "/TN", TASK_NAME, "/XML"], &xml);
+    let status = warmup_status_with(&paths, &rt).unwrap();
+    assert!(status.enabled && status.warning.as_deref().unwrap().contains("re-enable"));
+    // The legacy non-manual CLI branch refuses before touching RealRuntime.
+    let err = run_warmup(
+        &paths,
+        WarmupInvocation {
+            aliases: &[],
+            all: true,
+            jitter: 0,
+            timeout: 1,
+            after_reset: false,
+            ticket: None,
+            manual: false,
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--manual"));
+}
+
+#[test]
+fn fleet_cas_rejects_wrong_device_and_stale_role_before_native_commands() {
+    let tmp = tempdir();
+    let mut rt = MockRuntime::linux();
+    rt.lock_dir = tmp.path().join("local");
+    no_crontab(&rt);
+    let p = paths(&tmp);
+    let id = warmup_status_with(&p, &rt).unwrap().scheduler_id.unwrap();
+    let old = rt.runs.borrow().len();
+    assert!(fleet::configure_checked(&p, "primary", &"f".repeat(32), None, &rt).is_err());
+    assert_eq!(rt.runs.borrow().len(), old);
+    fleet::configure_checked(&p, "primary", &id, None, &rt).unwrap();
+    let old = rt.runs.borrow().len();
+    assert!(fleet::configure_checked(&p, "leave", &id, None, &rt).is_err());
+    assert_eq!(rt.runs.borrow().len(), old);
+    assert_eq!(fleet::status(&rt).unwrap().unwrap().authority, id);
+}
+
+#[test]
+fn fleet_checks_installed_cadence_revoked_generation_and_real_timer_variance() {
+    use chrono::{Local, TimeZone};
+    let tmp = tempdir();
+    let mut rt = MockRuntime::linux();
+    rt.lock_dir = tmp.path().join("instance");
+    no_crontab(&rt);
+    rt.mark_unavailable("systemctl");
+    rt.allow("crontab");
+    let p = paths(&tmp);
+    fleet::configure(&p, "primary", &rt).unwrap();
+    let req = WarmupScheduleRequest {
+        interval_mins: Some(15),
+        all: true,
+        ..Default::default()
+    };
+    let installed = warmup_enable_with(&p, req.clone(), &rt).unwrap();
+    let command = installed.command.unwrap();
+    let ticket = split_command(&command).last().unwrap().clone();
+    let fake = |cron: &str| {
+        rt.script_success(
+            "crontab",
+            &["-l"],
+            &format!("{CRON_BEGIN}\n{cron} {command} >/dev/null 2>&1\n{CRON_END}\n"),
+        )
+    };
+    let claim = |n: i64| {
+        fleet::reserve_periodic(
+            &p,
+            &rt,
+            &[],
+            true,
+            0,
+            &ticket,
+            Local.timestamp_opt(1_800_000_000 + n, 0).unwrap(),
+        )
+    };
+    fake("0 1 * * *");
+    assert!(claim(0).is_err());
+    assert!(warmup_status_with(&p, &rt)
+        .unwrap()
+        .warning
+        .unwrap()
+        .contains("dispatch is blocked"));
+    fake("*/15 * * * *");
+    assert!(claim(0).unwrap().is_some());
+    assert!(claim(1).unwrap().is_none());
+    assert!(claim(898).unwrap().is_some());
+    assert!(claim(903).unwrap().is_none());
+    assert!(claim(1750).unwrap().is_none());
+    assert!(claim(1800).unwrap().is_some());
+    rt.fail("crontab", &["-"], "Synthetic update failure");
+    assert!(warmup_enable_with(&p, req, &rt).is_err());
+    let stale = warmup_status_with(&p, &rt).unwrap();
+    assert!(stale.enabled && stale.warning.unwrap().contains("dispatch is blocked"));
+    assert!(claim(2700).is_err());
+    assert!(pending_state(&rt).get("pending_native_transition").is_none(),
+        "unchanged absent systemd backend and exact previous crontab permit closing the known failed transition");
+}
+
+// These fixtures start with no registered fleet plan. Even if individual
+// native rollback calls complete or the old unit files are restored, their
+// full native absence cannot be established. Preserve the fence and report
+// the original native error rather than claiming a confirmed rollback.
+fn assert_native_recovery_pending(
+    runtime: &dyn ScheduleRuntime,
+    error: CoreError,
+    kind: &str,
+    original_error: &str,
+) {
+    assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(original_error), "{message}");
+    let state = pending_state(runtime);
+    let marker = &state["pending_native_transition"];
+    assert_eq!(marker["kind"], kind);
+    let id = marker["id"].as_str().unwrap();
+    assert!(fleet::valid_id(id));
+    assert!(state["active"].is_null());
+    assert!(
+        message.contains(id) && message.contains("recovery-ack"),
+        "{message}"
+    );
+}
+
+fn pending_state(runtime: &dyn ScheduleRuntime) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(runtime.lock_dir().unwrap().join(fleet::STATE)).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn scheduler_pending_transition_survives_crash_and_rejects_legacy_reader_and_replay() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousState {
+        instance: String,
+        authority: Option<String>,
+        active_dir: Option<PathBuf>,
+        active: Option<Plan>,
+        last_periodic: i64,
+        last_interval_due: i64,
+        last_calendar: i64,
+    }
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let runtime = MockRuntime::windows();
+    runtime.allow("schtasks.exe");
+    let old = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime).unwrap();
+    let ticket = split_windows_command(old.command.as_deref().unwrap())
+        .last()
+        .unwrap()
+        .clone();
+    let raw = fs::read(runtime.lock_dir.join(fleet::STATE)).unwrap();
+    let prior: PreviousState = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        fleet::valid_id(&prior.instance) && prior.active.is_some() && prior.active_dir.is_some()
+    );
+    assert!(prior.authority.is_none());
+    assert_eq!(
+        (
+            prior.last_periodic,
+            prior.last_interval_due,
+            prior.last_calendar
+        ),
+        (0, 0, 0)
+    );
+
+    // Durable publication, then simulated crash before the first native write.
+    {
+        let _lock = schedule_lock(&runtime).unwrap();
+        let mut plan = Plan::new(&paths, WarmupScheduleRequest::default()).unwrap();
+        let _stage = fleet::stage_plan(&paths, &runtime, &mut plan).unwrap();
+    }
+    let state = pending_state(&runtime);
+    let id = state["pending_native_transition"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let instance = state["instance"].as_str().unwrap().to_owned();
+    assert_eq!(state["pending_native_transition"]["kind"], "enable");
+    assert!(state["active"].is_null());
+    assert!(serde_json::from_slice::<PreviousState>(
+        &fs::read(runtime.lock_dir.join(fleet::STATE)).unwrap()
+    )
+    .is_err());
+    let before_raw = fs::read(runtime.lock_dir.join(fleet::STATE)).unwrap();
+    let calls = runtime.calls("schtasks.exe").len();
+    assert!(matches!(
+        warmup_enable_with(&paths, WarmupScheduleRequest::default(), &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(matches!(
+        warmup_disable_with(&paths, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(matches!(
+        fleet::configure_checked(&paths, "primary", &instance, None, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(fleet::gate(&paths, &runtime, Some(&ticket)).is_err());
+    assert_eq!(runtime.calls("schtasks.exe").len(), calls);
+    let status = warmup_status_with(&paths, &runtime).unwrap_err();
+    assert!(
+        status.to_string().contains(&id)
+            && status.to_string().contains(&instance)
+            && status.to_string().contains("recovery-ack")
+    );
+    assert!(matches!(
+        warmup_recovery_ack_with(&paths, &instance, &id, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    runtime.native_boot.set([2; 32]);
+    assert!(matches!(
+        warmup_recovery_ack_with(&paths, &"f".repeat(32), &id, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert!(matches!(
+        warmup_recovery_ack_with(&paths, &instance, &"f".repeat(32), &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    let alternate = Paths::from_dirs(
+        tmp.path().join("home"),
+        tmp.path().join("other-data"),
+        None,
+        None,
+    );
+    assert!(matches!(
+        warmup_recovery_ack_with(&alternate, &instance, &id, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    runtime.script_success(
+        "schtasks.exe",
+        &["/Query", "/FO", "CSV", "/NH"],
+        &format!(r#""{TASK_NAME}","fixture""#),
+    );
+    assert!(matches!(
+        warmup_recovery_ack_with(&paths, &instance, &id, &runtime),
+        Err(CoreError::RecoveryRequired(_))
+    ));
+    assert_eq!(
+        fs::read(runtime.lock_dir.join(fleet::STATE)).unwrap(),
+        before_raw
+    );
+    runtime.script_success(
+        "schtasks.exe",
+        &["/Query", "/FO", "CSV", "/NH"],
+        "malformed native task output",
+    );
+    assert!(warmup_recovery_ack_with(&paths, &instance, &id, &runtime).is_err());
+    runtime.script_success("schtasks.exe", &["/Query", "/FO", "CSV", "/NH"], "");
+    let result = warmup_recovery_ack_with(&paths, &instance, &id, &runtime).unwrap();
+    assert!(
+        !result.enabled
+            && result
+                .warning
+                .unwrap()
+                .contains("Dispatch remains disarmed")
+    );
+    assert!(fleet::gate(&paths, &runtime, Some(&ticket)).is_err());
+    let raw = fs::read(runtime.lock_dir.join(fleet::STATE)).unwrap();
+    let after: PreviousState = serde_json::from_slice(&raw).unwrap();
+    assert!(after.active.is_none());
+    assert!(pending_state(&runtime)
+        .get("pending_native_transition")
+        .is_none());
+    assert!(!runtime.calls("schtasks.exe")[calls..]
+        .iter()
+        .any(|c| c.args[0] == "/Create" || c.args[0] == "/Delete"));
+}
+
+#[test]
+fn scheduler_recovery_ack_requires_exact_new_boot_and_no_linux_native_task_or_job() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let runtime = MockRuntime::linux();
+    runtime.allow("systemctl");
+    no_crontab(&runtime);
+    {
+        let _lock = schedule_lock(&runtime).unwrap();
+        fleet::stage_disable(&paths, &runtime).unwrap();
+    }
+    let state = pending_state(&runtime);
+    let id = state["pending_native_transition"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let instance = state["instance"].as_str().unwrap().to_owned();
+    assert_eq!(state["pending_native_transition"]["kind"], "disable");
+    runtime.native_boot.set([2; 32]);
+    for unit in [SYSTEMD_TIMER, SYSTEMD_SERVICE] {
+        runtime.script_success(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                "--all",
+                "--property=LoadState",
+                "--property=FragmentPath",
+                "--property=DropInPaths",
+                unit,
+            ],
+            "LoadState=not-found
+FragmentPath=
+DropInPaths=
+",
+        );
+    }
+    let job_args = [
+        "--user",
+        "list-jobs",
+        "--no-pager",
+        "--no-legend",
+        "--plain",
+    ];
+    runtime.file(TIMER_PATH, TIMER_TEXT);
+    assert!(warmup_recovery_ack_with(&paths, &instance, &id, &runtime).is_err());
+    runtime.files.borrow_mut().remove(Path::new(TIMER_PATH));
+    runtime.script_success(
+        "systemctl",
+        &job_args,
+        &format!(
+            "7 {SYSTEMD_TIMER} start waiting
+"
+        ),
+    );
+    assert!(warmup_recovery_ack_with(&paths, &instance, &id, &runtime).is_err());
+    runtime.script_success("systemctl", &job_args, "unverified job output");
+    assert!(warmup_recovery_ack_with(&paths, &instance, &id, &runtime).is_err());
+    runtime.script_success(
+        "systemctl",
+        &job_args,
+        "8 unrelated.service start waiting
+",
+    );
+    runtime.script_success(
+        "crontab",
+        &["-l"],
+        &format!(
+            "{CRON_BEGIN}
+0 9 * * * '/bin/acct' warmup codex --all
+{CRON_END}
+"
+        ),
+    );
+    assert!(warmup_recovery_ack_with(&paths, &instance, &id, &runtime).is_err());
+    assert!(pending_state(&runtime)
+        .get("pending_native_transition")
+        .is_some());
+    no_crontab(&runtime);
+    let result = warmup_recovery_ack_with(&paths, &instance, &id, &runtime).unwrap();
+    assert!(!result.enabled);
+    assert!(pending_state(&runtime)
+        .get("pending_native_transition")
+        .is_none());
+    assert!(pending_state(&runtime)["active"].is_null());
+    assert!(runtime
+        .calls("systemctl")
+        .iter()
+        .all(
+            |c| native_schedule_effect(&c.program, &c.args, c.stdin.is_some())
+                == NativeScheduleEffect::ReadOnly
+        ));
+    assert!(runtime.calls("crontab").iter().all(|c| c.args == ["-l"]));
+}
+
+#[test]
+fn scheduler_definite_native_not_started_closes_marker_without_rearming_old_dispatch() {
+    let tmp = tempdir();
+    let paths = paths(&tmp);
+    let first = MockRuntime::windows();
+    first.allow("schtasks.exe");
+    let old = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &first).unwrap();
+    let old_ticket = split_windows_command(old.command.as_deref().unwrap())
+        .last()
+        .unwrap()
+        .clone();
+    let mut missing = MockRuntime::windows();
+    missing.lock_dir = first.lock_dir.clone();
+    missing.mark_unavailable("schtasks.exe");
+    let err = warmup_enable_with(&paths, WarmupScheduleRequest::default(), &missing).unwrap_err();
+    assert!(
+        matches!(err, CoreError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+        "{err}"
+    );
+    let state = pending_state(&missing);
+    assert!(state.get("pending_native_transition").is_none());
+    assert!(state["active"].is_null());
+    assert!(fleet::gate(&paths, &missing, Some(&old_ticket)).is_err());
 }

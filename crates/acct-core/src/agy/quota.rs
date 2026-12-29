@@ -11,6 +11,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
 use crate::{
+    grant_use::{Fingerprint, GrantUse},
     paths::Paths,
     process::{self, executable, find_program},
     CoreError,
@@ -20,14 +21,25 @@ use super::{
     require_tx_clear,
     slots::{
         account_action_details, classify_account_action, invalid_grant, isolated_command,
-        live_account, merge_token_metadata, parse_cli_token, prepare_homes_root,
-        preserve_isolated_dir, read_active_token, read_isolated_token, resolve_for_job_binding,
-        write_isolated_token, AccountStatus, AgyAccount, AgyOAuthTokenFile, AgyStore, AgyVault,
-        BoundJob,
+        live_account, parse_cli_token, prepare_homes_root, preserve_isolated_dir,
+        read_active_token, resolve_for_job_binding, AccountStatus, AgyAccount, AgyOAuthTokenFile,
+        AgyStore, AgyVault, BoundJob,
     },
 };
 
+#[cfg(test)]
+use super::slots::read_isolated_token;
+#[cfg(windows)]
+use super::slots::write_isolated_token;
+
+#[cfg(windows)]
+const MINIMUM_VERSION: (u64, u64, u64) = (1, 6, 0);
+#[cfg(unix)]
 const MINIMUM_VERSION: (u64, u64, u64) = (1, 5, 27);
+#[cfg(windows)]
+const MINIMUM_VERSION_LABEL: &str = "1.6.0";
+#[cfg(unix)]
+const MINIMUM_VERSION_LABEL: &str = "1.5.27";
 const GCP_FALLBACK_NOTE: &str = "GCP project billing (fallback)";
 
 pub fn resolve_binary(binary: Option<&Path>) -> Result<PathBuf, CoreError> {
@@ -70,27 +82,34 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-pub fn version(binary: &Path, timeout_secs: u64) -> Result<String, CoreError> {
+pub(super) fn detected_version(binary: &Path, timeout_secs: u64) -> Result<String, CoreError> {
     let mut command = process::command_for(binary.as_os_str());
     command.arg("--version");
     let (success, bytes) = process::output(&mut command, "AGY version check", timeout_secs)?;
     let version = std::str::from_utf8(&bytes).unwrap_or_default().trim();
-    let parsed = parse_version(version).filter(|_| success).ok_or_else(|| {
+    parse_version(version).filter(|_| success).ok_or_else(|| {
         CoreError::CommandFailed("AGY --version did not return a plain version".into())
     })?;
-    if parsed < MINIMUM_VERSION {
-        return Err(CoreError::CommandFailed(
-            "AGY 1.5.27 or newer is required".into(),
-        ));
-    }
     Ok(version.into())
 }
 
-pub fn query(
-    binary: Option<&Path>,
-    timeout_secs: u64,
-    slot: Option<(&str, &Path)>,
-) -> AgyQuotaEntry {
+pub(super) fn version_supported(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| v >= MINIMUM_VERSION)
+}
+
+pub fn version(binary: &Path, timeout_secs: u64) -> Result<String, CoreError> {
+    let version = detected_version(binary, timeout_secs)?;
+    if !version_supported(&version) {
+        return Err(CoreError::CommandFailed(format!(
+            "AGY {MINIMUM_VERSION_LABEL} or newer is required"
+        )));
+    }
+    Ok(version)
+}
+
+// Unowned raw-home usage is a synthetic test helper, not a production managed path.
+#[cfg(test)]
+fn query(binary: Option<&Path>, timeout_secs: u64, slot: Option<(&str, &Path)>) -> AgyQuotaEntry {
     let (alias, active) = slot.map_or(("active", true), |(alias, _)| (alias, false));
     let mut entry = entry(alias, active);
     if let Some((_, dir)) = slot {
@@ -99,9 +118,10 @@ pub fn query(
         }
     }
     let result = (|| {
+        let (_, dir) = slot.ok_or_else(shared_live_quota_error)?;
         let binary = resolve_binary(binary)?;
         entry.agy_version = Some(version(&binary, timeout_secs)?);
-        usage(&binary, timeout_secs, &mut entry, slot.map(|(_, dir)| dir))
+        usage(&binary, timeout_secs, &mut entry, dir)
     })();
     entry.error = result.err().map(usage_error_info);
     entry
@@ -119,6 +139,7 @@ fn usage_error_info(error: CoreError) -> ErrorInfo {
 fn entry(alias: &str, active: bool) -> AgyQuotaEntry {
     AgyQuotaEntry {
         alias: alias.into(),
+        quota_identity: None,
         active,
         source: AgyQuotaSource::AgyUsageCli,
         agy_version: None,
@@ -177,22 +198,51 @@ fn business_without_consumer_quota(
         || message.contains("no quota groups")
 }
 
+#[cfg(test)]
 fn usage(
     binary: &Path,
     timeout_secs: u64,
     entry: &mut AgyQuotaEntry,
-    dir: Option<&Path>,
+    dir: &Path,
 ) -> Result<(), CoreError> {
-    let mut command = match dir {
-        Some(dir) => isolated_command(binary, &std::path::absolute(dir)?),
-        None => process::command_for(binary.as_os_str()),
-    };
+    let mut command = usage_command(binary, entry, dir)?;
+    usage_with_completion(&mut command, timeout_secs, entry, &mut false)
+}
+
+// All fallible layout/path setup precedes the durable grant dispatch fence.
+fn usage_command(
+    binary: &Path,
+    entry: &AgyQuotaEntry,
+    dir: &Path,
+) -> Result<std::process::Command, CoreError> {
+    #[cfg(unix)]
+    super::slots::unix_layout::choose_layout(dir, entry.agy_version.as_deref().unwrap_or(""))?;
+    #[cfg(windows)]
+    let _ = entry;
+    let mut command = isolated_command(binary, &std::path::absolute(dir)?);
     command.args(["usage", "--json"]);
-    let (success, stdout, stderr) =
-        process::output_with_stderr(&mut command, "AGY usage", timeout_secs)?;
+    Ok(command)
+}
+
+fn usage_with_completion(
+    command: &mut std::process::Command,
+    timeout_secs: u64,
+    entry: &mut AgyQuotaEntry,
+    completed: &mut bool,
+) -> Result<(), CoreError> {
+    let (success, stdout, stderr, tree_ok) =
+        process::output_with_stderr_evidenced(command, "AGY usage", timeout_secs)?;
     let now = Utc::now();
     entry.buckets = match parse_usage(&stdout, &stderr, success, now) {
-        Ok(buckets) => buckets,
+        Ok(buckets) => {
+            if !tree_ok {
+                return Err(CoreError::RecoveryRequired(
+                    "AGY returned quota, but its native process tree did not confirm successful completion".into(),
+                ));
+            }
+            *completed = success;
+            buckets
+        }
         Err(error) if business_without_consumer_quota(entry, &error, &stdout, &stderr) => {
             entry.billing_note = Some(GCP_FALLBACK_NOTE.into());
             AgyQuotaBuckets::default()
@@ -203,35 +253,54 @@ fn usage(
     Ok(())
 }
 
+fn read_quota_active(paths: &Paths) -> Result<Option<Vec<u8>>, CoreError> {
+    #[cfg(windows)]
+    return super::windows::read_quota_active(paths);
+    #[cfg(unix)]
+    super::slots::read_quota_file_sources(&paths.gemini_dir(), false, None)
+}
+
 pub fn query_all(
     paths: &Paths,
     binary_override: Option<&Path>,
     accounts_filter: &[String],
     timeout_secs: u64,
 ) -> Result<Vec<AgyQuotaEntry>, CoreError> {
-    let binary = match resolve_binary(binary_override) {
-        Ok(binary) => binary,
-        Err(error) => {
-            let mut active = entry("active", true);
-            active.error = Some(error.error_info());
-            return Ok(vec![active]);
-        }
-    };
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
-    let live = read_active_token(paths)?;
-    query_all_with(
+    let live = read_quota_active(paths)?;
+    let (binary, version) = match resolve_binary(binary_override) {
+        Ok(binary) => {
+            let v = version(&binary, timeout_secs);
+            (binary, v)
+        }
+        Err(error) => (PathBuf::new(), Err(error)),
+    };
+    query_accounts(
         &store,
         &binary,
+        &version,
         live.as_deref(),
         accounts_filter,
         timeout_secs,
     )
+    .map(|q| q.entries)
 }
 
 fn project_billing(row: &mut AgyQuotaEntry) {
     row.source = AgyQuotaSource::ProjectBilling;
     row.billing_note = Some("GCP project billing. Consumer quota does not apply.".into());
+}
+
+use super::slots::GrantGuard as SharedQuota;
+
+fn discard_failed_quota(row: &mut AgyQuotaEntry) {
+    if row.error.is_some() {
+        row.quota_identity = None;
+        row.snapshot_at = None;
+        row.buckets = AgyQuotaBuckets::default();
+        row.billing_note = None;
+    }
 }
 
 /// The desktop asks for one row at a time. A selected saved alias must never
@@ -243,7 +312,7 @@ pub(crate) fn query_direct(
 ) -> Result<Vec<AgyQuotaEntry>, CoreError> {
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
-    let live = read_active_token(paths)?;
+    let live = read_quota_active(paths)?;
     query_direct_with(&store, live.as_deref(), filter, timeout_secs, None)
 }
 
@@ -255,7 +324,8 @@ fn query_direct_with(
     binary_override: Option<&Path>,
 ) -> Result<Vec<AgyQuotaEntry>, CoreError> {
     let mut vault = store.load()?;
-    let mut observed = super::slots::live::Live::from_file(&vault, live);
+    let observed = super::slots::live::Live::from_file(&vault, live);
+    let shared = SharedQuota::new(&vault, live)?;
     let active_alias = observed
         .account
         .as_ref()
@@ -279,31 +349,22 @@ fn query_direct_with(
         }
         let target = QuotaTarget::preferred(&vault, account);
         let mut row = target.entry(&vault, None);
-        if is_business(&row) {
+        if target.error.is_none() && target.slot_id.is_some() && is_business(&row) {
             project_billing(&mut row);
             entries.push(row);
         } else {
             targets.push(target);
         }
     }
-    if !active && targets.is_empty() {
+    if active {
+        entries.insert(0, query_active(&observed));
+    }
+    if targets.is_empty() {
         return Ok(entries);
     }
     let binary = match resolve_binary(binary_override) {
         Ok(binary) => binary,
         Err(error) => {
-            if active {
-                let mut row = entry(active_alias, true);
-                if let Some(token) = &observed.token {
-                    apply_token_metadata(&mut row, token);
-                }
-                if is_business(&row) {
-                    project_billing(&mut row);
-                } else {
-                    row.error = Some(error.error_info());
-                }
-                entries.push(row);
-            }
             for target in targets {
                 let mut row = target.entry(&vault, None);
                 row.error = target.error.or_else(|| Some(error.error_info()));
@@ -313,95 +374,53 @@ fn query_direct_with(
         }
     };
     let version = version(&binary, timeout_secs);
-    if active {
-        if version.is_ok() {
-            observed.observe(store, &vault, &binary, timeout_secs);
-        }
-        entries.insert(
-            0,
-            query_active(
-                store,
-                &mut vault,
-                &observed,
-                &binary,
-                &version,
-                timeout_secs,
-                true,
-            ),
-        );
+    // A desktop batch shares one version probe, but each provider grant
+    // completes its own rotation/writeback before starting the next query.
+    for target in &targets {
+        entries.extend(query_isolated_targets(
+            store,
+            &mut vault,
+            std::slice::from_ref(target),
+            &shared,
+            &binary,
+            &version,
+            timeout_secs,
+        ));
     }
-    entries.extend(query_isolated_targets(
-        store,
-        &mut vault,
-        &targets,
-        None,
-        &binary,
-        &version,
-        timeout_secs,
-    ));
     Ok(entries)
 }
 
-fn query_active(
-    store: &AgyStore<'_>,
-    vault: &mut AgyVault,
-    observed: &super::slots::live::Live,
-    binary: &Path,
-    version: &Result<String, CoreError>,
-    timeout_secs: u64,
-    direct: bool,
-) -> AgyQuotaEntry {
-    let current = &observed.account;
-    let live_token = &observed.token;
-    let live_slot_id = &observed.slot;
-    let mut active = entry(
-        current.as_ref().map_or("active", |account| &account.alias),
-        true,
-    );
-    if let Some(token) = live_token {
-        apply_token_metadata(&mut active, token);
+// A shared grant belongs to the native client. Both ambient usage and a
+// temporary copy can refresh it; the latter would leave the live client with
+// a stale refresh token. No supported non-mutating consumer quota API is known.
+fn shared_live_quota_error() -> CoreError {
+    CoreError::PreflightBlocked {
+        message: "Shared AGY login quota is unavailable safely; use an independently authorized isolated slot".into(),
+        details: Some(serde_json::json!({"reason":"shared_login_quota_unsafe"})),
     }
-    let disabled = current.as_ref().is_some_and(|account| account.disabled);
-    let active_sub = current.as_ref().map(|account| &account.sub);
-    if direct && is_business(&active) {
-        project_billing(&mut active);
-        return active;
-    }
-    active.error = match version {
-        Ok(version) => {
-            active.agy_version = Some(version.clone());
-            let mut error = if disabled {
-                Some(CoreError::blocked("The AGY account is disabled"))
-            } else {
-                live_slot_id
-                    .as_deref()
-                    .map(|id| store.check_slot_idle(id))
-                    .transpose()
-                    .and_then(|_guard| usage(binary, timeout_secs, &mut active, None))
-                    .err()
-            };
-            if let Some(sub) = active_sub {
-                if error.as_ref().and_then(account_action_details).is_some() {
-                    let mut updated = vault.clone();
-                    updated.mark_validation_required(sub);
-                    match store.save(&updated) {
-                        Ok(()) => *vault = updated,
-                        Err(problem) => error = Some(problem),
-                    }
-                }
-            }
-            error.map(usage_error_info)
-        }
-        Err(error) => Some(error.error_info()),
-    };
-    active
 }
 
-fn route_conflict() -> ErrorInfo {
-    CoreError::blocked(
-        "Native AGY login differs from the saved route. Verify the credential before retrying",
-    )
-    .error_info()
+fn query_active(observed: &super::slots::live::Live) -> AgyQuotaEntry {
+    let mut active = entry(
+        observed.account.as_ref().map_or("active", |a| &a.alias),
+        true,
+    );
+    let Some(token) = &observed.token else {
+        active.error = Some(
+            CoreError::CredentialInvalid("No active AGY credentials were found".into())
+                .error_info(),
+        );
+        return active;
+    };
+    apply_token_metadata(&mut active, token);
+    if observed.account.as_ref().is_some_and(|a| a.disabled) {
+        active.error = Some(CoreError::blocked("The AGY account is disabled").error_info());
+    } else if is_business(&active) {
+        project_billing(&mut active);
+    } else {
+        active.error = Some(shared_live_quota_error().error_info());
+    }
+    active
 }
 
 /// Account-level entries plus the entry that already describes each queried
@@ -411,6 +430,7 @@ struct AccountQuota {
     by_credential: BTreeMap<String, AgyQuotaEntry>,
 }
 
+#[cfg(test)]
 fn query_all_with(
     store: &AgyStore<'_>,
     binary: &Path,
@@ -444,37 +464,15 @@ fn query_accounts(
             Err(error) => return Err(error),
         }
     }
-    let mut observed = super::slots::live::Live::from_file(&vault, live);
-    if version.is_ok() {
-        observed.observe(store, &vault, binary, timeout_secs);
-    }
-    let active = query_active(
-        store,
-        &mut vault,
-        &observed,
-        binary,
-        version,
-        timeout_secs,
-        false,
-    );
+    let observed = super::slots::live::Live::from_file(&vault, live);
+    let shared = SharedQuota::new(&vault, live)?;
+    let active = query_active(&observed);
     let current = observed.account;
     let live_slot_id = observed.slot;
     let mut entries = vec![active];
     let mut by_credential = BTreeMap::new();
     if let Some(id) = &live_slot_id {
-        let quota = if observed.conflict {
-            // A job can bind a non-preferred credential. Cache that exact ID as
-            // blocked so the job pass cannot resurrect stale active evidence.
-            let account = vault.select_account(id)?;
-            let mut row = entry(&account.alias, false);
-            if let Some(slot) = vault.slot(id) {
-                apply_token_metadata(&mut row, &slot.token_payload);
-            }
-            row.error = Some(route_conflict());
-            row
-        } else {
-            entries[0].clone()
-        };
+        let quota = entries[0].clone();
         by_credential.insert(id.clone(), quota);
     }
     let targets: Vec<_> = vault
@@ -486,19 +484,13 @@ fn query_accounts(
                 .is_none_or(|live| live.alias != account.alias)
                 && (accounts_filter.is_empty() || selected.contains(account.alias.as_str()))
         })
-        .map(|account| {
-            let mut target = QuotaTarget::preferred(&vault, account);
-            if observed.conflict && target.slot_id.is_some() && target.slot_id == live_slot_id {
-                target.error = Some(route_conflict());
-            }
-            target
-        })
+        .map(|account| QuotaTarget::preferred(&vault, account))
         .collect();
     let results = query_isolated_targets(
         store,
         &mut vault,
         &targets,
-        None,
+        &shared,
         binary,
         version,
         timeout_secs,
@@ -523,7 +515,7 @@ pub(crate) fn query_all_with_jobs(
     bindings: &[JobBinding],
     timeout_secs: u64,
 ) -> Result<(Vec<AgyQuotaEntry>, BTreeMap<String, AgyQuotaEntry>), CoreError> {
-    query_all_with_jobs_with(paths, bindings, timeout_secs, None)
+    query_all_with_jobs_with(paths, bindings, timeout_secs, None, read_quota_active)
 }
 
 fn query_all_with_jobs_with(
@@ -531,26 +523,27 @@ fn query_all_with_jobs_with(
     bindings: &[JobBinding],
     timeout_secs: u64,
     binary_override: Option<&Path>,
+    read_live: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
 ) -> Result<(Vec<AgyQuotaEntry>, BTreeMap<String, AgyQuotaEntry>), CoreError> {
     let store = AgyStore::new(paths);
     let _lock = store.lock_clear()?;
-    let live = read_active_token(paths)?;
-    let mode = resolve_binary(binary_override).map(|binary| {
-        let version = version(&binary, timeout_secs);
-        (binary, version)
-    });
-    let (entries, mut by_credential) = match &mode {
-        Ok((binary, version)) => {
-            let quota =
-                query_accounts(&store, binary, version, live.as_deref(), &[], timeout_secs)?;
-            (quota.entries, quota.by_credential)
+    let live = read_live(paths)?;
+    let (binary, version) = match resolve_binary(binary_override) {
+        Ok(binary) => {
+            let v = version(&binary, timeout_secs);
+            (binary, v)
         }
-        Err(error) => {
-            let mut active = entry("active", true);
-            active.error = Some(error.error_info());
-            (vec![active], BTreeMap::new())
-        }
+        Err(error) => (PathBuf::new(), Err(error)),
     };
+    let quota = query_accounts(
+        &store,
+        &binary,
+        &version,
+        live.as_deref(),
+        &[],
+        timeout_secs,
+    )?;
+    let (entries, mut by_credential) = (quota.entries, quota.by_credential);
     if !bindings
         .iter()
         .any(|binding| binding.provider == AccountProvider::Agy)
@@ -559,12 +552,7 @@ fn query_all_with_jobs_with(
     }
     let mut vault = store.load()?;
     let (configured_root, root) = prepare_homes_root(paths)?;
-    let live_token = live.as_deref().and_then(|raw| parse_cli_token(raw).ok());
-    let live_slot_id = live
-        .as_deref()
-        .zip(live_token.as_ref())
-        .and_then(|(raw, token)| vault.active_slot(raw, token))
-        .map(|slot| slot.credential_id.clone());
+    let shared = SharedQuota::new(&vault, live.as_deref())?;
     let mut job_entries = BTreeMap::new();
     for binding in bindings
         .iter()
@@ -582,27 +570,24 @@ fn query_all_with_jobs_with(
                 match by_credential.get(&id) {
                     Some(quota) => quota.clone(),
                     None => {
-                        let mut quota = entry(&alias, live_slot_id.as_deref() == Some(&id));
-                        quota.error = match &mode {
-                            Err(error) => Some(error.error_info()),
-                            Ok((binary, version)) => match version {
-                                Err(error) => Some(error.error_info()),
-                                Ok(version) => {
-                                    quota.agy_version = Some(version.clone());
-                                    run_isolated_usage(
-                                        &store,
-                                        &vault,
-                                        binary,
-                                        timeout_secs,
-                                        &id,
-                                        &mut quota,
-                                    )
-                                    .and_then(|query| persist_usage(&store, &mut vault, query))
-                                    .err()
-                                    .map(usage_error_info)
-                                }
-                            },
+                        let target = QuotaTarget {
+                            alias,
+                            slot_id: Some(id.clone()),
+                            error: bound.account.disabled.then(|| {
+                                CoreError::blocked("The AGY account is disabled").error_info()
+                            }),
                         };
+                        let quota = query_isolated_targets(
+                            &store,
+                            &mut vault,
+                            &[target],
+                            &shared,
+                            &binary,
+                            &version,
+                            timeout_secs,
+                        )
+                        .pop()
+                        .expect("one target yields one quota");
                         // Later jobs on the same slot reuse this query.
                         by_credential.insert(id, quota.clone());
                         quota
@@ -621,7 +606,7 @@ fn query_isolated_targets(
     store: &AgyStore<'_>,
     vault: &mut AgyVault,
     targets: &[QuotaTarget],
-    live_slot: Option<&str>,
+    shared: &SharedQuota,
     binary: &Path,
     version: &Result<String, CoreError>,
     timeout_secs: u64,
@@ -629,17 +614,35 @@ fn query_isolated_targets(
     let mut entries = Vec::with_capacity(targets.len());
     for group in targets.chunks(crate::parallel::LIMIT) {
         let queries = crate::parallel::map(group, |target| {
-            let mut quota = target.entry(vault, live_slot);
+            let mut quota = target.entry(vault, shared.live_slot.as_deref());
             quota.agy_version = version.as_ref().ok().cloned();
             let result = match (&target.error, version, target.slot_id.as_deref()) {
                 (Some(error), _, _) => Err(error.clone()),
-                (_, Err(error), _) => Err(error.error_info()),
                 (_, _, None) => Err(CoreError::CredentialInvalid(
                     "The AGY account has no usable credential slot".into(),
                 )
                 .error_info()),
+                (_, _, Some(id))
+                    if vault.slot(id).is_none_or(|slot| {
+                        slot.health == super::slots::CredentialHealth::Revoked
+                    }) =>
+                {
+                    Err(CoreError::CredentialInvalid(
+                        "The AGY account has no usable credential slot".into(),
+                    )
+                    .error_info())
+                }
+                (_, _, Some(_)) if is_business(&quota) => {
+                    project_billing(&mut quota);
+                    Ok(None)
+                }
+                (_, Err(error), _) => Err(error.error_info()),
+                (_, Ok(_), Some(id)) if shared.contains(vault, id) => {
+                    Err(super::slots::shared_slot_error().error_info())
+                }
                 (_, Ok(_), Some(id)) => {
                     run_isolated_usage(store, vault, binary, timeout_secs, id, &mut quota)
+                        .map(Some)
                         .map_err(usage_error_info)
                 }
             };
@@ -647,11 +650,20 @@ fn query_isolated_targets(
         });
         for (mut quota, result) in queries {
             quota.error = match result {
-                Ok(query) => persist_usage(store, vault, query)
-                    .err()
-                    .map(usage_error_info),
+                Ok(None) => None,
+                Ok(Some(query)) => {
+                    let id = query.id.clone();
+                    match persist_usage(store, vault, query) {
+                        Ok(()) => {
+                            quota.quota_identity = Some(id);
+                            None
+                        }
+                        Err(error) => Some(usage_error_info(error)),
+                    }
+                }
                 Err(error) => Some(error),
             };
+            discard_failed_quota(&mut quota);
             entries.push(quota);
         }
     }
@@ -659,9 +671,15 @@ fn query_isolated_targets(
 }
 
 struct IsolatedUsage {
+    grant: GrantUse,
+    completed: bool,
     id: String,
     dir: tempfile::TempDir,
     error: Option<CoreError>,
+    #[cfg(unix)]
+    layout: super::slots::UnixLayout,
+    #[cfg(unix)]
+    allow_alternate: bool,
 }
 
 fn run_isolated_usage(
@@ -675,15 +693,59 @@ fn run_isolated_usage(
     let slot = vault
         .slot(id)
         .ok_or_else(|| CoreError::blocked("Missing AGY quota slot"))?;
+    if vault.requires_pending_verification(slot) {
+        return Err(CoreError::blocked("This AGY slot has a pending unverified refresh. Verify the saved account before querying quota"));
+    }
+    if SharedQuota::new(vault, None)?.contains(vault, id) {
+        return Err(super::slots::shared_slot_error());
+    }
     let _idle = store.check_slot_idle(id)?;
     apply_token_metadata(entry, &slot.token_payload);
+    #[cfg(unix)]
+    let layout = super::slots::unix_layout::choose_layout(
+        &store.paths.gemini_dir(),
+        entry.agy_version.as_deref().unwrap_or(""),
+    )?;
+    let mut grant = store.acquire_grant(&slot.token_payload)?;
     let dir = store.isolated_dir("quota-")?;
+    #[cfg(unix)]
+    super::slots::unix_layout::write_isolated(dir.path(), layout, &slot.token_payload)?;
+    #[cfg(windows)]
     write_isolated_token(dir.path(), &slot.token_payload)?;
-    let error = usage(binary, timeout_secs, entry, Some(dir.path())).err();
+    let mut command = usage_command(binary, entry, dir.path())?;
+    let before = super::slots::prelaunch_vault_digest(store)?;
+    grant.begin()?;
+    let mut completed = false;
+    let error = match usage_with_completion(&mut command, timeout_secs, entry, &mut completed) {
+        Err(error @ CoreError::ProviderNotStarted(_)) => {
+            return Err(super::slots::cancel_unstarted_isolated(
+                store,
+                grant,
+                dir,
+                before,
+                &slot.token_payload,
+                #[cfg(unix)]
+                Some(layout),
+                #[cfg(all(windows, test))]
+                None,
+                false,
+                error,
+            ));
+        }
+        result => result.err(),
+    };
     Ok(IsolatedUsage {
+        grant,
+        completed,
         id: id.into(),
         dir,
         error,
+        #[cfg(unix)]
+        layout,
+        #[cfg(unix)]
+        allow_alternate: super::slots::unix_layout::alternate_isolated_layout_supported(
+            entry.agy_version.as_deref().unwrap_or(""),
+        ),
     })
 }
 
@@ -692,38 +754,100 @@ fn persist_usage(
     vault: &mut AgyVault,
     query: IsolatedUsage,
 ) -> Result<(), CoreError> {
-    let IsolatedUsage { id, dir, error } = query;
+    let IsolatedUsage {
+        grant,
+        completed,
+        id,
+        dir,
+        error,
+        #[cfg(unix)]
+        layout,
+        #[cfg(unix)]
+        allow_alternate,
+    } = query;
     let id = id.as_str();
     let persist = (|| {
+        let _presence = super::slots::lock_present_conversations(dir.path())?;
         let slot = vault
             .slot(id)
             .ok_or_else(|| CoreError::blocked("Missing AGY quota slot"))?;
         let token = slot.token_payload.clone();
         let sub = slot.account_sub.clone();
-        let written = read_isolated_token(dir.path())?.filter(|written| *written != token);
+        // A native child that removes the file has not provided evidence that
+        // the queried grant still belongs to this slot. Distinguish that from
+        // a valid unchanged credential and preserve the directory for recovery.
+        #[cfg(unix)]
+        let (raw, contradiction) = super::slots::read_quota_after_native(
+            dir.path(),
+            layout,
+            allow_alternate,
+            completed,
+            slot,
+        )?;
+        #[cfg(windows)]
+        let (raw, contradiction) =
+            super::slots::read_quota_sources_with_evidence(dir.path(), true, Some((&token, &sub)))?;
+        let force_pending = contradiction.is_some();
+        let written = match contradiction {
+            Some(contradicting_source) => contradicting_source,
+            None => raw.as_deref().map(parse_cli_token).transpose()?
+                .ok_or_else(|| CoreError::blocked("AGY removed the isolated quota credential; the queried identity could not be confirmed"))?,
+        };
+        if force_pending && written == token {
+            return Err(CoreError::AgyIdentityMismatch);
+        }
+        let observed = Fingerprint::from_refresh(&written.token.refresh_token)?;
+        let written = (written != token).then_some(written);
         let challenge = error.as_ref().and_then(account_action_details).is_some();
         let revoked = matches!(error, Some(CoreError::CredentialInvalid(_)));
         if written.is_none() && !challenge && !revoked {
-            return Ok(());
+            return Ok((false, observed));
         }
         // Publish only after a successful save. A failed rotation must never
         // piggyback on the next slot's successful transaction.
         let mut updated = vault.clone();
-        if let Some(mut written) = written {
-            merge_token_metadata(&mut written, &token);
-            updated.record_isolated_token(id, &token, written)?;
-        }
+        let pending = if let Some(written) = written {
+            if force_pending {
+                updated.retain_unconfirmed_isolated_token(id, &token, written)?
+            } else {
+                updated.record_isolated_token(id, &token, written)?
+            }
+        } else {
+            false
+        };
         if challenge {
             updated.mark_validation_required(&sub);
-        } else if revoked {
+        } else if revoked && !pending {
             updated.revoke_slot(id)?;
         }
         store.save(&updated)?;
         *vault = updated;
-        Ok::<(), CoreError>(())
+        Ok::<_, CoreError>((pending, observed))
     })();
-    if let Err(problem) = persist {
-        return Err(preserve_isolated_dir(dir, problem));
+    match persist {
+        Err(problem @ CoreError::RecoveryRequired(_)) => {
+            return Err(super::slots::uncertain_isolated_grant(dir, problem))
+        }
+        Err(problem) => return Err(preserve_isolated_dir(dir, problem)),
+        Ok((pending, observed)) => {
+            grant.finish(Some(observed), completed && !pending)?;
+            if !completed
+                && error.as_ref().is_none_or(|error| {
+                    !matches!(error, CoreError::CredentialInvalid(_))
+                        && account_action_details(error).is_none()
+                })
+            {
+                return Err(super::slots::uncertain_isolated_grant(
+                    dir,
+                    error.unwrap_or_else(|| {
+                        CoreError::blocked("AGY usage completion could not be established")
+                    }),
+                ));
+            }
+            if pending {
+                return Err(CoreError::RecoveryRequired("The isolated quota request rotated an unconfirmed AGY authorization. The pending credential is preserved; verify the saved account before retrying".into()));
+            }
+        }
     }
     error.map_or(Ok(()), Err)
 }
@@ -765,9 +889,16 @@ fn offline_entry(vault: &AgyVault, account: &AgyAccount) -> AgyQuotaEntry {
 /// Offline quota entries report unknown availability instead of running `agy usage`.
 /// Nothing here may create local state: `--offline` is used from read-only paths.
 pub fn offline_entries(paths: &Paths) -> Result<Vec<AgyQuotaEntry>, CoreError> {
+    offline_entries_with(paths, read_active_token)
+}
+
+fn offline_entries_with(
+    paths: &Paths,
+    read_live: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
+) -> Result<Vec<AgyQuotaEntry>, CoreError> {
     require_tx_clear(&paths.data_dir)?;
     let vault = AgyStore::new(paths).load_readonly()?.unwrap_or_default();
-    let live = read_active_token(paths)?;
+    let live = read_live(paths)?;
     let current = live.as_deref().and_then(|raw| live_account(&vault, raw));
     let live_token = live.as_deref().and_then(|raw| parse_cli_token(raw).ok());
     let mut active = entry(
@@ -875,7 +1006,12 @@ pub fn query_for_job(
     offline: bool,
     timeout_secs: u64,
 ) -> Result<Vec<AgyQuotaEntry>, CoreError> {
-    query_for_job_with(paths, binding, offline, timeout_secs, None)
+    let read_live = if offline {
+        read_active_token
+    } else {
+        read_quota_active
+    };
+    query_for_job_with(paths, binding, offline, timeout_secs, None, read_live)
 }
 
 fn query_for_job_with(
@@ -884,6 +1020,7 @@ fn query_for_job_with(
     offline: bool,
     timeout_secs: u64,
     binary_override: Option<&Path>,
+    read_live: impl FnOnce(&Paths) -> Result<Option<Vec<u8>>, CoreError>,
 ) -> Result<Vec<AgyQuotaEntry>, CoreError> {
     let store = AgyStore::new(paths);
     let _lock = if offline {
@@ -901,38 +1038,29 @@ fn query_for_job_with(
         prepare_homes_root(paths)?
     };
     let bound = resolve_for_job_binding(&vault, binding, &configured_root, &root);
-    let live = read_active_token(paths)?;
-    let mut observed = super::slots::live::Live::from_file(&vault, live.as_deref());
-    let mut targets = quota_targets(&vault, binding, &bound);
+    let live = read_live(paths)?;
+    let observed = super::slots::live::Live::from_file(&vault, live.as_deref());
+    let shared = SharedQuota::new(&vault, live.as_deref())?;
+    let targets = quota_targets(&vault, binding, &bound);
     let unavailable = if offline {
         offline_error()
     } else {
-        match resolve_binary(binary_override) {
+        let (binary, version) = match resolve_binary(binary_override) {
             Ok(binary) => {
-                let version = version(&binary, timeout_secs);
-                if version.is_ok() {
-                    observed.observe(&store, &vault, &binary, timeout_secs);
-                }
-                if observed.conflict {
-                    for row in &mut targets {
-                        if row.slot_id.is_some() && row.slot_id == observed.slot {
-                            row.error = Some(route_conflict());
-                        }
-                    }
-                    observed.slot = None;
-                }
-                return Ok(query_isolated_targets(
-                    &store,
-                    &mut vault,
-                    &targets,
-                    observed.slot.as_deref(),
-                    &binary,
-                    &version,
-                    timeout_secs,
-                ));
+                let v = version(&binary, timeout_secs);
+                (binary, v)
             }
-            Err(error) => error.error_info(),
-        }
+            Err(error) => (PathBuf::new(), Err(error)),
+        };
+        return Ok(query_isolated_targets(
+            &store,
+            &mut vault,
+            &targets,
+            &shared,
+            &binary,
+            &version,
+            timeout_secs,
+        ));
     };
     Ok(targets
         .into_iter()

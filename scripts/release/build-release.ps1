@@ -5,7 +5,7 @@ Build the Windows and Linux `acct` release artifacts and optionally publish them
 .DESCRIPTION
 Produces, in -OutDir:
   acct-<arch>-pc-windows-msvc.zip     the `acct.exe` CLI
-  *.msi / *-setup.exe                 the Tauri desktop installers (unless -SkipDesktop)
+  *.msi / *-setup.exe                 native CPUI desktop installers (unless -SkipDesktop)
   acct-<arch>-unknown-linux-musl.tar.gz
                                       Linux archives, built inside WSL and/or over SSH
   SHA256SUMS.txt                      lowercase SHA-256 of every artifact above
@@ -43,13 +43,13 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).ProviderPath
 $CargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
 $CargoManifest = Join-Path $RepoRoot 'Cargo.toml'
-$DesktopRoot = Join-Path $RepoRoot 'apps\desktop'
+$DesktopRoot = Join-Path $RepoRoot 'apps\desktop-native'
 $DesktopTargetDir = if ($env:ACCT_DESKTOP_TARGET_DIR) {
     $env:ACCT_DESKTOP_TARGET_DIR
 } elseif ($env:CARGO_TARGET_DIR) {
     $env:CARGO_TARGET_DIR
 } else {
-    Join-Path $DesktopRoot 'src-tauri\target'
+    Join-Path $DesktopRoot 'target'
 }
 $CargoTargetDir = [IO.Path]::GetFullPath($CargoTargetDir)
 $DesktopTargetDir = [IO.Path]::GetFullPath($DesktopTargetDir)
@@ -174,7 +174,7 @@ if ($DryRun) {
     }
     Write-Host '  steps:'
     Write-Host "    cargo build --release -p acct-cli --manifest-path $CargoManifest"
-    Write-Host "    collect Windows CLI notices; Compress-Archive <acct.exe and licenses> -DestinationPath $OutDir\$WindowsAsset"
+    Write-Host "    collect Windows CLI notices; Compress-Archive <acct.exe, acct-scheduled.exe and licenses> -DestinationPath $OutDir\$WindowsAsset"
     if ($WslDistro) {
         Write-Host "    wsl -d $WslDistro -- wslpath -a <repo> ; wsl -d $WslDistro -- bash -c <build-release.sh>"
     }
@@ -188,8 +188,8 @@ if ($DryRun) {
         Write-Host "    include project license, dependency notices and manifest"
     }
     if (-not $SkipDesktop) {
-        Write-Host "    verify acct $Version and Linux .tar.gz.info, bundle acct.exe, licenses/ and offline/$Version"
-        Write-Host "    npm --prefix $DesktopRoot run tauri -- build --config <staged-config>"
+        Write-Host "    verify acct $Version and Linux .tar.gz.info, bundle acct.exe, acct-scheduled.exe, licenses/ and offline/$Version"
+        Write-Host "    cargo build --release --manifest-path $DesktopRoot/Cargo.toml; bundle-only packaging with pinned release tools"
         Write-Host "    copy *.msi / *-setup.exe from $DesktopBundleRoot to $OutDir"
         if ($PrepareUpdates) {
             Write-Host '    configure fixed HTTPS endpoint and public key. Sign both installers with sign-updates.mjs.'
@@ -234,20 +234,25 @@ Invoke-Checked "cargo build --release -p acct-cli" {
     & cargo --config build.incremental=false build --locked --release -p acct-cli --manifest-path $CargoManifest --target-dir $CargoTargetDir
 }
 $AcctExe = Join-Path $CargoTargetDir 'release\acct.exe'
-if (-not (Test-Path -LiteralPath $AcctExe)) { throw "The build did not produce $AcctExe" }
+$ScheduledExe = Join-Path $CargoTargetDir 'release\acct-scheduled.exe'
+if (-not (Test-Path -LiteralPath $AcctExe -PathType Leaf)) { throw "The build did not produce $AcctExe" }
+if (-not (Test-Path -LiteralPath $ScheduledExe -PathType Leaf)) { throw "The build did not produce $ScheduledExe" }
 $CliVersion = (& $AcctExe --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $CliVersion -ne "acct $Version") { throw "Unexpected CLI version at $AcctExe" }
+$ScheduledVersion = (& $ScheduledExe --version | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $ScheduledVersion -ne "acct-scheduled $Version") { throw "Unexpected scheduler companion version at $ScheduledExe" }
 $Staging = Join-Path ([IO.Path]::GetTempPath()) ('acct-release-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Staging | Out-Null
 try {
     Copy-Item -LiteralPath $AcctExe -Destination (Join-Path $Staging 'acct.exe') -Force
+    Copy-Item -LiteralPath $ScheduledExe -Destination (Join-Path $Staging 'acct-scheduled.exe') -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination $Staging
     Copy-Item -LiteralPath $RustNotice -Destination (Join-Path $Staging 'Rust-Windows-LICENSE.html')
     Invoke-Checked 'collect Windows CLI notices' {
         & node (Join-Path $PSScriptRoot 'collect-licenses.mjs') --out-dir $Staging --cli-only --target "$Arch-pc-windows-msvc"
     }
     $WindowsZip = Join-Path $OutDir $WindowsAsset
-    $Payload = foreach ($Name in @('acct.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-MANIFEST.json', 'Rust-Windows-LICENSE.html')) {
+    $Payload = foreach ($Name in @('acct.exe', 'acct-scheduled.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-MANIFEST.json', 'Rust-Windows-LICENSE.html')) {
         Join-Path $Staging $Name
     }
     Compress-Archive -LiteralPath $Payload -DestinationPath $WindowsZip -Force
@@ -326,8 +331,11 @@ if (-not $SkipDesktop -or $Publish) {
 
 # 4. Include the same CLI build and verified archives in the desktop installers.
 if (-not $SkipDesktop) {
-    $TauriRoot = Join-Path $DesktopRoot 'src-tauri'
-    $DesktopVersion = (Get-Content -Raw -LiteralPath (Join-Path $TauriRoot 'tauri.conf.json') | ConvertFrom-Json).version
+    $BundleConfig = Join-Path $DesktopRoot 'installer/tauri.conf.json'
+    $DesktopVersion = (Get-Content -Raw -LiteralPath $BundleConfig | ConvertFrom-Json).version
+    $NativeManifest = Join-Path $DesktopRoot 'Cargo.toml'
+    $NativeVersion = [regex]::Match((Get-Content -Raw -LiteralPath $NativeManifest), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($NativeVersion -ne $DesktopVersion) { throw 'Native Cargo and installer metadata versions differ.' }
     if ($DesktopVersion -ne $Version) { throw "Desktop $DesktopVersion does not match acct $Version" }
     if ($PrepareUpdates -and $LinuxArchives.Name -notcontains 'acct-aarch64-unknown-linux-musl.tar.gz') {
         throw "The release also needs the Linux aarch64 musl archive and its .info file."
@@ -344,6 +352,9 @@ if (-not $SkipDesktop) {
         $BundledCli = Join-Path $Staging 'acct.exe'
         Copy-Item -LiteralPath $AcctExe -Destination $BundledCli
         $Resources[$BundledCli] = 'acct.exe'
+        $BundledScheduler = Join-Path $Staging 'acct-scheduled.exe'
+        Copy-Item -LiteralPath $ScheduledExe -Destination $BundledScheduler
+        $Resources[$BundledScheduler] = 'acct-scheduled.exe'
         foreach ($Notice in $NoticeFiles) {
             $FileName = if ($Notice.Name -eq 'AccountSwitcher-LICENSE.txt') { 'LICENSE' } else { $Notice.Name }
             $Resources[$Notice.FullName] = "licenses/$FileName"
@@ -357,35 +368,63 @@ if (-not $SkipDesktop) {
         $OfflineSums = Join-Path $Staging 'SHA256SUMS.txt'
         [IO.File]::WriteAllLines($OfflineSums, [string[]]$ArchiveSums, [Text.UTF8Encoding]::new($false))
         $Resources[$OfflineSums] = "$Offline/SHA256SUMS.txt"
-        $Overlay = Get-Content -Raw -LiteralPath (Join-Path $TauriRoot 'tauri.bundle.conf.json') | ConvertFrom-Json
-        $Overlay.bundle.resources = $Resources
-        if ($PrepareUpdates) {
-            $Overlay | Add-Member -MemberType NoteProperty -Name plugins -Value @{
-                updater = @{
-                    pubkey = $PublicKey
-                    endpoints = @($Endpoint)
-                    requireSignedVersion = $true
-                    allowDowngrades = $false
-                    windows = @{ installMode = 'passive' }
-                }
-            }
-        }
-        $Config = Join-Path $Staging 'tauri.bundle.conf.json'
-        [IO.File]::WriteAllText($Config, ($Overlay | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        # The pinned legacy installer generator only packages the native CPUI binary.
+        $Tool = Join-Path $PSScriptRoot 'node_modules/@tauri-apps/cli/tauri.js'
+        if (-not (Test-Path -LiteralPath $Tool -PathType Leaf)) { throw 'Run npm ci --prefix scripts/release first.' }
         $env:CARGO_TARGET_DIR = $DesktopTargetDir
-        $BuildStart = [DateTime]::UtcNow.AddSeconds(-2)
-        Invoke-Checked 'npm --prefix apps/desktop run tauri -- build --config <staged-config>' {
-            & npm --prefix $DesktopRoot run tauri -- build --config $Config
+        $PreviousEndpoint = $env:TAURI_UPDATER_ENDPOINT
+        $PreviousPublicKey = $env:TAURI_SIGNING_PUBLIC_KEY
+        try {
+            if (-not $PrepareUpdates) {
+                $env:TAURI_UPDATER_ENDPOINT = $null
+                $env:TAURI_SIGNING_PUBLIC_KEY = $null
+            }
+            Invoke-Checked 'build native desktop' { & cargo build --locked --release --manifest-path $NativeManifest }
+        } finally {
+            $env:TAURI_UPDATER_ENDPOINT = $PreviousEndpoint
+            $env:TAURI_SIGNING_PUBLIC_KEY = $PreviousPublicKey
         }
-        $Installers = @(
-            Get-ChildItem -LiteralPath $DesktopBundleRoot -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTimeUtc -ge $BuildStart -and $_.Name -like "*_${Version}_*" -and ($_.Extension -eq '.msi' -or $_.Name -like '*-setup.exe') } |
-                Sort-Object Name
-        )
-        if ($Installers.Count -ne 2) { throw "Expected an NSIS installer and a Windows Installer package for $Version under $DesktopBundleRoot." }
-        foreach ($installer in $Installers) {
-            Copy-Item -LiteralPath $installer.FullName -Destination $OutDir -Force
-            Write-Host "copied $($installer.Name)"
+        $NativeExe = Join-Path $DesktopTargetDir 'release/account-switcher-desktop.exe'
+        if (-not (Test-Path -LiteralPath $NativeExe -PathType Leaf)) { throw 'Native desktop executable missing.' }
+        $PackRoot = Join-Path $Staging 'package'
+        $PackProject = Join-Path $PackRoot 'src-tauri'
+        New-Item -ItemType Directory -Force (Join-Path $PackProject 'src') | Out-Null
+        Copy-Item -LiteralPath (Join-Path $DesktopRoot 'icons') -Destination $PackProject -Recurse
+        $ManifestText = "[package]`nname = `"account-switcher-desktop`"`nversion = `"$Version`"`nedition = `"2021`"`nlicense = `"MIT`"`n[workspace]`n"
+        [IO.File]::WriteAllText((Join-Path $PackProject 'Cargo.toml'), $ManifestText, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $PackProject 'src/main.rs'), 'fn main() { panic!("Packaging-only metadata project: never build"); }', [Text.UTF8Encoding]::new($false))
+        $PackTarget = Join-Path $Staging 'package-target'
+        $PackRelease = Join-Path $PackTarget 'release'
+        New-Item -ItemType Directory -Force $PackRelease | Out-Null
+        $PackExe = Join-Path $PackRelease 'account-switcher-desktop.exe'
+        Copy-Item -LiteralPath $NativeExe -Destination $PackExe
+        $NativeHash = Get-Sha256Hex -Path $NativeExe
+        $env:CARGO_TARGET_DIR = $PackTarget
+        $Installers = @()
+        $Marker = Join-Path $Staging 'install-kind.txt'
+        $Resources[$Marker] = 'install-kind.txt'
+        foreach ($Kind in @('nsis', 'msi')) {
+            [IO.File]::WriteAllText($Marker, $Kind, [Text.UTF8Encoding]::new($false))
+            $Overlay = Get-Content -Raw -LiteralPath $BundleConfig | ConvertFrom-Json
+            $Overlay.bundle | Add-Member -MemberType NoteProperty -Name resources -Value $Resources
+            $Overlay.bundle.targets = @($Kind)
+            [IO.File]::WriteAllText((Join-Path $PackProject 'tauri.conf.json'), ($Overlay | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+            Push-Location $PackRoot
+            try {
+                Invoke-Checked "package native desktop ($Kind)" {
+                    & node $Tool bundle --bundles $Kind --ci --no-sign --no-binary-patching
+                }
+            } finally { Pop-Location }
+            if ((Get-Sha256Hex -Path $PackExe) -cne $NativeHash) { throw 'The packaging-only bundler altered the native executable.' }
+            $Output = Join-Path $PackRelease "bundle/$Kind"
+            $ArchName = if ($Arch -eq 'aarch64') { 'arm64' } else { 'x64' }
+            $Name = if ($Kind -eq 'nsis') { "AccountSwitcher_$($Version)_$($ArchName)-setup.exe" } else { "AccountSwitcher_$($Version)_$($ArchName)_zh-CN.msi" }
+            $Installer = Get-Item -LiteralPath (Join-Path $Output $Name) -ErrorAction Stop
+            if (-not $Installer.Length) { throw "Empty installer: $Name" }
+            $Destination = Join-Path $OutDir $Name
+            Copy-Item -LiteralPath $Installer.FullName -Destination $Destination -Force
+            $Installers += Get-Item -LiteralPath $Destination
+            Write-Host "copied $Name"
         }
         if ($PrepareUpdates) {
             $Metadata = @{ version = $Version; arch = $Arch; pubkey = $PublicKey; endpoint = $Endpoint }
@@ -393,7 +432,11 @@ if (-not $SkipDesktop) {
         }
     } finally {
         $env:CARGO_TARGET_DIR = $PreviousTargetDir
-        Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
+        $TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
+        $ResolvedStaging = (Resolve-Path -LiteralPath $Staging -ErrorAction Stop).Path
+        if ([IO.Path]::GetDirectoryName($ResolvedStaging) -ieq $TempRoot -and [IO.Path]::GetFileName($ResolvedStaging) -match '^acct-bundle-[0-9a-f]{32}$') {
+            Remove-Item -LiteralPath $ResolvedStaging -Recurse -Force -ErrorAction SilentlyContinue
+        } else { throw 'Refusing to remove an unexpected staging directory.' }
     }
 }
 

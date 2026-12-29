@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::{
     discovery::{self, DiscoveryCandidate, ProbeCandidateResult},
+    peer_bootstrap::BootstrapPreflight,
     process, ExecOutput, NodeTarget, Transport, TransportError,
 };
 
@@ -167,10 +168,76 @@ where
     install_with_source(transport, request, None, fetch)
 }
 
+/// Install only the package bundled beside the running application. Missing
+/// or unreadable archives fail closed; never fall back to another release.
+pub fn install_bundled_acct<T: Transport + ?Sized>(
+    transport: &T,
+    request: InstallAcctRequest,
+) -> Result<InstallAcctResult, TransportError> {
+    if request.repo.is_some() || request.tag.is_some() {
+        return Err(TransportError::invalid_target(
+            "bundled installation does not accept a repository or tag",
+        ));
+    }
+    let bundled = offline_dir().ok_or_else(|| {
+        TransportError::invalid_target("bundled archive directory is unavailable")
+    })?;
+    install_with_source(transport, request, Some(&bundled), |_| {
+        Err(TransportError::invalid_target(
+            "matching offline CLI archive is unavailable; no network fallback",
+        ))
+    })
+}
+
+/// Host enrollment installs only after proving the original scoped SSH session
+/// and negotiated key trace independently for every remote write.
+pub(crate) fn install_peer_acct<T: Transport + ?Sized>(
+    transport: &T,
+    request: InstallAcctRequest,
+    scope: &BootstrapPreflight,
+) -> Result<InstallAcctResult, TransportError> {
+    if request.candidate.target != scope.node().target
+        || request.os.as_deref() != Some(scope.os())
+        || request.arch.as_deref() != Some(scope.arch())
+    {
+        return Err(TransportError::invalid_target(
+            "The scoped install target changed",
+        ));
+    }
+    if request.repo.is_none() && request.tag.is_none() {
+        let bundled = offline_dir().ok_or_else(|| {
+            TransportError::invalid_target("bundled archive directory is unavailable")
+        })?;
+        install_with_source_guarded(transport, request, Some(&bundled), Some(scope), |_| {
+            Err(TransportError::invalid_target(
+                "matching offline CLI archive is unavailable; no network fallback",
+            ))
+        })
+    } else {
+        install_with_source_guarded(transport, request, None, Some(scope), |url| {
+            fetch_bytes(url, MAX_RELEASE_BYTES)
+        })
+    }
+}
+
 fn install_with_source<T, F>(
     transport: &T,
     request: InstallAcctRequest,
     bundled: Option<&Path>,
+    fetch: F,
+) -> Result<InstallAcctResult, TransportError>
+where
+    T: Transport + ?Sized,
+    F: Fn(&str) -> Result<Vec<u8>, TransportError>,
+{
+    install_with_source_guarded(transport, request, bundled, None, fetch)
+}
+
+fn install_with_source_guarded<T, F>(
+    transport: &T,
+    request: InstallAcctRequest,
+    bundled: Option<&Path>,
+    scope: Option<&BootstrapPreflight>,
     fetch: F,
 ) -> Result<InstallAcctResult, TransportError>
 where
@@ -201,6 +268,7 @@ where
                 .as_deref()
                 .is_none_or(|repo| repo.trim().is_empty())
             && bundled_file(dir, asset)
+            && bundled_file(dir, SUMS_ASSET)
     });
     let repo = if local.is_some() {
         None
@@ -244,7 +312,7 @@ where
     }
 
     let files = extract_release(asset, &archive)?;
-    let installed_path = install_release(transport, target, &os, &files, &sha256)?;
+    let installed_path = install_release(transport, target, &os, &files, &sha256, scope)?;
     let probe = verify_install(transport, &request.candidate, &installed_path, &os)?;
     Ok(InstallAcctResult {
         installed_path,
@@ -540,6 +608,9 @@ const NOTICE_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 const NOTICE_MANIFEST: &str = "THIRD-PARTY-MANIFEST.json";
 const LINUX_NOTICE: &str = "Rust-Linux-LICENSE.html";
 const WINDOWS_NOTICE: &str = "Rust-Windows-LICENSE.html";
+const WINDOWS_LAUNCHER: &str = "acct-scheduled.exe";
+#[cfg(windows)]
+const WINDOWS_INSTALL_LOCK: &str = ".acct-install.lock";
 const MAX_NOTICE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A legacy archive contains just the executable. New releases include all four
@@ -547,6 +618,7 @@ const MAX_NOTICE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 struct ReleaseFiles {
     binary: Vec<u8>,
+    companion: Option<Vec<u8>>,
     notices: std::collections::BTreeMap<&'static str, Vec<u8>>,
 }
 
@@ -570,6 +642,12 @@ impl ReleaseFiles {
             }
             return Ok(name);
         }
+        if name == "acct.exe" && path == WINDOWS_LAUNCHER {
+            if self.companion.is_some() {
+                return Err(malformed_archive("the scheduler companion is duplicated"));
+            }
+            return Ok(WINDOWS_LAUNCHER);
+        }
         let platform = if name == "acct" {
             LINUX_NOTICE
         } else {
@@ -590,6 +668,8 @@ impl ReleaseFiles {
     fn add(&mut self, name: &'static str, bytes: Vec<u8>) -> Result<(), TransportError> {
         if matches!(name, "acct" | "acct.exe") {
             self.binary = bytes;
+        } else if name == WINDOWS_LAUNCHER {
+            self.companion = Some(bytes);
         } else {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| malformed_archive("a release notice is not UTF-8"))?;
@@ -801,7 +881,7 @@ fn extract_from_zip(archive: &[u8]) -> Result<ReleaseFiles, TransportError> {
     let entries = zip_u16(archive, eocd + 10).ok_or_else(truncated)? as usize;
     let central_start = zip_u32(archive, eocd + 16).ok_or_else(truncated)? as usize;
     let central_len = zip_u32(archive, eocd + 12).ok_or_else(truncated)? as usize;
-    if entries > 5
+    if entries > 6
         || zip_u32(archive, eocd + 4) != Some(0)
         || zip_u16(archive, eocd + 8) != Some(entries as u16)
         || central_start.checked_add(central_len) != Some(eocd)
@@ -1001,6 +1081,7 @@ fn install_release<T: Transport + ?Sized>(
     os: &str,
     files: &ReleaseFiles,
     archive_hash: &str,
+    scope: Option<&BootstrapPreflight>,
 ) -> Result<String, TransportError> {
     if matches!(target, NodeTarget::Local) {
         let (path, mode) = if os == "windows" {
@@ -1019,20 +1100,46 @@ fn install_release<T: Transport + ?Sized>(
                 Some(0o755),
             )
         };
+        #[cfg(windows)]
+        let _install_lock = if os == "windows" {
+            Some(acquire_windows_install_lock(&path)?)
+        } else {
+            None
+        };
         notices::install_local(&path, files, archive_hash)?;
-        install_local(&path, &files.binary, mode)?;
+        if let Some(companion) = &files.companion {
+            install_windows_pair_local(&path, &files.binary, companion)?;
+        } else {
+            install_local(&path, &files.binary, mode)?;
+        }
         return Ok(path.to_string_lossy().into_owned());
     }
     let windows = matches!(target, NodeTarget::Ssh { .. }) && crate::windows_shell(Some(os));
     let via_wsl = os == crate::WSL_WINDOWS;
     if !files.notices.is_empty() {
-        notices::install_remote(transport, target, files, archive_hash, windows, via_wsl)?;
+        notices::install_remote(
+            transport,
+            target,
+            files,
+            archive_hash,
+            windows,
+            via_wsl,
+            scope,
+        )?;
     }
     let binary_hash = sha256_hex(&files.binary);
     if windows {
-        windows_ssh_install(transport, target, &files.binary, &binary_hash, via_wsl)
+        windows_ssh_install(
+            transport,
+            target,
+            &files.binary,
+            &binary_hash,
+            files.companion.as_deref(),
+            via_wsl,
+            scope,
+        )
     } else {
-        posix_install(transport, target, &files.binary, &binary_hash)
+        posix_install(transport, target, &files.binary, &binary_hash, scope)
     }
 }
 
@@ -1044,28 +1151,84 @@ fn windows_install_path(local_app_data: &Path) -> PathBuf {
         .join("acct.exe")
 }
 
+/// The same per-directory exclusive file handle is used by the local and SSH
+/// Windows installers. Never unlink a lock file: its handle is the lock.
+#[cfg(windows)]
+fn acquire_windows_install_lock(path: &Path) -> Result<fs::File, TransportError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let directory = path
+        .parent()
+        .ok_or_else(|| TransportError::invalid_target("invalid install directory"))?;
+    let lock = directory.join(WINDOWS_INSTALL_LOCK);
+    let lock_error = |error: io::Error| {
+        if matches!(error.raw_os_error(), Some(32 | 33)) {
+            TransportError::invalid_target(
+                "another acct installation is in progress; retry after it finishes",
+            )
+        } else {
+            error.into()
+        }
+    };
+    let inspect = || -> Result<(), TransportError> {
+        if acct_path_guard::checked_metadata(&lock, None)
+            .map_err(lock_error)?
+            .is_some_and(|meta| !meta.is_file())
+        {
+            return Err(TransportError::invalid_target(
+                "invalid acct installation lock file",
+            ));
+        }
+        Ok(())
+    };
+    inspect()?;
+    fs::create_dir_all(directory)?;
+    inspect()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        // FILE_FLAG_OPEN_REPARSE_POINT: never follow a redirected final entry.
+        .custom_flags(0x0020_0000)
+        .open(&lock)
+        .map_err(lock_error)?;
+    acct_path_guard::check_parent(&lock)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(TransportError::invalid_target(
+            "invalid acct installation lock file",
+        ));
+    }
+    Ok(file)
+}
+
 /// A binary staged next to its destination: replacing it is one rename, and a failed install
 /// leaves neither a truncated `acct` nor a stray temporary file behind.
 #[derive(Debug)]
 struct StagedBinary {
     path: PathBuf,
     target: PathBuf,
-    committed: bool,
+    keep: bool,
 }
 
 impl StagedBinary {
     fn commit(mut self) -> Result<(), TransportError> {
+        self.commit_in_place()
+    }
+
+    fn commit_in_place(&mut self) -> Result<(), TransportError> {
         check_install_path(&self.path)?;
         check_install_path(&self.target)?;
         fs::rename(&self.path, &self.target)?;
-        self.committed = true;
+        self.keep = true;
         Ok(())
     }
 }
 
 impl Drop for StagedBinary {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.keep {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -1116,7 +1279,7 @@ fn stage_binary(
                     StagedBinary {
                         path: temp,
                         target: path.to_owned(),
-                        committed: false,
+                        keep: false,
                     },
                 )
             }
@@ -1147,6 +1310,107 @@ fn install_local(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Tra
     staged.commit()
 }
 
+/// Validate both files before replacing either. The launcher is committed first
+/// so that a failed update never activates a new CLI without its companion.
+fn install_windows_pair_local(
+    path: &Path,
+    binary: &[u8],
+    companion: &[u8],
+) -> Result<(), TransportError> {
+    let launcher = path.with_file_name(WINDOWS_LAUNCHER);
+    let main = stage_binary(path, binary, None)?;
+    let helper = stage_binary(&launcher, companion, None)?;
+    let helper_hash = sha256_hex(companion);
+    verify_staged_digest(&main.path, &sha256_hex(binary))?;
+    verify_staged_digest(&helper.path, &helper_hash)?;
+    let primary = verify_staged_binary(&main.path)?;
+    let secondary = verify_staged_binary(&helper.path)?;
+    verify_pair_version(&primary, &secondary)?;
+    commit_windows_pair(main, helper, &helper_hash)
+}
+
+fn commit_windows_pair(
+    main: StagedBinary,
+    helper: StagedBinary,
+    helper_hash: &str,
+) -> Result<(), TransportError> {
+    let launcher = helper.target.clone();
+    check_install_path(&launcher)?;
+    let backup = if launcher.exists() {
+        if fs::metadata(&launcher)?.len() > MAX_RELEASE_BYTES {
+            return Err(malformed_archive(
+                "existing scheduler companion is too large to restore",
+            ));
+        }
+        let bytes = fs::read(&launcher)?;
+        let digest = sha256_hex(&bytes);
+        let staged = stage_binary(&launcher, &bytes, None)?;
+        verify_staged_digest(&staged.path, &digest)?;
+        Some((staged, digest))
+    } else {
+        None
+    };
+    helper.commit()?;
+    if let Err(error) = main.commit() {
+        return match restore_windows_companion(&launcher, helper_hash, backup) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(TransportError::protocol(
+                format!("acct installation failed: {error}; scheduler companion restoration failed: {rollback}"),
+                "",
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn restore_windows_companion(
+    launcher: &Path,
+    helper_hash: &str,
+    mut backup: Option<(StagedBinary, String)>,
+) -> Result<(), TransportError> {
+    // Only restore/remove the exact helper installed by this attempt.
+    let restored = (|| -> Result<(), TransportError> {
+        check_install_path(launcher)?;
+        verify_staged_digest(launcher, helper_hash)?;
+        if let Some((staged, digest)) = backup.as_mut() {
+            check_install_path(&staged.path)?;
+            verify_staged_digest(&staged.path, digest)?;
+            staged.commit_in_place()?;
+        } else {
+            fs::remove_file(launcher)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = restored {
+        if let Some((staged, digest)) = backup.as_mut() {
+            // Recovery belongs to the user. A failed restoration must not
+            // trigger Drop's deletion of the only remaining previous binary.
+            staged.keep = true;
+            return Err(TransportError::protocol(
+                format!(
+                    "{error}; previous companion backup retained at {} (expected SHA-256 {digest})",
+                    staged.path.display()
+                ),
+                "",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn verify_pair_version(primary: &str, secondary: &str) -> Result<(), TransportError> {
+    let main = primary.trim().strip_prefix("acct ");
+    let helper = secondary.trim().strip_prefix("acct-scheduled ");
+    if main.is_none_or(|v| v.is_empty() || v.chars().any(char::is_whitespace)) || main != helper {
+        return Err(TransportError::protocol(
+            "acct and scheduler companion versions do not match",
+            "",
+        ));
+    }
+    Ok(())
+}
+
 /// Re-read the staged file and require the digest of the bytes that were verified and extracted.
 fn verify_staged_digest(path: &Path, expected: &str) -> Result<(), TransportError> {
     let actual = sha256_hex(&fs::read(path)?);
@@ -1162,7 +1426,7 @@ fn verify_staged_digest(path: &Path, expected: &str) -> Result<(), TransportErro
 }
 
 /// Run a bounded `--version` check on a freshly staged binary before it replaces an install.
-fn verify_staged_binary(path: &Path) -> Result<(), TransportError> {
+fn verify_staged_binary(path: &Path) -> Result<String, TransportError> {
     let mut command = process::hidden_command(path);
     command.arg("--version");
     let output = process::run(command, VERIFY_TIMEOUT_SECS).map_err(|error| {
@@ -1177,7 +1441,7 @@ fn verify_staged_binary(path: &Path) -> Result<(), TransportError> {
             &output,
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// POSIX install script: the binary arrives on stdin, its SHA-256 is checked against the
@@ -1249,17 +1513,44 @@ fn posix_install_script(sha256: &str) -> String {
     POSIX_INSTALL_SCRIPT.replace("@SHA256@", sha256)
 }
 
+fn install_payload<T: Transport + ?Sized>(
+    transport: &T,
+    target: &NodeTarget,
+    source: &str,
+    payload: &[u8],
+    windows: bool,
+    via_wsl: bool,
+    scope: Option<&BootstrapPreflight>,
+) -> Result<ExecOutput, TransportError> {
+    if let Some(scope) = scope {
+        let command = scope.install_command(source)?;
+        // Opaque staged command has an independently negotiated SSH key and
+        // scope check in this very invocation. No upload occurs before READY.
+        return transport.exec_peer_with_stdin(target, &command, payload, INSTALL_TIMEOUT_SECS);
+    }
+    let script = if windows {
+        windows_command(source, via_wsl)
+    } else {
+        source.to_owned()
+    };
+    transport.exec_script_with_stdin(target, &script, payload, INSTALL_TIMEOUT_SECS)
+}
+
 fn posix_install<T: Transport + ?Sized>(
     transport: &T,
     target: &NodeTarget,
     binary: &[u8],
     sha256: &str,
+    scope: Option<&BootstrapPreflight>,
 ) -> Result<String, TransportError> {
-    let output = transport.exec_script_with_stdin(
+    let output = install_payload(
+        transport,
         target,
         &posix_install_script(sha256),
         binary,
-        INSTALL_TIMEOUT_SECS,
+        false,
+        false,
+        scope,
     )?;
     installed_path(&output, "/acct")
 }
@@ -1274,58 +1565,168 @@ if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set' }
 $app = Join-Path $env:LOCALAPPDATA 'AccountSwitcher'
 $dir = Join-Path $app 'bin'
 $target = Join-Path $dir 'acct.exe'
+$helperTarget = Join-Path $dir 'acct-scheduled.exe'
+$lockPath = Join-Path $dir '.acct-install.lock'
+$expected = '@SHA256@'
+$helperExpected = '@HELPER_SHA256@'
 function Assert-AccountInstallPath {
-    foreach ($part in @($app, $dir, $target)) {
+    $parts = @($app, $dir, $target)
+    if ($helperExpected) { $parts += $helperTarget }
+    foreach ($part in $parts) {
         try { $item = Get-Item -LiteralPath $part -Force -ErrorAction Stop }
         catch [System.Management.Automation.ItemNotFoundException] { continue }
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "refusing redirected install path $part" }
-        if ($item.PSIsContainer -ne ($part -ne $target)) { throw "unexpected install path type at $part" }
+        if ($item.PSIsContainer -ne ($part -eq $app -or $part -eq $dir)) { throw "unexpected install path type at $part" }
     }
 }
-Assert-AccountInstallPath
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Assert-AccountInstallPath
-$expected = '@SHA256@'
-$temp = Join-Path $dir ('.acct.tmp.' + [guid]::NewGuid().ToString('N'))
-try {
-    $encoded = [Console]::In.ReadToEnd()
-    [IO.File]::WriteAllBytes($temp, [Convert]::FromBase64String($encoded.Trim()))
-    # .NET hashing instead of Get-FileHash, which depends on module autoloading.
+function Assert-AccountLockPath {
+    try { $item = Get-Item -LiteralPath $lockPath -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'invalid acct installation lock file'
+    }
+}
+function Get-AccountDigest($file) {
     $sha = [Security.Cryptography.SHA256]::Create()
-    $stream = [IO.File]::OpenRead($temp)
+    $stream = [IO.File]::OpenRead($file)
     try {
-        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
     } finally {
         $stream.Dispose()
         $sha.Dispose()
     }
-    if ($actual -ne $expected) { throw 'the staged acct binary failed its SHA-256 check' }
+}
+function Read-AccountVersion($file) {
     $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = $temp
+    $info.FileName = $file
     $info.Arguments = '--version'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $child = [Diagnostics.Process]::Start($info)
-    if (-not $child.WaitForExit(30000)) {
-        try { $child.Kill() } catch { }
-        throw 'the downloaded acct binary did not finish --version'
+    try {
+        $out = $child.StandardOutput.ReadToEndAsync()
+        $err = $child.StandardError.ReadToEndAsync()
+        if (-not $child.WaitForExit(30000)) {
+            try { $child.Kill() } catch { }
+            throw 'the downloaded acct binary did not finish --version'
+        }
+        if (-not $out.Wait(5000) -or -not $err.Wait(5000) -or $child.ExitCode -ne 0) {
+            throw 'the downloaded acct binary failed --version'
+        }
+        $out.Result.Trim()
+    } finally {
+        $child.Dispose()
     }
-    if ($child.ExitCode -ne 0) { throw 'the downloaded acct binary failed --version' }
+}
+Assert-AccountInstallPath
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Assert-AccountInstallPath
+Assert-AccountLockPath
+try {
+    $installLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch [IO.IOException] {
+    $code = $_.Exception.HResult -band 0xffff
+    if ($code -eq 32 -or $code -eq 33) { throw 'another acct installation is in progress; retry after it finishes' }
+    throw
+}
+$temp = Join-Path $dir ('.acct.tmp.' + [guid]::NewGuid().ToString('N'))
+$helperTemp = Join-Path $dir ('.acct-scheduled.tmp.' + [guid]::NewGuid().ToString('N'))
+$backup = Join-Path $dir ('.acct-scheduled.backup.' + [guid]::NewGuid().ToString('N'))
+$helperInstalled = $false
+$hadHelper = $false
+$keepBackup = $false
+$oldHelperHash = $null
+try {
     Assert-AccountInstallPath
-    Move-Item -LiteralPath $temp -Destination $target -Force
+    Assert-AccountLockPath
+    $encoded = [Console]::In.ReadToEnd().Trim()
+    $mainPayload = $encoded
+    if ($helperExpected) {
+        $parts = $encoded -split '\n'
+        if ($parts.Count -ne 2) { throw 'invalid scheduler companion payload' }
+        $mainPayload = $parts[0]
+        [IO.File]::WriteAllBytes($helperTemp, [Convert]::FromBase64String($parts[1].Trim()))
+        if ((Get-AccountDigest $helperTemp) -ne $helperExpected) { throw 'the staged scheduler companion failed its SHA-256 check' }
+    }
+    [IO.File]::WriteAllBytes($temp, [Convert]::FromBase64String($mainPayload.Trim()))
+    if ((Get-AccountDigest $temp) -ne $expected) { throw 'the staged acct binary failed its SHA-256 check' }
+    $mainVersion = Read-AccountVersion $temp
+    if ($helperExpected) {
+        $helperVersion = Read-AccountVersion $helperTemp
+        $match = [regex]::Match($mainVersion, '^acct (\S+)$')
+        if (-not $match.Success) { throw 'the staged acct binary reported an invalid version' }
+        if ($helperVersion -cne ('acct-scheduled ' + $match.Groups[1].Value)) { throw 'acct and scheduler companion versions do not match' }
+    }
+    Assert-AccountInstallPath
+    if ($helperExpected) {
+        $hadHelper = Test-Path -LiteralPath $helperTarget -PathType Leaf
+        Assert-AccountInstallPath
+        if ($hadHelper) {
+            $oldHelperHash = Get-AccountDigest $helperTarget
+            [IO.File]::Replace($helperTemp, $helperTarget, $backup)
+        } else {
+            [IO.File]::Move($helperTemp, $helperTarget)
+        }
+        $helperInstalled = $true
+        if ($hadHelper -and (Get-AccountDigest $backup) -ne $oldHelperHash) {
+            throw 'the previous scheduler companion backup did not verify'
+        }
+    }
+    Assert-AccountInstallPath
+    if ($helperExpected) {
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            [IO.File]::Replace($temp, $target, $null)
+        } else {
+            [IO.File]::Move($temp, $target)
+        }
+    } else {
+        Move-Item -LiteralPath $temp -Destination $target -Force
+    }
+    # Both binaries were staged and version-checked before either replacement.
     if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "the installed acct binary is missing at $target" }
 } catch {
-    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
-    throw
+    $failure = $_
+    if ($helperInstalled) {
+        try {
+            Assert-AccountInstallPath
+            if ((Get-AccountDigest $helperTarget) -ne $helperExpected) { throw 'the scheduler companion changed during installation' }
+            if ($hadHelper) {
+                $backupItem = Get-Item -LiteralPath $backup -Force
+                if ($backupItem.PSIsContainer -or ($backupItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-AccountDigest $backup) -ne $oldHelperHash) {
+                    throw 'the previous scheduler companion backup did not verify'
+                }
+                [IO.File]::Replace($backup, $helperTarget, $null)
+            } else {
+                Remove-Item -LiteralPath $helperTarget -Force
+            }
+        } catch {
+            $keepBackup = $true
+            $recovery = if ($hadHelper) { "; previous companion backup retained at $backup (expected SHA-256 $oldHelperHash)" } else { "" }
+            throw "acct installation failed: $failure; scheduler companion restoration failed: $_$recovery"
+        }
+    }
+    throw $failure
+} finally {
+    Remove-Item -LiteralPath $temp, $helperTemp -Force -ErrorAction SilentlyContinue
+    if (-not $keepBackup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+    $installLock.Dispose()
 }
 [Console]::WriteLine($target)
 "#;
 
-/// The install script for one staged binary, carrying the digest it must verify.
+/// The install script for one legacy binary; a current Windows archive can also
+/// carry its fixed-name scheduler companion.
 fn windows_install_script(sha256: &str) -> String {
-    WINDOWS_INSTALL_SCRIPT.replace("@SHA256@", sha256)
+    windows_pair_install_script(sha256, None)
+}
+
+fn windows_pair_install_script(sha256: &str, companion: Option<&[u8]>) -> String {
+    WINDOWS_INSTALL_SCRIPT.replace("@SHA256@", sha256).replace(
+        "@HELPER_SHA256@",
+        &companion.map(sha256_hex).unwrap_or_default(),
+    )
 }
 
 fn windows_command(source: &str, via_wsl: bool) -> String {
@@ -1345,15 +1746,27 @@ fn windows_ssh_install<T: Transport + ?Sized>(
     target: &NodeTarget,
     binary: &[u8],
     sha256: &str,
+    companion: Option<&[u8]>,
     via_wsl: bool,
+    scope: Option<&BootstrapPreflight>,
 ) -> Result<String, TransportError> {
-    let script = windows_command(&windows_install_script(sha256), via_wsl);
-    let payload = STANDARD.encode(binary);
-    let output = transport.exec_script_with_stdin(
+    let source = match companion {
+        Some(bytes) => windows_pair_install_script(sha256, Some(bytes)),
+        None => windows_install_script(sha256),
+    };
+    let mut payload = STANDARD.encode(binary);
+    if let Some(bytes) = companion {
+        payload.push('\n');
+        payload.push_str(&STANDARD.encode(bytes));
+    }
+    let output = install_payload(
+        transport,
         target,
-        &script,
+        &source,
         payload.as_bytes(),
-        INSTALL_TIMEOUT_SECS,
+        true,
+        via_wsl,
+        scope,
     )?;
     installed_path(&output, "acct.exe")
 }
@@ -1446,7 +1859,7 @@ fn verify_install<T: Transport + ?Sized>(
     let mut node =
         crate::ManagedNode::new(&candidate.id, &candidate.name, candidate.target.clone());
     node.os_hint = Some(os.into());
-    if os == crate::WSL_WINDOWS {
+    if candidate.target != NodeTarget::Local {
         node.acct_bin = Some(installed_path.into());
     }
     let probe = discovery::probe_node(transport, &node, local_acct_bin);
@@ -2021,6 +2434,91 @@ mod tests {
     }
 
     #[test]
+    fn scoped_install_stages_each_write_and_stops_before_the_next_on_readiness_failure() {
+        use crate::{peer_bootstrap::probe_bootstrap, ManagedNode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let manifest = notice_fixture(LINUX_NOTICE);
+        let archive = tar_gz(&release_entries("acct", LINUX_NOTICE, &manifest));
+        let asset = asset_name("linux", "x86_64").unwrap();
+        let hash = sha256_hex(&archive);
+        let target = NodeTarget::Ssh {
+            host: "fixture".into(),
+            user: Some("fixture".into()),
+        };
+        let node = ManagedNode::new("fixture", "Fixture", target.clone());
+        for reject_at in [0usize, 1, 2] {
+            let probes = AtomicUsize::new(0);
+            let writes = AtomicUsize::new(0);
+            let receipt = format!("acct-licenses:{hash}");
+            let transport = MockTransport::new(|_, _| panic!("unexpected generic exec"))
+                .with_script_handler(move |_, _| {
+                    let n = probes.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        let bin = STANDARD.encode("/home/fixture/.local/bin/acct");
+                        let ident = "a".repeat(64);
+                        let digest = "b".repeat(64);
+                        Ok(crate::test_support::output(
+                            0,
+                            &format!("ACCT_PEER_PREFLIGHT {ident} {bin} {digest} {digest}\n"),
+                        ))
+                    } else {
+                        Ok(crate::test_support::output(0, POSIX_PROBE_REPORT))
+                    }
+                })
+                .with_stdin_script_handler(move |_, script, payload| {
+                    let n = writes.fetch_add(1, Ordering::SeqCst);
+                    assert!(script.starts_with("exec /bin/sh -c"));
+                    if n == reject_at {
+                        return Err(TransportError::CommandFailed {
+                            message: "synthetic scoped readiness mismatch".into(),
+                            exit_code: Some(125),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    if payload == BINARY {
+                        Ok(crate::test_support::output(
+                            0,
+                            "/home/fixture/.local/bin/acct\n",
+                        ))
+                    } else {
+                        Ok(crate::test_support::output(0, &receipt))
+                    }
+                });
+            let scope = probe_bootstrap(&transport, &node).unwrap();
+            let request = InstallAcctRequest {
+                candidate: DiscoveryCandidate {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                    target: target.clone(),
+                },
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                repo: Some("owner/repo".into()),
+                tag: Some("v0.4.0".into()),
+            };
+            let result = install_with_source_guarded(
+                &transport,
+                request,
+                None,
+                Some(&scope),
+                release_fetch(asset, archive.clone()),
+            );
+            assert_eq!(result.is_ok(), reject_at == 2);
+            assert_eq!(transport.peer_staged_calls(), (reject_at + 1).min(2));
+            if reject_at < 2 {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::CommandFailed {
+                        exit_code: Some(125),
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn requires_confirmation_for_the_same_archive_before_sending_the_executable() {
         let manifest = notice_fixture(LINUX_NOTICE);
         let archive = tar_gz(&release_entries("acct", LINUX_NOTICE, &manifest));
@@ -2105,6 +2603,107 @@ mod tests {
         // The verification probe runs after the install, never an `acct` execution.
         assert_eq!(transport.scripts().len(), 1);
         assert!(transport.calls().is_empty());
+    }
+
+    #[test]
+    fn windows_companion_is_optional_but_only_allowed_once_at_the_zip_root() {
+        let legacy = extract_release("windows.zip", &zip(&[("acct.exe", BINARY)], 8)).unwrap();
+        assert!(legacy.companion.is_none());
+        let helper = b"fixture helper";
+        let current = extract_release(
+            "windows.zip",
+            &zip(&[("acct.exe", BINARY), (WINDOWS_LAUNCHER, helper)], 8),
+        )
+        .unwrap();
+        assert_eq!(current.binary, BINARY);
+        assert_eq!(current.companion.as_deref(), Some(helper.as_slice()));
+        let notices = notice_fixture(WINDOWS_NOTICE);
+        let mut complete = release_entries("acct.exe", WINDOWS_NOTICE, &notices).to_vec();
+        complete.push((WINDOWS_LAUNCHER, helper.as_slice()));
+        let packaged = extract_release("windows.zip", &zip(&complete, 8)).unwrap();
+        assert_eq!(packaged.notices.len(), 4);
+        assert_eq!(packaged.companion.as_deref(), Some(helper.as_slice()));
+        for entry in [
+            "nested/acct-scheduled.exe",
+            "/acct-scheduled.exe",
+            "./acct-scheduled.exe",
+            "ACCT-SCHEDULED.EXE",
+        ] {
+            assert!(extract_release(
+                "windows.zip",
+                &zip(&[("acct.exe", BINARY), (entry, helper)], 8)
+            )
+            .is_err());
+        }
+        assert!(extract_release(
+            "windows.zip",
+            &zip(
+                &[
+                    ("acct.exe", BINARY),
+                    (WINDOWS_LAUNCHER, helper),
+                    (WINDOWS_LAUNCHER, helper)
+                ],
+                8
+            )
+        )
+        .is_err());
+        assert!(extract_release(
+            "linux.tar.gz",
+            &tar_gz(&[("acct", BINARY), (WINDOWS_LAUNCHER, helper)])
+        )
+        .is_err());
+        assert!(verify_pair_version("acct 0.3.0", "acct-scheduled 0.3.0").is_ok());
+        assert!(verify_pair_version("acct 0.3.0", "acct-scheduled 0.2.0").is_err());
+        assert!(verify_pair_version("acct 0.3.0", "acct 0.3.0").is_err());
+    }
+
+    #[test]
+    fn windows_install_pair_uses_one_fixed_destination_script_and_two_payloads() {
+        let helper = b"fixture helper";
+        let archive = zip(&[("acct.exe", BINARY), (WINDOWS_LAUNCHER, helper)], 8);
+        let transport = install_transport(
+            r#"ACCT_PROBE {"os":"windows","arch":"x86_64","acctPath":"C:\\Users\\fixture\\AppData\\Local\\AccountSwitcher\\bin\\acct.exe","acctVersion":"0.3.0"}"#,
+            "C:\\Users\\fixture\\AppData\\Local\\AccountSwitcher\\bin\\acct.exe\n",
+        );
+        let request = InstallAcctRequest {
+            candidate: candidate(NodeTarget::Ssh {
+                host: "fixture".into(),
+                user: None,
+            }),
+            os: Some("windows".into()),
+            arch: Some("amd64".into()),
+            repo: Some("owner/repo".into()),
+            tag: None,
+        };
+        let result = install_remote_acct_with(
+            &transport,
+            request,
+            release_fetch("acct-x86_64-pc-windows-msvc.zip", archive),
+        )
+        .unwrap();
+        assert!(result.installed_path.ends_with("acct.exe"));
+        let scripts = transport.stdin_scripts();
+        assert_eq!(scripts.len(), 1);
+        let payload = std::str::from_utf8(&scripts[0].2).unwrap();
+        let parts: Vec<_> = payload.lines().collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(STANDARD.decode(parts[0]).unwrap(), BINARY);
+        assert_eq!(STANDARD.decode(parts[1]).unwrap(), helper);
+        let script = windows_pair_install_script(&sha256_hex(BINARY), Some(helper));
+        assert!(script.contains(&format!("$helperExpected = '{}'", sha256_hex(helper))));
+        assert!(script.contains(
+            "$helperTarget = Join-Path $dir 'acct-scheduled.exe'
+$lockPath = Join-Path $dir '.acct-install.lock'"
+        ));
+        assert!(script.contains("acct and scheduler companion versions do not match"));
+        assert!(script.contains("scheduler companion restoration failed"));
+        for source in [script, windows_install_script(&sha256_hex(BINARY))] {
+            assert!(source.contains("$lockPath = Join-Path $dir '.acct-install.lock'"));
+            assert!(source.contains("[IO.FileShare]::None"));
+            assert!(source.contains("$installLock.Dispose()"));
+            assert!(!source.contains("Remove-Item -LiteralPath $lockPath"));
+            assert!(source.contains("previous companion backup retained"));
+        }
     }
 
     #[test]
@@ -2306,6 +2905,100 @@ mod tests {
             "/home/fixture/.local/bin/acct",
             false
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_lock_serializes_competing_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("acct.exe");
+        let companion = tmp.path().join(WINDOWS_LAUNCHER);
+        let first = acquire_windows_install_lock(&primary).unwrap();
+        let main = stage_binary(&primary, b"main A", None).unwrap();
+        let helper = stage_binary(&companion, b"helper A", None).unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| acquire_windows_install_lock(&primary).unwrap_err());
+            let error = second.join().unwrap();
+            assert!(
+                error.to_string().contains("installation is in progress"),
+                "{error}"
+            );
+        });
+        commit_windows_pair(main, helper, &sha256_hex(b"helper A")).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), b"main A");
+        assert_eq!(fs::read(&companion).unwrap(), b"helper A");
+        drop(first);
+
+        let second = acquire_windows_install_lock(&primary).unwrap();
+        let main = stage_binary(&primary, b"main B", None).unwrap();
+        let helper = stage_binary(&companion, b"helper B", None).unwrap();
+        commit_windows_pair(main, helper, &sha256_hex(b"helper B")).unwrap();
+        drop(second);
+        assert_eq!(fs::read(&primary).unwrap(), b"main B");
+        assert_eq!(fs::read(&companion).unwrap(), b"helper B");
+        assert!(tmp.path().join(WINDOWS_INSTALL_LOCK).is_file());
+    }
+
+    #[test]
+    fn windows_companion_backup_survives_failed_restoration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let companion = tmp.path().join(WINDOWS_LAUNCHER);
+        let backup = stage_binary(&companion, b"verified previous helper", None).unwrap();
+        let backup_path = backup.path.clone();
+        let backup_hash = sha256_hex(b"verified previous helper");
+        verify_staged_digest(&backup_path, &backup_hash).unwrap();
+        // A modified destination cannot safely be overwritten or removed.
+        fs::write(&companion, b"unrelated replacement").unwrap();
+        let error = restore_windows_companion(
+            &companion,
+            &sha256_hex(b"our replacement"),
+            Some((backup, backup_hash.clone())),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("backup retained"));
+        assert!(error.to_string().contains(&backup_hash));
+        assert_eq!(fs::read(&companion).unwrap(), b"unrelated replacement");
+        assert_eq!(fs::read(&backup_path).unwrap(), b"verified previous helper");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pair_rolls_back_helper_when_main_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for had_helper in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let main_path = tmp.path().join("acct.exe");
+            let helper_path = tmp.path().join(WINDOWS_LAUNCHER);
+            fs::write(&main_path, b"old cli").unwrap();
+            if had_helper {
+                fs::write(&helper_path, b"old helper").unwrap();
+            }
+
+            // Only synthetic files: no binary execution or real install location.
+            let main = stage_binary(&main_path, b"new cli", None).unwrap();
+            let helper = stage_binary(&helper_path, b"new helper", None).unwrap();
+            let helper_hash = sha256_hex(b"new helper");
+            verify_staged_digest(&main.path, &sha256_hex(b"new cli")).unwrap();
+            verify_staged_digest(&helper.path, &helper_hash).unwrap();
+
+            // Deliberately deny the Windows rename of the original CLI.
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&main_path)
+                .unwrap();
+            let error = commit_windows_pair(main, helper, &helper_hash).unwrap_err();
+            drop(held);
+            assert!(!error.to_string().contains("restoration failed"), "{error}");
+            assert_eq!(fs::read(&main_path).unwrap(), b"old cli");
+            if had_helper {
+                assert_eq!(fs::read(&helper_path).unwrap(), b"old helper");
+            } else {
+                assert!(!helper_path.exists());
+            }
+            assert_eq!(temporary_files(tmp.path()), 0);
+        }
     }
 
     #[test]

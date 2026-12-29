@@ -12,6 +12,18 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+#[cfg(windows)]
+const AGY_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
+#[cfg(unix)]
+const AGY_TOKEN_FILE: &str = "antigravity-oauth-token";
+#[cfg(windows)]
+const AGY_TOKEN_PATH: &str = "antigravity-cli/antigravity-oauth-token-unified";
+#[cfg(unix)]
+const AGY_TOKEN_PATH: &str = "antigravity-cli/antigravity-oauth-token";
+
+// Windows integration tests using native Credential Manager operations must
+// only be run under a separate test user/VM; these profile overrides do not
+// isolate the OS credential store.
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -47,6 +59,8 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("LOCALAPPDATA", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
             .args(["--data-dir"])
             .arg(&self.data)
             .args(["--codex-home"])
@@ -79,7 +93,8 @@ impl Fixture {
             json!({
                 "auth_method": "consumer",
                 "id_token_email": format!("{alias}@example.test"),
-                "token": {"refresh_token": format!("fixture-refresh-{alias}")}
+                "id_token": format!("header.{}.signature", URL_SAFE_NO_PAD.encode(json!({"sub":format!("fixture-{alias}")}).to_string())),
+                "token": {"refresh_token": fixture_grant(&source, alias)}
             })
             .to_string(),
         )
@@ -130,6 +145,16 @@ fn envelope(output: Output, exit: i32) -> Envelope<Value> {
     envelope
 }
 
+// The production lock keys on the OS principal and exact refresh grant,
+// not HOME or --data-dir. Independent fixtures need distinct grants;
+// tests that copy auth bytes still share the same grant.
+fn fixture_grant(scope: &Path, alias: &str) -> String {
+    format!(
+        "fixture-refresh-{alias}-{}",
+        URL_SAFE_NO_PAD.encode(scope.as_os_str().as_encoded_bytes())
+    )
+}
+
 fn write_auth(home: &Path, alias: &str) {
     fs::create_dir_all(home).unwrap();
     let claims = json!({
@@ -142,9 +167,830 @@ fn write_auth(home: &Path, alias: &str) {
     );
     fs::write(home.join("auth.json"), json!({
         "tokens":{"id_token":token,"account_id":format!("account-{alias}"),
-                  "refresh_token":"fixture-refresh-token","access_token":"fixture-access-token"},
+                  "refresh_token":fixture_grant(home, alias),"access_token":"fixture-access-token"},
         "last_refresh":"2026-12-10T00:00:00Z"
     }).to_string()).unwrap();
+}
+
+fn read_only_provider_canaries(f: &Fixture) -> PathBuf {
+    let marker = f._root.path().join("native-provider-invoked");
+    for provider in ["codex", "agy"] {
+        f.script(
+            provider,
+            "@echo off\necho unexpected>native-provider-invoked\nexit /b 91\n",
+            "printf unexpected > native-provider-invoked\nexit 91\n",
+        );
+    }
+    marker
+}
+
+#[test]
+fn device_inspect_is_path_independent_and_common_invalid_data_still_blocks_overview() {
+    use acct_protocol::DeviceInspectData;
+    let f = Fixture::new();
+    let canary = read_only_provider_canaries(&f);
+    let unavailable = f._root.path().join("unavailable-profile");
+    fs::write(&f.data, b"synthetic common data must be a directory").unwrap();
+    let response = envelope(
+        f.executable()
+            .env("HOME", &unavailable)
+            .env("USERPROFILE", &unavailable)
+            .env("LOCALAPPDATA", &unavailable)
+            .args(["--json", "device", "inspect"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(response.command, "device");
+    let device: DeviceInspectData = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert_eq!(device.cli_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(device.independent_providers, 1);
+    assert_eq!(device.codex_switch_intent, 1);
+    assert_eq!(device.agy_switch_intent, 1);
+    assert_eq!(device.recovery_inspection, 2);
+    assert_eq!(device.codex_resume_lease, 1);
+    assert!(!unavailable.exists());
+
+    // The same invalid shared data root is not a provider-specific fault.
+    let failure = envelope(
+        f.invoke(&["--json", "status", "--overview", "--independent-providers"]),
+        2,
+    );
+    assert_eq!(failure.command, "status");
+    assert!(failure.data.is_none());
+    assert_eq!(
+        fs::read(&f.data).unwrap(),
+        b"synthetic common data must be a directory"
+    );
+    assert!(!canary.exists());
+}
+
+#[test]
+fn resume_lease_inspect_is_read_only_and_hidden_worker_is_not_a_public_replay_command() {
+    use acct_protocol::{
+        valid_desktop_resume_lease_inspection, DesktopResumeLeaseInspection,
+        DesktopResumeLeaseState,
+    };
+    let f = Fixture::new();
+    fs::create_dir(&f.desktop).unwrap();
+    let canary = read_only_provider_canaries(&f);
+    let observed = envelope(f.invoke(&["--json", "jobs", "resume-lease-inspect"]), 0);
+    assert_eq!(observed.command, "jobs");
+    let lease: DesktopResumeLeaseInspection =
+        serde_json::from_value(observed.data.unwrap()).unwrap();
+    assert!(valid_desktop_resume_lease_inspection(&lease));
+    assert_eq!(lease.state, DesktopResumeLeaseState::NoRecord);
+    assert!(lease.phase.is_none() && !lease.can_release);
+    assert!(!f.data.exists());
+    let invalid = envelope(
+        f.invoke(&["--json", "jobs", "resume-lease-release", "unreviewed"]),
+        2,
+    );
+    assert!(invalid.error.is_some());
+    assert!(!f.data.exists());
+    let help = f.invoke(&["jobs", "--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("resume-lease-inspect") && text.contains("resume-lease-release"));
+    assert!(!text.contains("resume-supervise"));
+    assert!(!canary.exists());
+}
+
+#[test]
+fn independent_overview_and_disk_only_agy_survive_invalid_explicit_codex_parent_without_fallback() {
+    use acct_protocol::{
+        valid_independent_overview, valid_recovery_inspection, AccountProvider, AccountsListData,
+        ReadKnowledge, RecoveryInspection, RecoveryState, StatusData,
+    };
+    let mut f = Fixture::new();
+    let canary = read_only_provider_canaries(&f);
+    // Import only a fabricated file-backed credential in the isolated fixture.
+    // Fixture::executable sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, so Windows
+    // roster reads do not access the real Credential Manager.
+    f.import_agy_token("synthetic-agy-kept");
+    f.slot("unselected-codex-fallback", true);
+    let unavailable_parent = f._root.path().join("codex-parent-is-file");
+    fs::write(&unavailable_parent, b"synthetic invalid Codex parent").unwrap();
+    f.desktop = unavailable_parent.join("nested");
+
+    let response = envelope(
+        f.invoke(&["--json", "status", "--overview", "--independent-providers"]),
+        0,
+    );
+    let status: StatusData = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert!(valid_independent_overview(&status));
+    let evidence = status.independent_providers.as_ref().unwrap();
+    assert_eq!(evidence.codex.roster, ReadKnowledge::Unknown);
+    assert_eq!(evidence.agy.roster, ReadKnowledge::Known);
+    assert!(status.providers.codex.active.is_none());
+    assert!(status.providers.codex.headless_slots.is_empty());
+    let rows = status.accounts.as_ref().unwrap();
+    assert!(rows
+        .iter()
+        .all(|row| row.provider != AccountProvider::Codex));
+    assert!(rows
+        .iter()
+        .any(|row| row.provider == AccountProvider::Agy && row.alias == "synthetic-agy-kept"));
+
+    let response = envelope(
+        f.invoke(&["--json", "accounts", "list", "agy", "--disk-only"]),
+        0,
+    );
+    let agy: AccountsListData = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert!(agy
+        .accounts
+        .iter()
+        .any(|row| row.alias == "synthetic-agy-kept"));
+    assert!(agy
+        .accounts
+        .iter()
+        .all(|row| row.provider == AccountProvider::Agy));
+    envelope(
+        f.invoke(&["--json", "accounts", "list", "codex", "--disk-only"]),
+        2,
+    );
+
+    let response = envelope(f.invoke(&["--json", "recovery", "inspect", "codex"]), 0);
+    let recovery: RecoveryInspection = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert!(valid_recovery_inspection(&recovery));
+    assert_eq!(recovery.provider, AccountProvider::Codex);
+    assert!(recovery
+        .sources
+        .iter()
+        .all(|source| source.state == RecoveryState::Unknown));
+    let binding = "a".repeat(64);
+    envelope(
+        f.invoke(&["--json", "recovery", "apply", "codex", &binding]),
+        2,
+    );
+    // A syntactically valid but unreviewed AGY generation fails for its own
+    // recovery scope, not for the unrelated bad Codex path.
+    envelope(
+        f.invoke(&["--json", "recovery", "apply", "agy", &binding]),
+        3,
+    );
+    assert_eq!(
+        fs::read(&unavailable_parent).unwrap(),
+        b"synthetic invalid Codex parent"
+    );
+    assert!(!canary.exists());
+}
+
+#[test]
+fn independent_overview_and_disk_only_codex_survive_malformed_agy_vault() {
+    use acct_protocol::{
+        valid_independent_overview, AccountProvider, AccountsListData, ReadKnowledge, StatusData,
+    };
+    let f = Fixture::new();
+    let canary = read_only_provider_canaries(&f);
+    let slot = f.slot("synthetic-codex-kept", true);
+    let original = fs::read(slot.join("auth.json")).unwrap();
+    fs::create_dir_all(&f.data).unwrap();
+    let vault = f.data.join(if cfg!(windows) {
+        "agy-vault.dpapi"
+    } else {
+        "agy-vault.json"
+    });
+    let opaque = b"SYNTHETIC_MALFORMED_AGY_VAULT";
+    fs::write(&vault, opaque).unwrap();
+
+    let response = f.invoke(&["--json", "status", "--overview", "--independent-providers"]);
+    assert!(!String::from_utf8_lossy(&response.stdout).contains("SYNTHETIC_MALFORMED_AGY_VAULT"));
+    assert!(!String::from_utf8_lossy(&response.stderr).contains("SYNTHETIC_MALFORMED_AGY_VAULT"));
+    let status: StatusData = serde_json::from_value(envelope(response, 0).data.unwrap()).unwrap();
+    assert!(valid_independent_overview(&status));
+    let evidence = status.independent_providers.as_ref().unwrap();
+    assert_eq!(evidence.codex.roster, ReadKnowledge::Known);
+    assert_eq!(evidence.agy.roster, ReadKnowledge::Unknown);
+    let rows = status.accounts.as_ref().unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row.provider == AccountProvider::Codex && row.alias == "synthetic-codex-kept"));
+    assert!(rows.iter().all(|row| row.provider != AccountProvider::Agy));
+
+    let data: AccountsListData = serde_json::from_value(
+        envelope(
+            f.invoke(&["--json", "accounts", "list", "codex", "--disk-only"]),
+            0,
+        )
+        .data
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(data
+        .accounts
+        .iter()
+        .any(|row| row.alias == "synthetic-codex-kept"));
+    assert!(data
+        .accounts
+        .iter()
+        .all(|row| row.provider == AccountProvider::Codex));
+    assert_eq!(fs::read(slot.join("auth.json")).unwrap(), original);
+    assert_eq!(fs::read(&vault).unwrap(), opaque);
+    assert!(!canary.exists());
+}
+
+#[test]
+fn recovery_inspect_is_provider_scoped_metadata_only_and_does_not_create_or_recover() {
+    use acct_protocol::{
+        valid_recovery_inspection, AccountProvider, RecoveryInspection, RecoverySourceKind,
+        RecoveryState,
+    };
+    let f = Fixture::new();
+    let canary = read_only_provider_canaries(&f);
+    let inspect = |provider: &str| {
+        let response = f.invoke(&["--json", "recovery", "inspect", provider]);
+        assert!(!String::from_utf8_lossy(&response.stdout).contains("SYNTHETIC_OPAQUE_JOURNAL"));
+        assert!(!String::from_utf8_lossy(&response.stderr).contains("SYNTHETIC_OPAQUE_JOURNAL"));
+        let response = envelope(response, 0);
+        assert_eq!(response.command, "recovery");
+        let typed: RecoveryInspection = serde_json::from_value(response.data.unwrap()).unwrap();
+        assert!(valid_recovery_inspection(&typed));
+        typed
+    };
+    let clear = inspect("codex");
+    assert_eq!(clear.provider, AccountProvider::Codex);
+    assert!(clear
+        .sources
+        .iter()
+        .all(|item| item.state == RecoveryState::Clear));
+    assert!(!f.data.exists());
+    assert!(!f.desktop.exists());
+
+    fs::create_dir(&f.data).unwrap();
+    let codex = f.data.join(if cfg!(windows) {
+        "pending.dpapi"
+    } else {
+        "pending.json"
+    });
+    let agy = f.data.join("agy-transaction.json");
+    let opaque = b"SYNTHETIC_OPAQUE_JOURNAL\xff";
+    fs::write(&codex, opaque).unwrap();
+    let observed = inspect("codex");
+    let journal = observed
+        .sources
+        .iter()
+        .find(|row| row.kind == RecoverySourceKind::TransactionJournal)
+        .unwrap();
+    assert_eq!(journal.state, RecoveryState::Pending);
+    assert_eq!(journal.marker_count, Some(1));
+    let other = inspect("agy");
+    let other_journal = other
+        .sources
+        .iter()
+        .find(|row| row.kind == RecoverySourceKind::TransactionJournal)
+        .unwrap();
+    assert_eq!(other_journal.state, RecoveryState::Clear);
+
+    fs::write(&agy, opaque).unwrap();
+    let isolated = f.data.join("agy-homes/fixture");
+    fs::create_dir_all(&isolated).unwrap();
+    for name in [".acct-run-pending", ".acct-handoff-pending"] {
+        fs::write(isolated.join(name), opaque).unwrap();
+    }
+    let observed = inspect("agy");
+    assert_eq!(observed.provider, AccountProvider::Agy);
+    for kind in [
+        RecoverySourceKind::TransactionJournal,
+        RecoverySourceKind::IsolatedRun,
+        RecoverySourceKind::IsolatedHandoff,
+    ] {
+        let item = observed
+            .sources
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap();
+        assert_eq!(item.state, RecoveryState::Pending);
+        assert_eq!(item.marker_count, Some(1));
+    }
+    assert_eq!(fs::read(&codex).unwrap(), opaque);
+    assert_eq!(fs::read(&agy).unwrap(), opaque);
+    for name in [".acct-run-pending", ".acct-handoff-pending"] {
+        assert_eq!(fs::read(isolated.join(name)).unwrap(), opaque);
+    }
+    assert!(!f.data.join("operation.lock").exists());
+    assert!(!canary.exists());
+}
+
+#[test]
+fn recovery_apply_rejects_unreviewed_or_malformed_generation_before_any_native_recovery() {
+    use acct_protocol::{valid_recovery_inspection, RecoveryInspection};
+    let f = Fixture::new();
+    let canary = read_only_provider_canaries(&f);
+    for provider in ["codex", "agy"] {
+        let malformed = f.invoke(&[
+            "--json",
+            "recovery",
+            "apply",
+            provider,
+            "../SYNTHETIC_REVIEW_CANARY",
+        ]);
+        assert!(!String::from_utf8_lossy(&malformed.stdout).contains("SYNTHETIC_REVIEW_CANARY"));
+        assert!(!String::from_utf8_lossy(&malformed.stderr).contains("SYNTHETIC_REVIEW_CANARY"));
+        let response = envelope(malformed, 2);
+        assert_eq!(response.command, "recovery");
+        assert!(response.data.is_none());
+        assert!(!f.data.exists());
+        assert!(!f.desktop.exists());
+    }
+
+    // Historical opaque journals without an owned native fence are advisory
+    // evidence only. The new reviewed apply must never adopt them, even with
+    // a well-formed but invented generation. The old manual command is not run.
+    fs::create_dir(&f.data).unwrap();
+    let codex = f.data.join(if cfg!(windows) {
+        "pending.dpapi"
+    } else {
+        "pending.json"
+    });
+    let agy = f.data.join("agy-transaction.json");
+    let opaque = b"SYNTHETIC_UNFENCED_JOURNAL\xff";
+    fs::write(&codex, opaque).unwrap();
+    fs::write(&agy, opaque).unwrap();
+    let wrong = "c".repeat(64);
+    for provider in ["codex", "agy"] {
+        let observed = envelope(f.invoke(&["--json", "recovery", "inspect", provider]), 0);
+        let inspection: RecoveryInspection =
+            serde_json::from_value(observed.data.unwrap()).unwrap();
+        assert!(valid_recovery_inspection(&inspection));
+        assert!(inspection.review_binding.is_none());
+        assert!(!inspection.can_review_shared_recovery());
+        let human = f.invoke(&["recovery", "inspect", provider]);
+        assert!(human.status.success());
+        let visible = String::from_utf8_lossy(&human.stdout);
+        assert!(visible.contains("No exact reviewed apply is available"));
+        assert!(!visible.contains(&format!("recovery apply {provider} ")));
+
+        let failure = f.invoke(&["--json", "recovery", "apply", provider, &wrong]);
+        assert!(!String::from_utf8_lossy(&failure.stdout).contains("SYNTHETIC_UNFENCED_JOURNAL"));
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("SYNTHETIC_UNFENCED_JOURNAL"));
+        let response = envelope(failure, 3);
+        assert_eq!(response.command, "recovery");
+        assert!(response.data.is_none());
+        assert_eq!(fs::read(&codex).unwrap(), opaque);
+        assert_eq!(fs::read(&agy).unwrap(), opaque);
+    }
+    assert!(!f.desktop.join("auth.json").exists());
+    assert!(!f.home.join(".gemini").exists());
+    assert!(!canary.exists());
+}
+
+#[test]
+fn batch_switch_separate_cli_processes_confirm_once_without_using_native_clients() {
+    let f = Fixture::new();
+    let first = f.slot("alpha", true);
+    let second = f.slot("beta", true);
+    let before = [&first, &second].map(|p| fs::read(p.join("auth.json")).unwrap());
+    fs::create_dir_all(&f.data).unwrap();
+    let default = f.data.join("headless-default.json");
+    fs::write(&default, b"\"alpha\"").unwrap();
+    let prep = envelope(
+        f.invoke(&[
+            "--json",
+            "batch-switch",
+            "prepare",
+            "headless",
+            "--from",
+            "alpha",
+            "--to",
+            "beta",
+        ]),
+        0,
+    )
+    .data
+    .unwrap();
+    assert_eq!(prep["committed"], false);
+    let id = prep["confirmation"].as_str().unwrap();
+    assert!(acct_protocol::valid_batch_confirmation(id));
+    assert_eq!(fs::read(&default).unwrap(), b"\"alpha\"");
+    let apply = ["--json", "batch-switch", "commit", "--confirm", id];
+    let result = envelope(f.invoke(&apply), 0).data.unwrap();
+    assert_eq!(result["committed"], true);
+    assert_eq!(result["binding"], prep["binding"]);
+    envelope(f.invoke(&apply), 3);
+    assert_eq!(
+        serde_json::from_slice::<String>(&fs::read(default).unwrap()).unwrap(),
+        "beta"
+    );
+    assert_eq!(
+        before,
+        [&first, &second].map(|p| fs::read(p.join("auth.json")).unwrap())
+    );
+}
+
+#[test]
+fn peer_enrollment_inspection_is_read_only_and_expected_scope_is_required() {
+    use acct_peer::AgentEnrollmentInspection;
+    let f = Fixture::new();
+    let before = envelope(f.invoke(&["--json", "agent", "inspection"]), 0)
+        .data
+        .unwrap();
+    let inactive: AgentEnrollmentInspection =
+        serde_json::from_value(before["inspection"].clone()).unwrap();
+    assert_eq!(inactive, AgentEnrollmentInspection::Uninitialized);
+    let scope = before["scope_id"].as_str().unwrap();
+    assert_eq!(scope.len(), 64);
+    assert!(!f.data.exists());
+    let wrong_scope = "0".repeat(64);
+    assert!(!f
+        .invoke(&[
+            "--json",
+            "agent",
+            "init-exact",
+            "--expect-scope",
+            &wrong_scope
+        ])
+        .status
+        .success());
+    assert!(!f.data.exists(), "wrong scope must not create data root");
+    envelope(
+        f.invoke(&["--json", "agent", "init-exact", "--expect-scope", scope]),
+        0,
+    );
+
+    let after = envelope(f.invoke(&["--json", "agent", "inspection"]), 0)
+        .data
+        .unwrap();
+    assert_eq!(after["scope_id"], scope);
+    assert_eq!(after["inspection"]["state"], "ready");
+    envelope(
+        f.invoke(&["--json", "host", "init", "--name", "Fixture host"]),
+        0,
+    );
+    let host = envelope(f.invoke(&["--json", "host", "binding"]), 0)
+        .data
+        .unwrap();
+    let h = &host["binding"];
+    let id = after["inspection"]["device_id"].as_str().unwrap();
+    let bad_scope = "f".repeat(64);
+    let good_scope = host["scope_id"].as_str().unwrap();
+    assert_ne!(good_scope, scope);
+    let args_for = |selected| {
+        vec![
+            "--json",
+            "host",
+            "enrollment-inspect",
+            id,
+            "--expect-host-id",
+            h["host_id"].as_str().unwrap(),
+            "--expect-endpoint",
+            h["endpoint"].as_str().unwrap(),
+            "--expect-host-pin",
+            h["host_fingerprint"].as_str().unwrap(),
+            "--expect-scope",
+            selected,
+        ]
+    };
+    let observed = envelope(f.invoke(&args_for(good_scope)), 0).data.unwrap();
+    assert_eq!(observed["scope_id"], good_scope);
+    assert_eq!(observed["inspection"]["device_id"], id);
+    assert_eq!(observed["inspection"]["state"]["state"], "absent");
+    assert!(!f.invoke(&args_for(&bad_scope)).status.success());
+    // A host registry is only local state in this test; no listener is started.
+    assert!(!f
+        .invoke(&[
+            "--json",
+            "agent",
+            "enrollment-resume",
+            "--stdin",
+            "--expect-scope",
+            &bad_scope
+        ])
+        .status
+        .success());
+    assert!(!f
+        .invoke(&[
+            "--json",
+            "agent",
+            "join-exact",
+            "--stdin",
+            "--expect-scope",
+            &wrong_scope,
+            "--expect-device-id",
+            id
+        ])
+        .status
+        .success());
+    assert!(!f
+        .invoke(&[
+            "--json",
+            "agent",
+            "heartbeat-exact",
+            "--expect-scope",
+            &wrong_scope,
+            "--expect-device-id",
+            id,
+            "--expect-host-id",
+            h["host_id"].as_str().unwrap(),
+            "--expect-endpoint",
+            h["endpoint"].as_str().unwrap(),
+            "--expect-host-pin",
+            h["host_fingerprint"].as_str().unwrap(),
+            "--expect-client-fingerprint",
+            &wrong_scope
+        ])
+        .status
+        .success());
+    let after_again = envelope(f.invoke(&["--json", "agent", "inspection"]), 0)
+        .data
+        .unwrap();
+    assert_eq!(after, after_again);
+    let bad = f.invoke(&["host", "enrollment-inspect", "D2_PARSE_CANARY"]);
+    assert!(!bad.status.success());
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("D2_PARSE_CANARY"));
+}
+
+#[test]
+fn agy_intent_cli_has_no_legacy_fallback_and_inspects_unknown_without_native_provider_access() {
+    use acct_protocol::{
+        valid_agy_switch_intent_inspection, AgySwitchIntentInspection, SwitchIntentState,
+    };
+    let f = Fixture::new();
+    let id = "e".repeat(48);
+    let result = envelope(
+        f.invoke(&["--json", "switch-intent", "agy", "inspect", &id]),
+        0,
+    );
+    let inspection: AgySwitchIntentInspection =
+        serde_json::from_value(result.data.unwrap()).unwrap();
+    assert!(valid_agy_switch_intent_inspection(&inspection));
+    assert_eq!(inspection.confirmation, id);
+    assert_eq!(inspection.state, SwitchIntentState::Unknown);
+    assert!(
+        !f.data.exists(),
+        "inspecting an absent intent must not create its directory or launch a provider"
+    );
+    // These must fail in argument validation, before the native backend (including Credential Manager).
+    let canary = "SYNTHETIC_AGY_PARSE_CANARY";
+    for invalid in [
+        vec!["prepare", "fixture", "--credential-id", canary],
+        vec!["prepare", "fixture", "--unknown-flag", canary],
+        vec!["commit", canary],
+        vec!["inspect", canary],
+    ] {
+        for json in [true, false] {
+            let mut args = Vec::new();
+            if json {
+                args.push("--json");
+            }
+            args.extend(["switch-intent", "agy"]);
+            args.extend(invalid.iter().copied());
+            let output = f.invoke(&args);
+            assert_eq!(output.status.code(), Some(2));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(canary));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(canary));
+            if json {
+                assert_eq!(envelope(output, 2).command, "switch-intent");
+            }
+        }
+    }
+    assert!(!f.data.exists());
+}
+
+#[test]
+fn switch_intent_cli_prepares_commits_inspects_and_never_replays_exact_headless_default() {
+    use acct_protocol::{
+        valid_switch_intent_inspection, valid_switch_intent_receipt, SwitchIntentInspection,
+        SwitchIntentReceipt, SwitchIntentState, SwitchScope,
+    };
+    let f = Fixture::new();
+    let first = f.slot("alpha", true);
+    let second = f.slot("beta", true);
+    let before = [&first, &second].map(|path| fs::read(path.join("auth.json")).unwrap());
+    fs::create_dir_all(&f.data).unwrap();
+    let default = f.data.join("headless-default.json");
+    fs::write(&default, b"\"alpha\"").unwrap();
+    // Only an initial, direct human prepare response may offer a commit
+    // suffix. This preview is explicitly superseded by the JSON prepare below.
+    let human_prepare = f.invoke(&[
+        "switch-intent",
+        "codex",
+        "prepare",
+        "beta",
+        "--scope",
+        "headless-default",
+    ]);
+    assert!(human_prepare.status.success());
+    let text = String::from_utf8_lossy(&human_prepare.stdout);
+    assert!(text.contains("same global --data-dir and --codex-home options used for preparation"));
+    assert!(text.contains("switch-intent codex commit "));
+    assert!(!text.contains("acct switch-intent codex commit"));
+
+    let prepared = envelope(
+        f.invoke(&[
+            "--json",
+            "switch-intent",
+            "codex",
+            "prepare",
+            "beta",
+            "--scope",
+            "headless-default",
+        ]),
+        0,
+    );
+    assert_eq!(prepared.command, "switch-intent");
+    let prepared: SwitchIntentReceipt = serde_json::from_value(prepared.data.unwrap()).unwrap();
+    assert!(valid_switch_intent_receipt(&prepared));
+    assert!(!prepared.committed);
+    assert!(prepared.result.dry_run);
+    assert_eq!(prepared.binding.request.scope, SwitchScope::HeadlessDefault);
+    assert_eq!(prepared.binding.target.alias, "beta");
+    let source = prepared.binding.current.as_ref().expect("existing default");
+    assert_eq!(source.alias, "alpha");
+    assert_ne!(prepared.binding.target.owner, source.owner);
+    assert_eq!(
+        PathBuf::from(&prepared.binding.target.home)
+            .canonicalize()
+            .unwrap(),
+        second.canonicalize().unwrap(),
+    );
+    assert_eq!(fs::read(&default).unwrap(), b"\"alpha\"");
+
+    let id = prepared.confirmation.as_str();
+    let inspect = || {
+        let response = envelope(
+            f.invoke(&["--json", "switch-intent", "codex", "inspect", id]),
+            0,
+        );
+        assert_eq!(response.command, "switch-intent");
+        let inspection: SwitchIntentInspection =
+            serde_json::from_value(response.data.unwrap()).unwrap();
+        assert!(valid_switch_intent_inspection(&inspection));
+        inspection
+    };
+    let observed = inspect();
+    assert_eq!(observed.state, SwitchIntentState::Prepared);
+    assert_eq!(observed.receipt.as_ref(), Some(&prepared));
+    assert_eq!(fs::read(&default).unwrap(), b"\"alpha\"");
+    let human = f.invoke(&["switch-intent", "codex", "inspect", id]);
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("An earlier commit could still be in flight"));
+    assert!(!text.contains(&format!("switch-intent codex commit {id}")));
+
+    let apply = ["--json", "switch-intent", "codex", "commit", id];
+    let committed = envelope(f.invoke(&apply), 0);
+    assert_eq!(committed.command, "switch-intent");
+    let committed: SwitchIntentReceipt = serde_json::from_value(committed.data.unwrap()).unwrap();
+    assert!(valid_switch_intent_receipt(&committed));
+    assert!(committed.committed);
+    assert_eq!(committed.confirmation, prepared.confirmation);
+    assert_eq!(committed.binding, prepared.binding);
+    assert!(!committed.result.dry_run);
+    let observed = inspect();
+    assert_eq!(observed.state, SwitchIntentState::Committed);
+    assert_eq!(observed.receipt.as_ref(), Some(&committed));
+    let committed_default = fs::read(&default).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<String>(&committed_default).unwrap(),
+        "beta"
+    );
+    envelope(f.invoke(&apply), 3);
+    assert_eq!(fs::read(&default).unwrap(), committed_default);
+    assert_eq!(inspect().receipt.as_ref(), Some(&committed));
+    assert_eq!(
+        before,
+        [&first, &second].map(|path| fs::read(path.join("auth.json")).unwrap())
+    );
+
+    // Reading the outcome must not be presented as permission to replay.
+    let human = f.invoke(&["switch-intent", "codex", "inspect", id]);
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("confirmed this intent"));
+    assert!(text.contains("Do not submit it again"));
+    assert!(!text.contains("switch-intent codex commit"));
+}
+
+#[test]
+fn switch_intent_cli_rejects_changed_target_and_unknown_or_malformed_ids_without_replaying() {
+    use acct_protocol::{
+        valid_switch_intent_inspection, SwitchIntentInspection, SwitchIntentReceipt,
+        SwitchIntentState,
+    };
+    let f = Fixture::new();
+    let source = f.slot("alpha", true);
+    let target = f.slot("beta", true);
+    let original = fs::read(source.join("auth.json")).unwrap();
+    fs::create_dir_all(&f.data).unwrap();
+    let default = f.data.join("headless-default.json");
+    fs::write(&default, b"\"alpha\"").unwrap();
+    let prepared: SwitchIntentReceipt = serde_json::from_value(
+        envelope(
+            f.invoke(&[
+                "--json",
+                "switch-intent",
+                "codex",
+                "prepare",
+                "beta",
+                "--scope",
+                "headless-default",
+            ]),
+            0,
+        )
+        .data
+        .unwrap(),
+    )
+    .unwrap();
+    let id = prepared.confirmation.as_str();
+
+    // A preparation reference cannot be used through an unrelated store.
+    let foreign = Fixture::new();
+    let response = envelope(
+        foreign.invoke(&["--json", "switch-intent", "codex", "inspect", id]),
+        0,
+    );
+    let unknown: SwitchIntentInspection = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert!(valid_switch_intent_inspection(&unknown));
+    assert_eq!(unknown.state, SwitchIntentState::Unknown);
+    assert!(unknown.receipt.is_none());
+    envelope(
+        foreign.invoke(&["--json", "switch-intent", "codex", "commit", id]),
+        3,
+    );
+    assert!(!foreign.data.join("headless-default.json").exists());
+
+    // Same alias and physical directory, but a different saved owner.
+    write_auth(&target, "synthetic-replacement");
+    let replaced = fs::read(target.join("auth.json")).unwrap();
+    let apply = ["--json", "switch-intent", "codex", "commit", id];
+    envelope(f.invoke(&apply), 3);
+    let response = envelope(
+        f.invoke(&["--json", "switch-intent", "codex", "inspect", id]),
+        0,
+    );
+    let consumed: SwitchIntentInspection = serde_json::from_value(response.data.unwrap()).unwrap();
+    assert!(valid_switch_intent_inspection(&consumed));
+    assert_eq!(consumed.state, SwitchIntentState::Consumed);
+    assert!(consumed.receipt.is_none());
+    envelope(f.invoke(&apply), 3);
+
+    for action in ["commit", "inspect"] {
+        let malformed = f.invoke(&[
+            "--json",
+            "switch-intent",
+            "codex",
+            action,
+            "../SYNTHETIC_INTENT_CANARY",
+        ]);
+        assert!(!String::from_utf8_lossy(&malformed.stdout).contains("SYNTHETIC_INTENT_CANARY"));
+        assert!(!String::from_utf8_lossy(&malformed.stderr).contains("SYNTHETIC_INTENT_CANARY"));
+        let error = envelope(malformed, 2);
+        assert_eq!(error.command, "switch-intent");
+        assert!(error.data.is_none());
+    }
+    assert_eq!(fs::read(&default).unwrap(), b"\"alpha\"");
+    assert_eq!(fs::read(source.join("auth.json")).unwrap(), original);
+    assert_eq!(fs::read(target.join("auth.json")).unwrap(), replaced);
+}
+
+#[test]
+fn bound_new_shared_login_uses_fake_native_stage_and_leaves_current_login_unchanged() {
+    let f = Fixture::new();
+    write_auth(&f.desktop, "alpha");
+    let source = f._root.path().join("fake-generated-auth");
+    write_auth(&source, "beta");
+    let native = f.script(
+        "codex",
+        &format!(
+            "@copy /Y \"{}\" \"%CODEX_HOME%\\auth.json\" >nul\n@exit /b 0\n",
+            source.join("auth.json").display()
+        ),
+        &format!(
+            "/bin/cp '{}' \"$CODEX_HOME/auth.json\"\n",
+            source.join("auth.json").display()
+        ),
+    );
+    let active = fs::read(f.desktop.join("auth.json")).unwrap();
+    let args = [
+        "--json",
+        "accounts",
+        "login",
+        "codex",
+        "Beta",
+        "--scope",
+        "desktop",
+        "--expect-new",
+    ];
+    let receipt = envelope(f.invoke(&args), 0).data.unwrap();
+    assert_eq!(
+        receipt["login_identity"],
+        acct_core::codex::identity::owner_sha256("user-beta", "account-beta")
+    );
+    assert_eq!(fs::read(f.desktop.join("auth.json")).unwrap(), active);
+    assert!(native.exists());
+    envelope(f.invoke(&args), 3);
+    let listing = envelope(f.invoke(&["--json", "accounts", "list", "codex"]), 0)
+        .data
+        .unwrap();
+    assert!(listing["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["alias"] == "Beta"
+            && r["active"] == false
+            && r["reauth_identity"] == receipt["login_identity"]));
+    assert_eq!(fs::read(f.desktop.join("auth.json")).unwrap(), active);
 }
 
 fn rollout(home: &Path) {
@@ -281,6 +1127,50 @@ fn accounts_and_dry_run_respect_provider_boundaries() {
 }
 
 #[test]
+fn codex_grant_audit_reads_private_challenge_and_never_exports_a_grant() {
+    let fixture = Fixture::new();
+    let alpha = fixture.slot("alpha", true);
+    let beta = fixture.slot("beta", true);
+    // Copy an explicitly synthetic fixture so the equality proof must match.
+    fs::copy(alpha.join("auth.json"), beta.join("auth.json")).unwrap();
+    let request = |challenge: &str| {
+        let mut child = fixture
+            .executable()
+            .args(["--json", "accounts", "audit-codex-grants"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{challenge}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let result = envelope(output, 0).data.unwrap();
+        let slots = result["slots"].as_array().unwrap();
+        (
+            slots.iter().find(|r| r["alias"] == "alpha").unwrap()["proof"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            slots.iter().find(|r| r["alias"] == "beta").unwrap()["proof"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            result,
+        )
+    };
+    let (a, b, value) = request(&"12".repeat(32));
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 64);
+    assert!(!value.to_string().contains("fixture-refresh"));
+    let (other, _, _) = request(&"34".repeat(32));
+    assert_ne!(a, other);
+    assert!(
+        !fixture.data.exists(),
+        "audit must not create the data directory"
+    );
+}
+
+#[test]
 fn accounts_scope_disambiguates_same_named_desktop_and_headless_slots() {
     let fixture = Fixture::new();
     // 同名槽位：桌面槽位来自当前桌面凭据，无头槽位来自 ~/.codex-accounts。
@@ -289,7 +1179,8 @@ fn accounts_scope_disambiguates_same_named_desktop_and_headless_slots() {
         fixture.invoke(&["accounts", "save", "codex", "shared", "--json"]),
         0,
     );
-    fixture.slot("shared", true);
+    let isolated = fixture.slot("shared", false);
+    write_auth(&isolated, "shared-isolated");
 
     let scoped = |args: &[&str]| envelope(fixture.invoke(args), 0).data.unwrap();
     for scope in ["desktop", "headless"] {
@@ -740,11 +1631,13 @@ fn quota_preserves_partial_results_and_validates_arguments() {
     assert_eq!(data["codex"][0]["alias"], "good");
     assert_eq!(data["agy"][0]["alias"], "active");
     assert_eq!(data["agy"][0]["active"], true);
-    assert_eq!(data["agy"][0]["error"]["code"], "COMMAND_FAILED");
+    // Offline, no current native credential exists; the implementation must
+    // not invoke a provider or claim its executable is missing.
+    assert_eq!(data["agy"][0]["error"]["code"], "CREDENTIAL_INVALID");
     assert!(data["agy"][0]["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("AGY executable was not found"));
+        .contains("No active AGY credentials"));
     assert!(data["magpie"]["error"].is_object());
     let report = envelope(
         fixture.invoke(&[
@@ -782,7 +1675,7 @@ fn agy_quota_filters_inactive_slots_only_for_the_agy_target() {
     fixture.import_agy_token("other");
     let live = fixture.home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&live).unwrap();
-    fs::copy(source, live.join("antigravity-oauth-token")).unwrap();
+    fs::copy(source, live.join(AGY_TOKEN_FILE)).unwrap();
 
     let status = envelope(fixture.invoke(&["status", "--json"]), 0)
         .data
@@ -796,7 +1689,7 @@ fn agy_quota_filters_inactive_slots_only_for_the_agy_target() {
     );
     let filtered = envelope(
         fixture.invoke(&["quota", "agy", "--account", "personal", "--json"]),
-        0,
+        5,
     )
     .data
     .unwrap();
@@ -804,6 +1697,10 @@ fn agy_quota_filters_inactive_slots_only_for_the_agy_target() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["alias"], "work");
     assert_eq!(entries[0]["active"], true);
+    assert_eq!(
+        entries[0]["error"]["details"]["reason"],
+        "shared_login_quota_unsafe"
+    );
     assert_eq!(entries[1]["alias"], "personal");
     assert_eq!(entries[1]["active"], false);
 
@@ -824,7 +1721,11 @@ fn agy_quota_filters_inactive_slots_only_for_the_agy_target() {
     let entries = all["agy"].as_array().unwrap();
     assert_eq!(entries.len(), 3);
     assert!(entries.iter().any(|entry| entry["alias"] == "other"));
-    assert!(entries.iter().all(|entry| entry["error"].is_null()));
+    assert_eq!(
+        entries[0]["error"]["details"]["reason"],
+        "shared_login_quota_unsafe"
+    );
+    assert!(entries[1..].iter().all(|entry| entry["error"].is_null()));
 
     fixture.script(
         "agy",
@@ -837,13 +1738,6 @@ fn agy_quota_filters_inactive_slots_only_for_the_agy_target() {
 
 #[test]
 fn agy_account_action_urls_are_kept_intact_or_omitted() {
-    let fixture = Fixture::new();
-    fixture.import_agy_token("work");
-    fixture.script(
-        "agy",
-        "@echo off\nif \"%~1\"==\"--version\" (echo 1.5.27& exit /b 0)\n>&2 type \"%~dp0provider-error.txt\"\nexit /b 1\n",
-        "if [ \"$1\" = '--version' ]; then echo 1.5.27; exit; fi\n/bin/cat \"${0%/*}/provider-error.txt\" >&2\nexit 1\n",
-    );
     for (url, expected) in [
         (
             "https://accounts.google.com/appeal?hl=en&source=%2Fdesktop#next",
@@ -854,11 +1748,22 @@ fn agy_account_action_urls_are_kept_intact_or_omitted() {
             false,
         ),
     ] {
-        fs::write(
-            fixture.bin.join("provider-error.txt"),
-            format!("invalid_grant. Visit {url}\n"),
-        )
-        .unwrap();
+        let fresh = || {
+            let fixture = Fixture::new();
+            fixture.import_agy_token("work");
+            fixture.script(
+                "agy",
+                "@echo off\nif \"%~1\"==\"--version\" (echo 1.6.0& exit /b 0)\n>&2 type \"%~dp0provider-error.txt\"\nexit /b 1\n",
+                "if [ \"$1\" = '--version' ]; then echo 1.5.27; exit; fi\n/bin/cat \"${0%/*}/provider-error.txt\" >&2\nexit 1\n",
+            );
+            fs::write(
+                fixture.bin.join("provider-error.txt"),
+                format!("invalid_grant. Visit {url}\n"),
+            )
+            .unwrap();
+            fixture
+        };
+        let fixture = fresh();
         let verify = envelope(
             fixture.invoke(&["accounts", "verify", "agy", "work", "--json"]),
             0,
@@ -866,13 +1771,21 @@ fn agy_account_action_urls_are_kept_intact_or_omitted() {
         .data
         .unwrap();
         assert_eq!(verify["verified"], false);
-        let quota = fixture.invoke(&["quota", "agy", "--json"]);
+        let repeat = envelope(
+            fixture.invoke(&["quota", "agy", "--direct", "--account", "work", "--json"]),
+            3,
+        );
+        assert_eq!(repeat.error.unwrap().code, "RECOVERY_REQUIRED");
+        // A distinct grant tests quota's own challenge handling instead of
+        // retrying the previous uncertain provider call.
+        let fixture = fresh();
+        let quota = fixture.invoke(&["quota", "agy", "--direct", "--account", "work", "--json"]);
         assert!(!String::from_utf8_lossy(&quota.stdout).contains("fixture-secret"));
         let quota = envelope(quota, 3);
         assert_eq!(quota.error.as_ref().unwrap().code, "PREFLIGHT_BLOCKED");
         let top_level = quota.error.unwrap().details.unwrap();
         let data = quota.data.unwrap();
-        let nested = &data["agy"][1]["error"]["details"];
+        let nested = &data["agy"][0]["error"]["details"];
         for entry in [&verify, &top_level, nested] {
             if expected {
                 assert_eq!(entry["action_url"], url);
@@ -949,6 +1862,8 @@ fn windows_overrides_rewrite_only_known_relocated_prefixes() {
             .current_dir(root)
             .env("USERPROFILE", &profile_link)
             .env("LOCALAPPDATA", &local_link)
+            .env("APPDATA", local_link.join("appdata"))
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
             .env("TMP", &temp_link)
             .env("TEMP", &temp_link)
             .env("PATH", &fixture.bin)
@@ -1051,7 +1966,7 @@ fn quota_all_combines_provider_results_and_surfaces_rejected_credentials() {
         let (_, source) = fixture.import_agy_token("work");
         let live = fixture.home.join(".gemini/antigravity-cli");
         fs::create_dir_all(&live).unwrap();
-        fs::copy(source, live.join("antigravity-oauth-token")).unwrap();
+        fs::copy(source, live.join(AGY_TOKEN_FILE)).unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dir = fixture.home.join(".pi/agent");
@@ -1115,16 +2030,14 @@ fn quota_all_combines_provider_results_and_surfaces_rejected_credentials() {
         .arg(annotation_file)
         .output()
         .unwrap();
-    let report = envelope(output, if cfg!(windows) { 5 } else { 0 })
-        .data
-        .unwrap();
+    let report = envelope(output, 5).data.unwrap();
     assert_eq!(report["codex"][0]["source"], "rollout_cache");
     #[cfg(windows)]
-    assert_eq!(report["agy"][0]["error"]["code"], "COMMAND_FAILED");
+    assert_eq!(report["agy"][0]["error"]["code"], "CREDENTIAL_INVALID");
     #[cfg(unix)]
     assert_eq!(
-        report["agy"][0]["buckets"]["gemini_5h"]["remaining_pct"],
-        83.73
+        report["agy"][0]["error"]["details"]["reason"],
+        "shared_login_quota_unsafe"
     );
     assert_eq!(report["magpie"]["models"][0], "auto/example");
     assert_eq!(report["magpie"]["annotations"][0]["source"], "annotated");
@@ -1142,8 +2055,8 @@ fn run_preserves_child_streams_and_exit_and_records_job_binding() {
     let fixture = Fixture::new();
     let slot = fixture.slot("work", true);
     let script = fixture.script("child",
-        "@echo off\nif defined OPENAI_API_KEY exit /b 97\nif defined CODEX_API_KEY exit /b 98\nif defined CODEX_ACCESS_TOKEN exit /b 99\nset /p payload=\necho %payload%\necho {\"job_id\":\"job-123\"}\necho Restarted old as new job job-456\necho child-stderr 1>&2\necho %CODEX_HOME%\nexit /b 19\n",
-        "test -z \"$OPENAI_API_KEY$CODEX_API_KEY$CODEX_ACCESS_TOKEN\" || exit 97\nread -r payload\nprintf '%s\\n' \"$payload\" '{\"job_id\":\"job-123\"}' 'Restarted old as new job job-456' \"$CODEX_HOME\"\nprintf 'child-stderr\\n' >&2\nexit 19\n");
+        "@echo off\nif defined OPENAI_API_KEY exit /b 97\nif defined CODEX_API_KEY exit /b 98\nif defined CODEX_ACCESS_TOKEN exit /b 99\nset /p payload=\necho %payload%\necho {\"job_id\":\"job-123\"}\necho Restarted old as new job job-456\necho child-stderr 1>&2\necho %CODEX_HOME%\nexit /b 0\n",
+        "test -z \"$OPENAI_API_KEY$CODEX_API_KEY$CODEX_ACCESS_TOKEN\" || exit 97\nread -r payload\nprintf '%s\\n' \"$payload\" '{\"job_id\":\"job-123\"}' 'Restarted old as new job job-456' \"$CODEX_HOME\"\nprintf 'child-stderr\\n' >&2\nexit 0\n");
     let mut child = fixture
         .executable()
         .env("OPENAI_API_KEY", "fixture-a")
@@ -1163,7 +2076,7 @@ fn run_preserves_child_streams_and_exit_and_records_job_binding() {
         .write_all(b"from-stdin\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(19), "{:?}", output);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("from-stdin"));
@@ -1208,7 +2121,7 @@ fn run_preserves_child_streams_and_exit_and_records_job_binding() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(19));
+    assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         envelope(fixture.invoke(&["jobs", "list", "--json"]), 0)
             .data
@@ -1218,6 +2131,33 @@ fn run_preserves_child_streams_and_exit_and_records_job_binding() {
             .len(),
         2
     );
+
+    let failure = fixture.script(
+        "failed-child",
+        "@echo off\necho failure-out\necho failure-err 1>&2\nexit /b 19\n",
+        "printf 'failure-out\\n'\nprintf 'failure-err\\n' >&2\nexit 19\n",
+    );
+    let launch_failure = || {
+        fixture
+            .executable()
+            .args(["run", "codex", "work", "--no-job-bind", "--"])
+            .arg(&failure)
+            .output()
+            .unwrap()
+    };
+    let failed = launch_failure();
+    assert_eq!(failed.status.code(), Some(19));
+    assert_eq!(
+        String::from_utf8_lossy(&failed.stdout).trim(),
+        "failure-out"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(stderr.lines().next(), Some("failure-err"));
+    assert!(stderr.contains("RECOVERY_REQUIRED"));
+    let blocked = launch_failure();
+    assert_eq!(blocked.status.code(), Some(3));
+    assert!(blocked.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("RECOVERY_REQUIRED"));
 
     let output = fixture
         .executable()
@@ -1253,16 +2193,14 @@ fn jobs_list_reads_legacy_codex_home_bindings() {
     assert_eq!(data["bindings"][0]["provider"], "codex");
     assert_eq!(data["bindings"][0]["home_dir"], "/legacy/codex-home");
     assert!(data["bindings"][0]["codex_home"].is_null());
-    assert_eq!(
-        data["bindings"][0]["resume_command"],
-        "acct run codex --for-job legacy-job -- cospan continue --id legacy-job --wait --prompt \"Continue\""
-    );
+    assert!(data["bindings"][0]["resume_command"].is_null());
+    assert!(data["bindings"][0]["codex_owner"].is_null());
     // No restart hint exists without a concrete alternative alias.
     assert!(data["bindings"][0]["restart_hint"].is_null());
 }
 
 #[test]
-fn jobs_resume_and_wakeup_plan_report_resume_commands() {
+fn ownerless_codex_jobs_resume_and_wakeup_plan_refuse_unverified_binding() {
     let fixture = Fixture::new();
     fs::create_dir_all(&fixture.data).unwrap();
     fs::write(
@@ -1289,10 +2227,7 @@ fn jobs_resume_and_wakeup_plan_report_resume_commands() {
     assert_eq!(resume["job_id"], "job-1");
     assert_eq!(resume["alias"], "work");
     assert_eq!(resume["slot_available"], false);
-    assert_eq!(
-        resume["resume_command"],
-        "acct run codex --for-job job-1 -- cospan continue --id job-1 --wait --prompt \"Continue\""
-    );
+    assert_eq!(resume["resume_command"], "");
     assert!(resume["restart_hint"].is_null());
 
     let plan = envelope(
@@ -1302,7 +2237,7 @@ fn jobs_resume_and_wakeup_plan_report_resume_commands() {
     .data
     .unwrap();
     assert_eq!(plan["jobs"][0]["job_id"], "job-1");
-    assert!(plan["jobs"][0]["resume_command"].is_string());
+    assert!(plan["jobs"][0]["resume_command"].is_null() || plan["jobs"][0]["resume_command"] == "");
     // The recorded home no longer exists, so neither a reset nor a wait is promised.
     assert_eq!(plan["jobs"][0]["slot_available"], false);
     assert!(plan["jobs"][0]["remaining_pct"].is_null());
@@ -1504,7 +2439,69 @@ fn offline_wakeup_plan_tolerates_a_pending_agy_transaction() {
 fn schedule_warmup_status_enable_and_disable() {
     let fixture = Fixture::new();
     let config = fixture._root.path().join("xdg-config");
-    fixture.script("systemctl", "", "exit 0\n");
+    fixture.script("systemctl", "", "printf called > \"$0.called\"\nexit 91\n");
+    let run = |args: &[&str]| {
+        fixture
+            .executable()
+            .env("XDG_CONFIG_HOME", &config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for action in ["status", "enable", "disable"] {
+        let blocked = envelope(run(&["schedule", "warmup", action, "--json"]), 3);
+        let error = blocked.error.unwrap();
+        assert_eq!(error.code, "PREFLIGHT_BLOCKED");
+        assert!(error.message.contains("non-default XDG_CONFIG_HOME"));
+    }
+    assert!(!config.exists());
+    assert!(!fixture.bin.join("systemctl.called").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a dedicated disposable OS user with explicitly authorized fixture home"]
+fn schedule_warmup_status_enable_and_disable_disposable_principal() {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let designated = PathBuf::from(
+        std::env::var_os("LF_TEST_DISPOSABLE_SCHEDULER_HOME")
+            .expect("explicitly designate the disposable OS principal home"),
+    );
+    // The test must not inspect/change the real scheduler of a developer.
+    let pw = unsafe { libc::getpwuid(libc::geteuid()) };
+    assert!(!pw.is_null());
+    let os_home = Path::new(std::ffi::OsStr::from_bytes(
+        unsafe { CStr::from_ptr((*pw).pw_dir) }.to_bytes(),
+    ))
+    .canonicalize()
+    .unwrap();
+    assert_eq!(designated.canonicalize().unwrap(), os_home);
+    assert!(os_home.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    assert!(os_home
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("lf-scheduler-fixture-"));
+    let config = os_home.join(".config");
+    assert!(
+        !config.exists(),
+        "the disposable user must have no scheduler config"
+    );
+    let fixture = Fixture::new();
+    fixture.script("systemctl", "", r#"
+        [ "$1" = "--user" ] || exit 90
+        case "$2" in
+            show-environment|daemon-reload|enable|disable|is-enabled) exit 0 ;;
+            show)
+                unit="$HOME/.config/systemd/user/$7"
+                case "$7" in acct-warmup-codex.timer|acct-warmup-codex.service) ;; *) exit 91 ;; esac
+                if [ -f "$unit" ]; then printf 'LoadState=loaded\nFragmentPath=%s\nDropInPaths=\n' "$unit"
+                else printf 'LoadState=not-found\nFragmentPath=\nDropInPaths=\n'; fi
+                exit 0 ;;
+            *) exit 92 ;;
+        esac
+    "#);
     let run = |args: &[&str]| {
         fixture
             .executable()
@@ -1556,7 +2553,28 @@ fn schedule_warmup_status_enable_and_disable() {
 #[test]
 fn schedule_warmup_enable_rejects_conflicting_or_invalid_options() {
     let fixture = Fixture::new();
-    let cases: [&[&str]; 5] = [
+    let cases: [&[&str]; 8] = [
+        &[
+            "schedule",
+            "warmup",
+            "enable",
+            "--after-reset",
+            "--all",
+            "--interval-mins",
+            "5",
+            "--json",
+        ],
+        &[
+            "schedule",
+            "warmup",
+            "enable",
+            "--after-reset",
+            "--all",
+            "--jitter-mins",
+            "301",
+            "--json",
+        ],
+        &["schedule", "warmup", "enable", "--after-reset", "--json"],
         &[
             "schedule",
             "warmup",
@@ -1604,7 +2622,7 @@ fn schedule_warmup_enable_rejects_conflicting_or_invalid_options() {
 
 #[cfg(unix)]
 #[test]
-fn agy_business_quota_reports_the_gcp_fallback_note() {
+fn agy_business_quota_reports_project_billing_without_native_usage() {
     let fixture = Fixture::new();
     let source = fixture._root.path().join("business-token.json");
     fs::write(
@@ -1635,11 +2653,11 @@ fn agy_business_quota_reports_the_gcp_fallback_note() {
 
     let live = fixture.home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&live).unwrap();
-    fs::copy(&source, live.join("antigravity-oauth-token")).unwrap();
+    fs::copy(&source, live.join(AGY_TOKEN_FILE)).unwrap();
     fixture.script(
         "agy",
         "",
-        "if [ \"$1\" = '--version' ]; then echo 1.5.27; else echo 'no quota summary is available for this account'; fi\n",
+        "if [ \"$1\" = '--version' ]; then echo 1.5.27; else exit 99; fi\n",
     );
 
     let report = envelope(fixture.invoke(&["quota", "agy", "--json"]), 0);
@@ -1651,27 +2669,34 @@ fn agy_business_quota_reports_the_gcp_fallback_note() {
     assert_eq!(entry["auth_method"], "business");
     assert_eq!(entry["project_id"], "gcp-project-1");
     assert_eq!(entry["location"], "us-central1");
-    assert_eq!(entry["billing_note"], "GCP project billing (fallback)");
+    assert_eq!(entry["source"], "project_billing");
+    assert_eq!(
+        entry["billing_note"],
+        "GCP project billing. Consumer quota does not apply."
+    );
     assert!(entry["error"].is_null());
     assert!(entry["buckets"]["gemini_5h"].is_null());
 
     let output = fixture.invoke(&["quota", "agy"]);
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        text.contains("GCP project billing (fallback) (gcp-project-1)"),
-        "{text}"
-    );
+    assert!(text.contains("gcp-project-1"), "{text}");
 }
 
 #[test]
 fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
     let fixture = Fixture::new();
+    #[cfg(unix)]
+    fixture.script(
+        "agy",
+        "",
+        "if [ \"$1\" = --version ]; then echo 1.5.27; else exit 99; fi\n",
+    );
     fixture.import_agy_token("work");
     let script = fixture.script(
         "agy-child",
-        "@echo off\necho {\"job_id\":\"agy-job-1\"}\necho agy-child-stderr 1>&2\nexit /b 23\n",
-        "printf '%s\\n' '{\"job_id\":\"agy-job-1\"}'\nprintf 'agy-child-stderr\\n' >&2\nexit 23\n",
+        "@echo off\necho {\"job_id\":\"agy-job-1\"}\necho agy-child-stderr 1>&2\nexit /b 0\n",
+        "printf '%s\\n' '{\"job_id\":\"agy-job-1\"}'\nprintf 'agy-child-stderr\\n' >&2\nexit 0\n",
     );
     let output = fixture
         .executable()
@@ -1679,7 +2704,7 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
         .arg(&script)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(23), "{:?}", output);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
         r#"{"job_id":"agy-job-1"}"#
@@ -1733,7 +2758,7 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
             .arg(&script)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.status.code(), Some(0));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("could not save job binding") && stderr.contains("already bound"));
     }
@@ -1752,7 +2777,12 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
         bindings[0]["credential_id"]
     );
 
-    let token = r#"{"id_token_email":"work@example.test","token":{"refresh_token":"fixture-rotated-refresh"}}"#;
+    let token = json!({
+        "id_token_email":"work@example.test",
+        "id_token":format!("header.{}.signature", URL_SAFE_NO_PAD.encode(json!({"sub":"fixture-work"}).to_string())),
+        "auth_method":"consumer",
+        "token":{"refresh_token":fixture_grant(&home, "rotated")}
+    }).to_string();
     let rotate = fixture.script(
         "rotate",
         &format!("@echo off\n> \"%~1\" echo {token}\nexit /b 23\n"),
@@ -1769,7 +2799,7 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
             "--",
         ])
         .arg(&rotate)
-        .arg(home.join("antigravity-cli/antigravity-oauth-token"))
+        .arg(home.join(AGY_TOKEN_PATH))
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{:?}", output);
@@ -1780,7 +2810,7 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
     let id = bindings[0]["credential_id"].as_str().unwrap();
     assert_eq!(
         vault.slot(id).unwrap().token_payload.token.refresh_token,
-        "fixture-rotated-refresh"
+        fixture_grant(&home, "rotated")
     );
     envelope(
         fixture.invoke(&["accounts", "remove", "agy", "renamed", "--json"]),
@@ -1794,12 +2824,79 @@ fn run_agy_isolates_the_home_and_binds_jobs_by_provider() {
 }
 
 #[test]
+fn run_agy_unconfirmed_rotation_is_retained_without_replacing_or_reusing_the_old_slot() {
+    let fixture = Fixture::new();
+    #[cfg(unix)]
+    fixture.script(
+        "agy",
+        "",
+        "if [ \"$1\" = --version ]; then echo 1.5.27; else exit 99; fi\n",
+    );
+    fixture.import_agy_token("work");
+    let paths =
+        acct_core::paths::Paths::from_dirs(fixture.home.clone(), fixture.data.clone(), None, None);
+    let store = acct_core::agy::slots::AgyStore::new(&paths);
+    let first = store.load().unwrap().credentials[0].clone();
+    let marker = fixture
+        .data
+        .join("agy-homes")
+        .join(format!("slot-{}", {
+            ring::digest::digest(&ring::digest::SHA256, first.credential_id.as_bytes())
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        }))
+        .join(AGY_TOKEN_PATH);
+    let replacement = fixture_grant(&marker, "unconfirmed");
+    let token = json!({"id_token_email":"work@example.test","token":{"refresh_token":replacement}})
+        .to_string();
+    let child = fixture.script(
+        "rotate-unconfirmed",
+        &format!("@echo off\n> \"%~1\" echo {token}\nexit /b 23\n"),
+        &format!("printf '%s\\n' '{token}' > \"$1\"\nexit 23\n"),
+    );
+    let invoke = || {
+        fixture
+            .executable()
+            .args(["run", "agy", "work", "--no-job-bind", "--"])
+            .arg(&child)
+            .arg(&marker)
+            .output()
+            .unwrap()
+    };
+    let first_run = invoke();
+    assert_eq!(first_run.status.code(), Some(23));
+    assert!(String::from_utf8_lossy(&first_run.stderr).contains("pending credential is preserved"));
+    let after = store.load().unwrap();
+    assert_eq!(
+        after.slot(&first.credential_id).unwrap().token_payload,
+        first.token_payload
+    );
+    assert_eq!(
+        after.pending_refresh[&first.refresh_hash]
+            .token
+            .refresh_token,
+        replacement
+    );
+    let next = invoke();
+    assert_eq!(next.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&next.stderr).contains("pending unverified refresh"));
+}
+
+#[test]
 fn run_agy_migrates_only_legacy_homes_with_matching_credentials() {
     let fixture = Fixture::new();
+    #[cfg(unix)]
+    fixture.script(
+        "agy",
+        "",
+        "if [ \"$1\" = --version ]; then echo 1.5.27; else exit 99; fi\n",
+    );
     let (_, original) = fixture.import_agy_token("work");
     let (_, unrelated) = fixture.import_agy_token("other");
     let legacy = fixture.data.join("agy-homes/work");
-    let token_file = legacy.join("antigravity-cli/antigravity-oauth-token");
+    let token_file = legacy.join(AGY_TOKEN_PATH);
     fs::create_dir_all(token_file.parent().unwrap()).unwrap();
     fs::write(legacy.join("settings.json"), "{}").unwrap();
     let mut jobs = json!({
@@ -1868,7 +2965,7 @@ fn run_agy_migrates_only_legacy_homes_with_matching_credentials() {
         "{\"custom\":true}"
     );
     fs::remove_file(hashed.join("settings.json")).unwrap();
-    fs::remove_file(hashed.join("antigravity-cli/antigravity-oauth-token")).unwrap();
+    fs::remove_file(hashed.join(AGY_TOKEN_PATH)).unwrap();
     fs::remove_dir(hashed.join("antigravity-cli")).unwrap();
 
     let output = run();
@@ -1917,14 +3014,74 @@ fn warmup_returns_partial_failure_for_mixed_slots() {
     rollout(&fixture.slot("good", true));
     fixture.script(
         "codex",
-        "@echo off\nif \"%~1\"==\"exec\" exit /b 0\nexit /b 1\n",
-        "test \"$1\" = exec\n",
+        r#"@echo off
+if "%~1"=="exec" goto warm
+if "%~1"=="-c" if "%~3"=="app-server" if "%~4"=="--listen" if "%~5"=="stdio://" goto quota
+exit /b 1
+:warm
+if not "%~2"=="--json" exit /b 2
+echo called>"%~dp0warmup-called"
+echo {"type":"thread.started","thread_id":"fixture-thread"}
+echo {"type":"turn.started"}
+echo {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+exit /b 0
+:quota
+set /p initial=
+echo {"id":1,"result":{}}
+set /p notification=
+set /p quota=
+echo called>"%~dp0warmup-quota-called"
+echo {"id":2,"result":{"accountId":"account-good","rateLimits":{"primary":{"usedPercent":18,"windowDurationMins":300},"secondary":{"usedPercent":36,"windowDurationMins":10080}}}}
+exit /b 0
+"#,
+        r#"if [ "$1" = exec ] && [ "$2" = --json ]; then
+    : > "${0%/*}/warmup-called"
+    printf '%s\n' '{"type":"thread.started","thread_id":"fixture-thread"}' '{"type":"turn.started"}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+    exit 0
+fi
+if [ "$1" = -c ] && [ "$3" = app-server ] && [ "$4" = --listen ] && [ "$5" = stdio:// ]; then
+    IFS= read -r init || exit 90
+    case "$init" in *'"id":1'*) ;; *) exit 91 ;; esac
+    case "$init" in *'"method":"initialize"'*) ;; *) exit 92 ;; esac
+    printf '%s\n' '{"id":1,"result":{}}'
+    IFS= read -r notification || exit 93
+    case "$notification" in *'"method":"initialized"'*) ;; *) exit 94 ;; esac
+    IFS= read -r quota || exit 95
+    case "$quota" in *'"id":2'*) ;; *) exit 96 ;; esac
+    case "$quota" in *'"method":"account/rateLimits/read"'*) ;; *) exit 97 ;; esac
+    : > "${0%/*}/warmup-quota-called"
+    printf '%s\n' '{"id":2,"result":{"accountId":"account-good","rateLimits":{"primary":{"usedPercent":18,"windowDurationMins":300},"secondary":{"usedPercent":36,"windowDurationMins":10080}}}}'
+    # Normal app-server shutdown: the parent closes stdin after this reply.
+    if IFS= read -r extra; then exit 98; fi
+    exit 0
+fi
+exit 1
+"#,
     );
-    let output = fixture.invoke(&["warmup", "codex", "good", "missing", "--json"]);
+    // Legacy native tasks and old unmarked one-off calls are indistinguishable.
+    // They must not dispatch against aliases without explicit re-authorization.
+    let blocked = envelope(
+        fixture.invoke(&["warmup", "codex", "good", "missing", "--json"]),
+        3,
+    );
+    assert_eq!(blocked.error.as_ref().unwrap().code, "PREFLIGHT_BLOCKED");
+    assert!(blocked.error.unwrap().message.contains("--manual"));
+    assert!(!fixture.bin.join("warmup-called").exists());
+    let output = fixture.invoke(&["warmup", "codex", "good", "missing", "--manual", "--json"]);
     let report = envelope(output, 5);
+    assert!(fixture.bin.join("warmup-called").is_file());
+    assert!(fixture.bin.join("warmup-quota-called").is_file());
     let data = report.data.unwrap();
     assert_eq!(data["results"][0]["windows"]["5h"]["remaining_pct"], 82.0);
     assert_eq!(data["results"][1]["error"]["code"], "INVALID_ARGS");
+
+    rollout(&fixture.slot("zero-only", true));
+    fixture.script("codex", "@echo off\nexit /b 0\n", "exit 0\n");
+    let args = ["warmup", "codex", "zero-only", "--manual", "--json"];
+    let uncertain = envelope(fixture.invoke(&args), 3);
+    assert_eq!(uncertain.error.unwrap().code, "RECOVERY_REQUIRED");
+    let blocked = envelope(fixture.invoke(&args), 3);
+    assert_eq!(blocked.error.unwrap().code, "RECOVERY_REQUIRED");
 }
 
 #[test]
@@ -1938,7 +3095,7 @@ fn quota_all_retains_other_providers_and_doctor_flags_bad_annotations() {
     )
     .unwrap();
     fs::write(fixture.data.join("agy-transaction.json"), "pending").unwrap();
-    fixture.script("agy", "@echo off\necho 1.5.27\n", "echo 1.5.27\n");
+    fixture.script("agy", "@echo off\necho 1.6.0\n", "echo 1.5.27\n");
     let report = envelope(fixture.invoke(&["quota", "all", "--offline", "--json"]), 5);
     let data = report.data.unwrap();
     assert_eq!(report.error.unwrap().code, "PARTIAL_FAILURE");
@@ -1977,14 +3134,25 @@ fn quota_all_retains_other_providers_and_doctor_flags_bad_annotations() {
 }
 
 #[test]
-fn quota_all_retains_live_agy_when_codex_enumeration_and_gateway_selection_fail() {
+fn quota_all_retains_agy_project_when_codex_enumeration_and_gateway_selection_fail() {
     let fixture = Fixture::new();
     fs::write(fixture.home.join(".codex-accounts"), "invalid root").unwrap();
-    let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.5}]}]}}}"#;
+    let live = fixture.home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&live).unwrap();
+    fs::write(
+        live.join(AGY_TOKEN_FILE),
+        json!({
+            "auth_method": "business", "project_id": "fixture-project",
+            "id_token_email": "project@example.test",
+            "token": {"refresh_token": "fixture-refresh"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     fixture.script(
         "agy",
-        &format!("@echo off\nif \"%~1\"==\"--version\" (echo 1.5.27& exit /b 0)\necho {usage}\n"),
-        &format!("if [ \"$1\" = '--version' ]; then echo 1.5.27; else echo '{usage}'; fi\n"),
+        "@echo off\nif \"%~1\"==\"--version\" (echo 1.6.0& exit /b 0)\nexit /b 99\n",
+        "if [ \"$1\" = '--version' ]; then echo 1.5.27; else exit 99; fi\n",
     );
     let report = envelope(
         fixture.invoke(&[
@@ -1999,10 +3167,9 @@ fn quota_all_retains_live_agy_when_codex_enumeration_and_gateway_selection_fail(
     );
     let data = report.data.unwrap();
     assert!(data["codex_error"].is_object());
-    assert_eq!(
-        data["agy"][0]["buckets"]["gemini_5h"]["remaining_pct"],
-        50.0
-    );
+    assert_eq!(data["agy"][0]["source"], "project_billing");
+    assert_eq!(data["agy"][0]["project_id"], "fixture-project");
+    assert!(data["agy"][0]["error"].is_null());
     assert_eq!(data["magpie"]["error"]["code"], "INVALID_ARGS");
 }
 
@@ -2091,19 +3258,87 @@ fn automatic_save_adds_only_unmanaged_accounts_and_preserves_names() {
     assert_eq!(list["accounts"][0]["alias"], "named");
     let gemini = f.home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&gemini).unwrap();
-    let path = gemini.join("antigravity-oauth-token");
-    for (route, refresh, added) in [
-        ("consumer", "first", true),
-        ("consumer", "rotated", false),
-        ("gcp", "project", true),
-        ("gcp", "project", false),
+    let path = gemini.join(AGY_TOKEN_FILE);
+    for (route, project, region, license, refresh, verified, added) in [
+        (
+            "consumer",
+            None,
+            None,
+            None,
+            "unverified-first",
+            false,
+            false,
+        ),
+        ("consumer", None, None, None, "first", true, true),
+        ("consumer", None, None, None, "rotated", true, false),
+        (
+            "gcp",
+            Some("sample-project"),
+            Some("us"),
+            Some("payg"),
+            "project-us",
+            true,
+            true,
+        ),
+        (
+            "gcp",
+            Some("sample-project"),
+            Some("us"),
+            None,
+            "ambiguous",
+            true,
+            false,
+        ),
+        (
+            "gcp",
+            Some("sample-project"),
+            Some("eu"),
+            Some("payg"),
+            "project-eu",
+            true,
+            true,
+        ),
+        (
+            "gcp",
+            Some("sample-project"),
+            Some("eu"),
+            Some("enterprise"),
+            "project-enterprise",
+            true,
+            true,
+        ),
+        (
+            "gcp",
+            Some("sample-project"),
+            Some("eu"),
+            Some("enterprise"),
+            "project-enterprise",
+            true,
+            false,
+        ),
     ] {
         fs::write(&path, json!({
-            "id_token_email":"user@example.test","auth_method":route,"project_id":"sample-project",
+            "id_token_email":"user@example.test","auth_method":route,"project_id":project,"location":region,"license_type":license,
+            "id_token":verified.then(|| format!("header.{}.signature", URL_SAFE_NO_PAD.encode(json!({"sub":"fixture-same-user"}).to_string()))),
             "token":{"refresh_token":refresh}
         }).to_string()).unwrap();
         assert_eq!(save("agy")["saved"], added, "{route} {refresh}");
     }
+    let roster = envelope(
+        f.executable()
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .args(["accounts", "list", "agy", "--json"])
+            .output()
+            .unwrap(),
+        0,
+    )
+    .data
+    .unwrap();
+    let rows = roster["accounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows
+        .iter()
+        .any(|r| r["alias"] == "user@example.test" && r["auth_method"] == "consumer"));
 }
 
 #[cfg(unix)]
@@ -2112,7 +3347,8 @@ fn browser_login_checks_fresh_profile_without_leaking_or_waiting_for_the_browser
     let f = Fixture::new();
     let login = || f.invoke(&["accounts", "login", "agy", "new", "--json"]);
     f.script("agy", "", r#"
-        if [ "$3" = "--status" ]; then exit 0; fi
+        if [ "$1" = "--version" ]; then printf '1.5.27\n'; exit 0; fi
+        if [ "$2" = "login" ] && [ "$3" = "--status" ]; then exit 0; fi
         printf 'https://example.test/oauth?state=private-incomplete\n' >&2
         printf 'Sign-in complete. You can close this tab and return to your terminal.\n'
         (/bin/sleep 3) &
@@ -2125,10 +3361,18 @@ fn browser_login_checks_fresh_profile_without_leaking_or_waiting_for_the_browser
     assert!(output.stderr.is_empty());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-login-token"));
     assert_eq!(envelope(output, 0).data.unwrap()["alias"], "new");
-    f.script("agy", "", "echo 'Sign-in complete'; exit 1");
+    f.script(
+        "agy",
+        "",
+        "if [ \"$1\" = --version ]; then echo 1.5.27; exit 0; fi\necho 'Sign-in complete'; exit 1",
+    );
     let failed = envelope(login(), 1).error.unwrap();
     assert_eq!(failed.code, "LOGIN_PROVIDER_EXIT");
-    f.script("agy", "", "echo 'Sign-in complete'; exit 0");
+    f.script(
+        "agy",
+        "",
+        "if [ \"$1\" = --version ]; then echo 1.5.27; exit 0; fi\necho 'Sign-in complete'; exit 0",
+    );
     let missing = envelope(login(), 4).error.unwrap();
     assert_eq!(missing.code, "LOGIN_NO_CREDENTIAL");
     assert!(!f.home.join(".gemini").exists());
@@ -2138,28 +3382,41 @@ fn browser_login_checks_fresh_profile_without_leaking_or_waiting_for_the_browser
 #[test]
 fn retry_timer_stops_the_native_child_only_when_enabled_or_explicit() {
     let f = Fixture::new();
-    f.import_agy_token("worker");
+    for alias in [
+        "worker-default",
+        "worker-explicit",
+        "worker-enabled",
+        "worker-override",
+    ] {
+        f.import_agy_token(alias);
+    }
     let agy = f.script("agy", "", r#"
+        if [ "$1" = "--version" ]; then printf '1.5.27\n'; exit 0; fi
         printf '%s\n' 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}' >&2
         /bin/sleep 1.35
         printf 'native retry completed\n'
     "#);
-    let launch = |extra: &[&str]| {
+    let launch = |alias: &str, extra: &[&str]| {
         f.executable()
-            .args(["run", "agy", "worker", "--no-job-bind"])
+            .args(["run", "agy", alias, "--no-job-bind"])
             .args(extra)
             .arg("--")
             .arg(&agy)
             .output()
             .unwrap()
     };
-    let output = launch(&[]);
+    let output = launch("worker-default", &[]);
     assert!(output.status.success(), "{:?}", output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("retry completed"));
     assert_eq!(
-        launch(&["--retry-timeout-secs", "1"]).status.code(),
+        launch("worker-explicit", &["--retry-timeout-secs", "1"])
+            .status
+            .code(),
         Some(124)
     );
+    let blocked = launch("worker-explicit", &[]);
+    assert_eq!(blocked.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("RECOVERY_REQUIRED"));
     envelope(
         f.invoke(&[
             "--json",
@@ -2172,8 +3429,10 @@ fn retry_timer_stops_the_native_child_only_when_enabled_or_explicit() {
         ]),
         0,
     );
-    assert_eq!(launch(&[]).status.code(), Some(124));
-    assert!(launch(&["--timeout-secs", "3"]).status.success());
+    assert_eq!(launch("worker-enabled", &[]).status.code(), Some(124));
+    assert!(launch("worker-override", &["--timeout-secs", "3"])
+        .status
+        .success());
 }
 
 #[test]
@@ -2204,7 +3463,7 @@ fn encrypted_backup_portable_restore_checks_integrity_and_never_overwrites() {
         let result = child.wait_with_output().unwrap();
         for bytes in [&result.stdout, &result.stderr] {
             let text = String::from_utf8_lossy(bytes);
-            for forbidden in [passphrase, "fixture-refresh-token", "@example.test"] {
+            for forbidden in [passphrase, "fixture-refresh-", "@example.test"] {
                 assert!(!text.contains(forbidden));
             }
         }
@@ -2281,4 +3540,286 @@ fn encrypted_backup_portable_restore_checks_integrity_and_never_overwrites() {
         .data
         .unwrap();
     assert_eq!(files["files"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn agy_billing_malformed_cli_requests_never_launch_a_native_login() {
+    let fixture = Fixture::new();
+    for name in ["agy", "codex"] {
+        fixture.script(
+            name,
+            "@echo off\necho unexpected > unexpected-native-login\nexit /b 99\n",
+            "printf unexpected > unexpected-native-login\nexit 99\n",
+        );
+    }
+    let id = "12345678-1234-4321-abcd-1234567890ab";
+    for args in [
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-project",
+            "project",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-expected-identity",
+            id,
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "gcp",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "gcp",
+            "--agy-project",
+            "project",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "codex",
+            "fixture",
+            "--agy-billing",
+            "subscription",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "subscription",
+            "--scope",
+            "headless",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "subscription",
+            "--agy-project",
+            "project",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "subscription",
+            "--expected-owner",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "fixture",
+            "--agy-billing",
+            "subscription",
+            "--agy-expected-identity",
+            "untrusted",
+        ],
+    ] {
+        let mut checked = args.clone();
+        checked.push("--json");
+        let response = envelope(fixture.invoke(&checked), 2);
+        assert_eq!(response.error.unwrap().code, "INVALID_ARGS", "{checked:?}");
+        assert!(!fixture
+            ._root
+            .path()
+            .join("unexpected-native-login")
+            .exists());
+    }
+    let help = fixture.invoke(&["accounts", "login", "--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    for flag in [
+        "--agy-billing",
+        "--agy-project",
+        "--agy-location",
+        "--agy-expected-identity",
+        "--expect-new",
+        "--expected-owner",
+    ] {
+        assert!(text.contains(flag), "{text:?}");
+    }
+    assert!(!fixture
+        ._root
+        .path()
+        .join("unexpected-native-login")
+        .exists());
+    // Parse a human non-JSON malformed GCP route as well. No provider-specific
+    // option is inferred and no real or synthetic native binary is launched.
+    let output = fixture.invoke(&[
+        "accounts",
+        "login",
+        "agy",
+        "fixture",
+        "--agy-billing",
+        "gcp",
+        "--agy-project",
+        "contains space",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!fixture
+        ._root
+        .path()
+        .join("unexpected-native-login")
+        .exists());
+}
+
+#[test]
+fn agy_region_attempt_receipt_and_local_project_note_are_exact_cli_contracts() {
+    let fixture = Fixture::new();
+    fixture.script(
+        "agy",
+        "@echo off\necho unexpected > unexpected-native-login\nexit /b 99\n",
+        "printf unexpected > unexpected-native-login\nexit 99\n",
+    );
+    let id = "12345678-1234-4321-abcd-1234567890ab";
+    let attempt = "22222222-2222-4222-abcd-222222222222";
+    let missing = envelope(
+        fixture.invoke(&["accounts", "login-receipt", "agy", attempt, "--json"]),
+        0,
+    )
+    .data
+    .unwrap();
+    assert_eq!(missing["attempt"], attempt);
+    assert!(missing["receipt"].is_null());
+    assert!(!fixture.data.exists());
+    let human = fixture.invoke(&["accounts", "login-receipt", "agy", attempt]);
+    assert!(human.status.success());
+    let visible = String::from_utf8(human.stdout).unwrap();
+    assert!(visible.contains("No recent completed AGY login receipt"));
+    assert!(!visible.contains(attempt));
+    for args in [
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "new",
+            "--agy-billing",
+            "subscription",
+            "--agy-region-from",
+            id,
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "new",
+            "--agy-billing",
+            "gcp",
+            "--agy-project",
+            "fixture-project",
+            "--agy-location",
+            "eu",
+            "--agy-region-from",
+            id,
+            "--agy-expected-identity",
+            id,
+        ],
+        vec![
+            "accounts",
+            "login",
+            "agy",
+            "new",
+            "--agy-billing",
+            "subscription",
+            "--agy-attempt",
+            "bad",
+        ],
+        vec!["accounts", "login-receipt", "codex", attempt],
+    ] {
+        let mut args = args;
+        args.push("--json");
+        assert_eq!(
+            envelope(fixture.invoke(&args), 2).error.unwrap().code,
+            "INVALID_ARGS"
+        );
+    }
+    let source = fixture._root.path().join("project-fixture.json");
+    fs::write(&source,json!({"auth_method":"gcp","project_id":"fixture-project","region":"eu","id_token_email":"fixture@example.test","token":{"refresh_token":"synthetic-fixture-refresh"}}).to_string()).unwrap();
+    let imported = fixture
+        .executable()
+        .args(["accounts", "import", "agy"])
+        .arg(&source)
+        .args(["--alias", "cloud-eu", "--json"])
+        .output()
+        .unwrap();
+    assert!(envelope(imported, 0).ok);
+    let note = envelope(
+        fixture.invoke(&[
+            "accounts",
+            "agy-project-note",
+            "fixture-project",
+            "--name",
+            "示例项目",
+            "--json",
+        ]),
+        0,
+    )
+    .data
+    .unwrap();
+    assert_eq!(note["project_id"], "fixture-project");
+    assert_eq!(note["project_name"], "示例项目");
+    let list = envelope(fixture.invoke(&["accounts", "list", "agy", "--json"]), 0)
+        .data
+        .unwrap();
+    let row = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["alias"] == "cloud-eu")
+        .unwrap();
+    assert_eq!(row["location"], "eu");
+    assert_eq!(row["project_name"], "示例项目");
+    let human = fixture.invoke(&["accounts", "list", "agy"]);
+    assert!(human.status.success());
+    let visible = String::from_utf8(human.stdout).unwrap();
+    for item in [
+        "Project ID",
+        "Project name (local note)",
+        "Region",
+        "fixture-project",
+        "示例项目",
+        "eu",
+    ] {
+        assert!(visible.contains(item), "Missing {item}");
+    }
+    let cleared = envelope(
+        fixture.invoke(&[
+            "accounts",
+            "agy-project-note",
+            "fixture-project",
+            "--clear",
+            "--json",
+        ]),
+        0,
+    )
+    .data
+    .unwrap();
+    assert!(cleared["project_name"].is_null());
+    assert!(!fixture
+        ._root
+        .path()
+        .join("unexpected-native-login")
+        .exists());
 }

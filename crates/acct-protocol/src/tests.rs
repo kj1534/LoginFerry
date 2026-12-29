@@ -17,7 +17,80 @@ fn host() -> HostInfo {
         hostname: "HOST".into(),
         os: "windows".into(),
         arch: "x86_64".into(),
+        evidence: None,
     }
+}
+
+#[test]
+fn host_evidence_is_additive_and_legacy_wire_stays_identical() {
+    let old = json!({"hostname": "HOST", "os": "windows", "arch": "x86_64"});
+    assert_eq!(assert_round_trip::<HostInfo>(old), host());
+    let partial = json!({"hostname": "HOST", "os": "windows", "arch": "x86_64",
+        "evidence": {"acct_version": "0.4.0", "instance_context": "a".repeat(64)}});
+    let partial = assert_round_trip::<HostInfo>(partial);
+    assert_eq!(partial.evidence.as_ref().unwrap().principal_context, None);
+    assert_eq!(partial.relation(&partial), HostRelation::Weak);
+    assert_eq!(host().relation(&partial), HostRelation::Changed);
+    assert_eq!(partial.relation(&host()), HostRelation::Changed);
+}
+
+#[test]
+fn host_relation_distinguishes_same_labels_but_different_execution_context() {
+    let mut strong = host();
+    strong.evidence = Some(HostEvidence {
+        acct_version: "0.4.0".into(),
+        instance_context: Some("a".repeat(64)),
+        principal_context: Some("b".repeat(64)),
+    });
+    assert_eq!(strong.relation(&strong.clone()), HostRelation::Confirmed);
+    assert_eq!(host().relation(&host()), HostRelation::Weak);
+    for changed in [
+        {
+            let mut h = strong.clone();
+            h.hostname = "OTHER".into();
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.os = "linux".into();
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.arch = "aarch64".into();
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.evidence.as_mut().unwrap().acct_version = "0.4.1".into();
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.evidence.as_mut().unwrap().instance_context = Some("c".repeat(64));
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.evidence.as_mut().unwrap().principal_context = Some("d".repeat(64));
+            h
+        },
+        {
+            let mut h = strong.clone();
+            h.evidence.as_mut().unwrap().principal_context = None;
+            h
+        },
+        host(),
+    ] {
+        assert_eq!(strong.relation(&changed), HostRelation::Changed);
+        assert_eq!(changed.relation(&strong), HostRelation::Changed);
+    }
+    // Empty or malformed context markers must not borrow strong semantics.
+    let mut malformed = strong.clone();
+    malformed.evidence.as_mut().unwrap().instance_context = Some(String::new());
+    assert_eq!(malformed.relation(&malformed), HostRelation::Weak);
+    let full = serde_json::to_value(&strong).unwrap();
+    assert_eq!(assert_round_trip::<HostInfo>(full), strong);
 }
 
 #[test]
@@ -338,6 +411,17 @@ fn wave3_types_round_trip_with_backward_compat() {
         "all": true,
         "accounts": []
     }));
+    let reset = assert_round_trip::<ScheduleWarmupData>(json!({
+        "after_reset": true,
+        "jitter_mins": 70,
+        "enabled": true,
+        "backend": "schtasks",
+        "task_name": "AccountSwitcher-Warmup-Codex",
+        "interval_mins": 5,
+        "all": false,
+        "accounts": ["isolated"]
+    }));
+    assert!(reset.after_reset);
     assert_round_trip::<WakeupPlanData>(json!({
         "jobs": [{
             "job_id": "codex-1",
@@ -387,6 +471,23 @@ fn accounts_support_untagged_lists_and_every_action() {
         }));
         assert!(matches!(result, AccountsData::Action(_)));
     }
+}
+
+#[test]
+fn imported_aliases_are_optional_and_preserve_exact_names() {
+    let data = assert_round_trip::<AccountsData>(json!({
+        "action": "import",
+        "provider": "agy",
+        "alias": "one, two, three",
+        "scope": null,
+        "previous_alias": null,
+        "verified": null,
+        "imported_aliases": ["one, two", "three"]
+    }));
+    let AccountsData::Action(action) = data else {
+        panic!("expected import receipt");
+    };
+    assert_eq!(action.imported_aliases.unwrap(), ["one, two", "three"]);
 }
 
 #[test]

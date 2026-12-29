@@ -55,9 +55,19 @@ fn plans_only_confirmed_desktop_interruptions_from_one_matched_owner() {
             "unsupported_session",
         ),
         (0, "cwd", json!("../project"), "workdir_unavailable"),
+        (
+            0,
+            "cwd",
+            json!("//remote/share/project"),
+            "workdir_unavailable",
+        ),
         (1, "turn_id", json!("different-start"), "turn_unconfirmed"),
         (3, "reason", json!("replaced"), "turn_unconfirmed"),
         (3, "reason", json!("budget_limited"), "turn_unconfirmed"),
+        (3, "reason", json!("review_ended"), "turn_unconfirmed"),
+        (3, "reason", json!("user_stopped"), "turn_unconfirmed"),
+        (3, "root_turn_id", json!("other-root"), "turn_unconfirmed"),
+        (1, "root_turn_id", json!("other-root"), "turn_unconfirmed"),
         (3, "turn_id", Value::Null, "turn_unconfirmed"),
         (3, "type", json!("user_message"), "turn_unconfirmed"),
     ] {
@@ -122,14 +132,125 @@ fn ignores_only_accounting_and_settings_after_a_definite_terminal_record() {
     }
 }
 
-#[cfg(unix)]
+#[test]
+fn follow_up_receipt_requires_ordered_input_binding_and_consistent_complete_tail() {
+    use crate::codex::resume::{confirmed_follow_up, FOLLOW_UP};
+    let event = |payload| json!({"type":"event_msg","payload":payload});
+    let start = event(json!({"type":"task_started","turn_id":"turn-2"}));
+    let implicit = event(json!({"type":"user_message","message":FOLLOW_UP}));
+    let explicit = event(json!({"type":"user_message","message":FOLLOW_UP,"turn_id":"turn-2"}));
+    let different_id = event(json!({"type":"user_message","message":FOLLOW_UP,"turn_id":"turn-3"}));
+    let different_input =
+        event(json!({"type":"user_message","message":"different synthetic input"}));
+    let other_start = event(json!({"type":"task_started","turn_id":"turn-3"}));
+    let complete = event(json!({"type":"task_complete","turn_id":"turn-2"}));
+    let other_complete = event(json!({"type":"task_complete","turn_id":"turn-3"}));
+    let aborted = event(json!({"type":"turn_aborted","turn_id":"turn-2","reason":"interrupted"}));
+    let check = |records: &[&Value]| {
+        let raw = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        confirmed_follow_up(raw.as_bytes(), "turn-1")
+    };
+
+    assert!(check(&[&start, &implicit]));
+    assert!(check(&[&explicit, &start])); // an explicit ID can be matched forward
+    assert!(!check(&[&implicit, &start]));
+    assert!(!check(&[&different_id, &start]));
+    assert!(!check(&[&start, &different_id]));
+    assert!(!check(&[&start, &implicit, &different_input]));
+    assert!(!check(&[&start, &implicit, &other_start]));
+    assert!(!check(&[&start, &implicit, &other_complete]));
+    assert!(!check(&[&start, &implicit, &aborted]));
+    assert!(!check(&[&start, &implicit, &complete, &implicit]));
+    let accounting = event(json!({"type":"token_count"}));
+    assert!(check(&[&start, &implicit, &complete, &accounting]));
+    // An incomplete trailing JSON record has no evidentiary value yet.
+    let partial = format!("{start}\n{implicit}\n{{\"type\":");
+    assert!(confirmed_follow_up(partial.as_bytes(), "turn-1"));
+}
+
+#[derive(Clone, Copy)]
+enum FakeOutcome {
+    Started,
+    Refused,
+    StartOnly,
+    DifferentInput,
+    FailedAfterStart,
+}
+
+fn fake_exec(fixture: &Fixture, mode: FakeOutcome) -> PathBuf {
+    let start = !matches!(mode, FakeOutcome::Refused);
+    let input = !matches!(mode, FakeOutcome::Refused | FakeOutcome::StartOnly);
+    let failed = matches!(mode, FakeOutcome::Refused | FakeOutcome::FailedAfterStart);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exec = fixture.tmp.path().join("synthetic-follow-up");
+        let mut script = String::from("#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" >> called\n");
+        if start {
+            script.push_str(r#"printf '%s\n' '{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}' >> "$CODEX_HOME"/sessions/2026/01/01/rollout-2026-01-01T01-01-01-01234567-89ab-cdef-abcd-1234567890ab.jsonl
+"#);
+        }
+        if input {
+            let text = if matches!(mode, FakeOutcome::DifferentInput) {
+                "different synthetic input"
+            } else {
+                "$7"
+            };
+            script.push_str(&format!(
+                "printf '{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"%s\"}}}}\\n' \"{text}\" >> \"$CODEX_HOME\"/sessions/2026/01/01/rollout-2026-01-01T01-01-01-{ID}.jsonl\n"
+            ));
+        }
+        script.push_str(if failed { "exit 42\n" } else { "exit 0\n" });
+        fs::write(&exec, script).unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o700)).unwrap();
+        exec
+    }
+    #[cfg(windows)]
+    {
+        let exec = fixture.tmp.path().join("synthetic-follow-up.cmd");
+        let mut script = String::from("@echo off\r\necho %*>>called\r\n");
+        if start {
+            script.push_str(&format!(
+                ">>\"%CODEX_HOME%\\sessions\\2026\\01\\01\\rollout-2026-01-01T01-01-01-{ID}.jsonl\" echo {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"turn-2\"}}}}\r\n"
+            ));
+        }
+        if input {
+            let text = if matches!(mode, FakeOutcome::DifferentInput) {
+                "different synthetic input"
+            } else {
+                "%~7"
+            };
+            script.push_str(&format!(
+                ">>\"%CODEX_HOME%\\sessions\\2026\\01\\01\\rollout-2026-01-01T01-01-01-{ID}.jsonl\" echo {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"{text}\"}}}}\r\n"
+            ));
+        }
+        script.push_str(if failed {
+            "exit /b 42\r\n"
+        } else {
+            "exit /b 0\r\n"
+        });
+        fs::write(&exec, script).unwrap();
+        exec
+    }
+}
+
 #[test]
 fn launch_requires_matching_switch_unchanged_thread_and_never_retries_unknown_outcome() {
     use crate::codex::resume::execute_with;
-    use std::os::unix::fs::PermissionsExt;
-    // A switch away from the creator can be refused by native CLI policy.
-    // Switching back is also valid even though the current login differs.
-    for (creator, confirmed) in [("alpha", true), ("alpha", false), ("beta", true)] {
+    use FakeOutcome::*;
+    // The creator may match either complete login. Native refusal is not
+    // overridden, even when account_scoped is recorded in the source.
+    for (creator, mode, confirmed) in [
+        ("alpha", Started, true),
+        ("alpha", Refused, false),
+        ("beta", Started, true),
+        ("alpha", StartOnly, false),
+        ("alpha", DifferentInput, false),
+        ("alpha", FailedAfterStart, false),
+    ] {
         let fixture = Fixture::new(StateBackend::Json);
         let path = rollout(&fixture, |rows| {
             let meta = &mut rows[0]["payload"];
@@ -139,17 +260,9 @@ fn launch_requires_matching_switch_unchanged_thread_and_never_retries_unknown_ou
         });
         let original = fs::read(&path).unwrap();
         let service = &fixture.service;
-        let exec = fixture.tmp.path().join("synthetic-follow-up");
+        let exec = fake_exec(&fixture, mode);
+        assert!(exec.is_absolute());
         let marker = fixture.tmp.path().join("called");
-        let mut script = String::from("#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" >> called\n");
-        if confirmed {
-            script.push_str(r#"printf '%s\n' '{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}' >> "$CODEX_HOME"/sessions/2026/01/01/rollout-2026-01-01T01-01-01-01234567-89ab-cdef-abcd-1234567890ab.jsonl
-"#);
-        } else {
-            script.push_str("exit 42\n");
-        }
-        fs::write(&exec, script).unwrap();
-        fs::set_permissions(&exec, fs::Permissions::from_mode(0o700)).unwrap();
         let candidate = plan_for(service, "Beta").unwrap().candidates.remove(0);
         let submit = |target: &str, confirmation: &str| {
             execute_with(service, target, ID, "turn-1", confirmation, Some(&exec))
@@ -164,16 +277,90 @@ fn launch_requires_matching_switch_unchanged_thread_and_never_retries_unknown_ou
         )
         .unwrap();
         assert!(submit("Beta", &candidate.confirmation).is_err());
+
+        fs::write(&path, &original).unwrap();
+        // The guard runs immediately before the second check. Change content
+        // without changing file length at that boundary.
+        let race_path = path.clone();
+        let mut changed = original.clone();
+        let offset = changed
+            .windows(b"private original prompt".len())
+            .position(|w| w == b"private original prompt")
+            .unwrap();
+        changed[offset] = b'P';
+        let guarded = fixture.restart(StateBackend::Json, move || {
+            fs::write(&race_path, &changed)?;
+            Ok(())
+        });
+        assert!(execute_with(
+            &guarded,
+            "Beta",
+            ID,
+            "turn-1",
+            &candidate.confirmation,
+            Some(&exec)
+        )
+        .is_err());
         assert!(!marker.exists());
         fs::write(&path, &original).unwrap();
         let result = submit("Beta", &candidate.confirmation).unwrap();
         assert_eq!(result.confirmed, confirmed);
         let args = fs::read_to_string(&marker).unwrap();
+        #[cfg(unix)]
         assert!(args.contains(&format!("exec\n--json\nresume\n{ID}\n")));
+        #[cfg(windows)]
+        assert!(args.contains(&format!("exec --json resume {ID}")));
         assert!(!args.contains("private original prompt"));
         assert!(!args.contains("cli_resume_account_check"));
         assert!(fs::read(&path).unwrap().starts_with(&original));
         assert!(submit("Beta", &candidate.confirmation).is_err());
         assert_eq!(args, fs::read_to_string(&marker).unwrap());
     }
+}
+
+#[test]
+fn duplicate_rollout_id_is_ambiguous_even_when_one_file_is_old() {
+    use crate::codex::resume::execute_with;
+    let fixture = Fixture::new(StateBackend::Json);
+    let path = rollout(&fixture, |_| {});
+    let dir = fixture.service.home.join("sessions/2025/12/31");
+    fs::create_dir_all(&dir).unwrap();
+    let duplicate = dir.join(path.file_name().unwrap());
+    let duplicate_old = || {
+        fs::copy(&path, &duplicate).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&duplicate)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(48 * 3600)),
+            )
+            .unwrap();
+    };
+    duplicate_old();
+    let plan = plan_for(&fixture.service, "Beta").unwrap();
+    assert!(plan.candidates.is_empty());
+    assert!(plan
+        .skipped
+        .iter()
+        .any(|s| s.thread_id == ID && s.reason == "ambiguous_rollout"));
+    fs::remove_file(&duplicate).unwrap();
+    let candidate = plan_for(&fixture.service, "Beta")
+        .unwrap()
+        .candidates
+        .remove(0);
+    fixture.switch("Beta");
+    duplicate_old();
+    let exec = fake_exec(&fixture, FakeOutcome::Started);
+    assert!(execute_with(
+        &fixture.service,
+        "Beta",
+        ID,
+        "turn-1",
+        &candidate.confirmation,
+        Some(&exec)
+    )
+    .is_err());
+    assert!(!fixture.tmp.path().join("called").exists());
 }

@@ -27,6 +27,8 @@ pub enum CodexQuotaSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodexQuotaEntry {
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_identity: Option<String>,
     pub scope: AccountScope,
     pub codex_home: String,
     pub email: Option<String>,
@@ -44,13 +46,61 @@ pub struct CodexQuotaEntry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResetCredits {
     pub available_count: u64,
+    /// None = count only; an array is the provider's detail rows, not the available total.
     pub credits: Option<Vec<ResetCredit>>,
+    /// Optional lifetime count from the details receipt, not the available balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_earned_count: Option<u64>,
+    /// Present when the count and detail rows came from a separate HTTP detail receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_snapshot_at: Option<String>,
+    /// A separate read failed; the original usage receipt remains authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_error: Option<ErrorInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResetCredit {
+    /// Provider display title; empty means no title was supplied.
     pub name: String,
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_type: Option<ResetCreditType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ResetCreditStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Distinguish explicit no-expiry from absence, invalid formats and old peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_status: Option<ResetCreditExpiryStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetCreditType {
+    CodexRateLimits,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetCreditStatus {
+    Available,
+    Redeeming,
+    Redeemed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetCreditExpiryStatus {
+    Never,
+    NotProvided,
+    Invalid,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +128,8 @@ pub enum AgyQuotaSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgyQuotaEntry {
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_identity: Option<String>,
     pub active: bool,
     pub source: AgyQuotaSource,
     pub agy_version: Option<String>,

@@ -24,6 +24,8 @@ pub mod error_codes {
     pub const LOGIN_NO_CREDENTIAL: &str = "LOGIN_NO_CREDENTIAL";
     pub const LOGIN_SAVE_FAILED: &str = "LOGIN_SAVE_FAILED";
     pub const LOGIN_PROVIDER_EXIT: &str = "LOGIN_PROVIDER_EXIT";
+    pub const LOGIN_PROVIDER_START_FAILED: &str = "LOGIN_PROVIDER_START_FAILED";
+    pub const AGY_CREDENTIAL_SESSION_UNAVAILABLE: &str = "AGY_CREDENTIAL_SESSION_UNAVAILABLE";
     pub const IO_ERROR: &str = "IO_ERROR";
     pub const COMMAND_FAILED: &str = "COMMAND_FAILED";
     pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
@@ -40,6 +42,59 @@ pub struct HostInfo {
     pub hostname: String,
     pub os: String,
     pub arch: String,
+    /// Optional execution-context continuity evidence. It is not a network
+    /// authentication mechanism or a persistent device identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<HostEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEvidence {
+    pub acct_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRelation {
+    Confirmed,
+    Weak,
+    Changed,
+}
+
+impl HostInfo {
+    /// Compare reports for continuity within an already trusted transport. A
+    /// report with only legacy labels, or matching incomplete evidence, is
+    /// weak even when those values agree. Any evidence transition invalidates
+    /// an earlier scope; it cannot silently promote an old observation.
+    pub fn relation(&self, other: &Self) -> HostRelation {
+        if self.hostname != other.hostname
+            || self.os != other.os
+            || self.arch != other.arch
+            || self.evidence != other.evidence
+        {
+            return HostRelation::Changed;
+        }
+        let context = |value: Option<&str>| {
+            value.is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+        if self.evidence.as_ref().is_some_and(|evidence| {
+            !evidence.acct_version.trim().is_empty()
+                && context(evidence.instance_context.as_deref())
+                && context(evidence.principal_context.as_deref())
+        }) {
+            HostRelation::Confirmed
+        } else {
+            HostRelation::Weak
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

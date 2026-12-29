@@ -57,7 +57,7 @@ impl Tree {
     }
 }
 
-pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
+pub(super) fn spawn(command: &mut Command, _allow_handoff: bool) -> io::Result<(Child, Tree)> {
     let child = command.spawn()?;
     let tree = Tree(child.id() as i32);
     Ok((child, tree))

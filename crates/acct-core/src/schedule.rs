@@ -13,21 +13,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-use acct_protocol::{ScheduleBackend, ScheduleWarmupData};
+use acct_protocol::{
+    valid_warmup_target_expectations, ScheduleBackend, ScheduleWarmupData, WarmupTargetExpectation,
+};
+mod fleet;
+pub use fleet::{configure_warmup_fleet, run_warmup, WarmupInvocation};
+mod reset;
+pub use reset::{observe_reset_quota, run_reset_warmup};
 
 use crate::{
-    codex::headless::{validate_alias, Headless},
-    paths::{PathOverrides, Paths},
+    codex::{
+        headless::{same_alias, validate_alias, Headless},
+        identity::parse_auth,
+    },
+    paths::Paths,
     vault::{resolved_root, OperationLock},
     CoreError,
 };
 
 const TASK_NAME: &str = "AccountSwitcher-Warmup-Codex";
+const WINDOWS_LAUNCHER: &str = "acct-scheduled.exe";
 const SYSTEMD_SERVICE: &str = "acct-warmup-codex.service";
 const SYSTEMD_TIMER: &str = "acct-warmup-codex.timer";
 const CRON_BEGIN: &str = "# BEGIN AccountSwitcher-Warmup-Codex";
 const CRON_END: &str = "# END AccountSwitcher-Warmup-Codex";
 const DEFAULT_INTERVAL_MINS: u32 = 240;
+const RESET_TICK_MINS: u32 = 5;
+const MAX_RESET_DELAY_MINS: u32 = 300;
 const MAX_INTERVAL_MINS: u32 = 7 * 24 * 60;
 const WINDOWS_MAX_INTERVAL_MINS: u32 = 24 * 60;
 const LINGER_WARNING: &str =
@@ -39,11 +51,15 @@ const MAX_CAPTURED_OUTPUT: u64 = 4 * 1024 * 1024;
 /// A validated warmup schedule request, as accepted by `acct schedule`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WarmupScheduleRequest {
+    pub after_reset: bool,
     pub jitter_mins: u32,
     pub interval_mins: Option<u32>,
     pub cron: Option<String>,
     pub accounts: Vec<String>,
     pub all: bool,
+    /// UI confirmation binds the exact reviewed roster. Absent only for a
+    /// deliberate direct CLI enable using the target's current local roster.
+    pub expected_targets: Option<Vec<WarmupTargetExpectation>>,
 }
 
 /// Which OS scheduler backend is in use.
@@ -68,6 +84,11 @@ pub struct RunOutput {
 pub trait ScheduleRuntime {
     fn platform(&self) -> SchedulePlatform;
     fn exe_path(&self) -> Result<PathBuf, CoreError>;
+    fn windows_scheduled_exe(&self, exe: &Path) -> Result<PathBuf, CoreError> {
+        let launcher = windows_scheduled_exe(exe)?;
+        verify_scheduled_version(&launcher, "acct-scheduled")?;
+        Ok(launcher)
+    }
     fn home_dir(&self) -> Result<PathBuf, CoreError>;
     fn config_home(&self) -> Option<PathBuf>;
     fn run(
@@ -80,11 +101,23 @@ pub trait ScheduleRuntime {
     fn write_file(&self, path: &Path, contents: &str) -> Result<(), CoreError>;
     fn remove_file(&self, path: &Path) -> Result<(), CoreError>;
     fn linger_enabled(&self) -> Option<bool>;
-    /// Directory holding the per-user scheduler lock. It is deliberately not
-    /// derived from `--data-dir`: every invocation of one user serializes on
-    /// the same lock so two different data directories cannot interleave their
-    /// backend cleanup.
-    fn lock_dir(&self) -> PathBuf;
+    /// Directory holding the OS principal's scheduler lock and fleet state.
+    /// Independent of account data, config annotations and shell HOME/LOCALAPPDATA.
+    fn lock_dir(&self) -> Result<PathBuf, CoreError>;
+    /// The former environment-derived location is evidence only, never a
+    /// fallback authority or a migration source.
+    fn legacy_lock_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    fn verify_native_scope(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn fleet_machine_id(&self) -> Result<String, CoreError> {
+        fleet::local_machine_id()
+    }
+    fn native_boot_generation(&self) -> Result<[u8; 32], CoreError> {
+        crate::app::intent_context::boot_generation()
+    }
 }
 
 pub fn warmup_status(paths: &Paths) -> Result<ScheduleWarmupData, CoreError> {
@@ -102,16 +135,233 @@ pub fn warmup_disable(paths: &Paths) -> Result<ScheduleWarmupData, CoreError> {
     warmup_disable_with(paths, &RealRuntime)
 }
 
-pub fn warmup_status_with(
-    _paths: &Paths,
+/// Local, explicitly reviewed acknowledgement only. This does not mutate the
+/// native scheduler, restore a plan or dispatch a warmup.
+pub fn warmup_recovery_ack(
+    paths: &Paths,
+    expect_instance: &str,
+    transition_id: &str,
+) -> Result<ScheduleWarmupData, CoreError> {
+    warmup_recovery_ack_with(paths, expect_instance, transition_id, &RealRuntime)
+}
+fn warmup_recovery_ack_with(
+    paths: &Paths,
+    expect_instance: &str,
+    transition_id: &str,
     runtime: &dyn ScheduleRuntime,
 ) -> Result<ScheduleWarmupData, CoreError> {
-    let _guard =
-        OperationLock::shared_if_present(&resolved_root(&runtime.lock_dir())?, "schedule.lock")?;
-    match runtime.platform() {
-        SchedulePlatform::Windows => windows_status(runtime),
-        SchedulePlatform::Linux => linux_status(runtime),
+    let root = resolved_root(&runtime.lock_dir()?)?;
+    let _guard = OperationLock::at(&root, "schedule.lock")?;
+    let pending = fleet::pending_for_ack(paths, runtime, expect_instance, transition_id)?;
+    let notice = fleet::pending_notice(runtime)?
+        .ok_or_else(|| CoreError::blocked("No unresolved scheduler transition was found"))?;
+    let absent = (|| {
+        verify_scheduler_scope(runtime, &root)?;
+        native_warmup_absent(runtime)
+    })();
+    match absent {
+        Ok(true) => {}
+        Ok(false) => return Err(CoreError::RecoveryRequired(format!("The original native warmup task, unit, cron block or pending job was not confirmed absent. {notice}"))),
+        Err(error) => return Err(CoreError::RecoveryRequired(format!("The original native scheduler could not be confirmed absent ({error}). {notice}"))),
     }
+    let fleet = fleet::acknowledge(runtime, expect_instance, &pending)?;
+    let backend = match runtime.platform() {
+        SchedulePlatform::Windows => ScheduleBackend::Schtasks,
+        SchedulePlatform::Linux => ScheduleBackend::SystemdUser,
+    };
+    let mut result = disabled_data(backend, TASK_NAME);
+    result.backend = None;
+    result.task_name = None;
+    result.scheduler_id = Some(expect_instance.to_owned());
+    result.fleet = fleet;
+    append_warning(&mut result, "Reviewed unresolved transition acknowledged after a new OS boot and native task absence. Dispatch remains disarmed. Re-enable explicitly if desired.");
+    Ok(result)
+}
+
+fn native_warmup_absent(runtime: &dyn ScheduleRuntime) -> Result<bool, CoreError> {
+    match runtime.platform() {
+        SchedulePlatform::Windows => recovery_windows_task_absent(runtime),
+        SchedulePlatform::Linux => {
+            if !systemd_warmup_absent(runtime)? {
+                return Ok(false);
+            }
+            // A missing crontab executable is not proof that old crontab
+            // state is absent. Require a real read result for recovery.
+            let output = runtime.run("crontab", &["-l".into()], None)?;
+            if !output.success && !no_crontab(&output) {
+                return Err(CoreError::blocked(
+                    "Could not confirm the original native crontab",
+                ));
+            }
+            if output.success {
+                if crontab_block(&output.stdout)?.is_some() {
+                    Err(CoreError::blocked(
+                        "The original LoginFerry warmup crontab block remains present",
+                    ))
+                } else {
+                    Ok(true)
+                }
+            } else {
+                Ok(true)
+            }
+        }
+    }
+}
+fn recovery_windows_task_absent(runtime: &dyn ScheduleRuntime) -> Result<bool, CoreError> {
+    let output = runtime.run(
+        "schtasks.exe",
+        &["/Query".into(), "/FO".into(), "CSV".into(), "/NH".into()],
+        None,
+    )?;
+    if !output.success {
+        return Err(CoreError::blocked(
+            "Could not confirm the local Windows native task list",
+        ));
+    }
+    // Do not mistake malformed/localized text for an empty successful list.
+    // Only the quoted first CSV field is needed; embedded double quotes are
+    // escaped according to CSV rules.
+    for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let mut chars = line.trim().chars().peekable();
+        if chars.next() != Some('"') {
+            return Err(CoreError::blocked(
+                "The local Windows task list could not be safely parsed",
+            ));
+        }
+        let mut name = String::new();
+        loop {
+            match chars.next() {
+                Some('"') if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    name.push('"');
+                }
+                Some('"') => break,
+                Some(ch) => name.push(ch),
+                None => {
+                    return Err(CoreError::blocked(
+                        "The local Windows task list could not be safely parsed",
+                    ))
+                }
+            }
+        }
+        if name.is_empty() || chars.next() != Some(',') {
+            return Err(CoreError::blocked(
+                "The local Windows task list could not be safely parsed",
+            ));
+        }
+        if name
+            .trim_start_matches('\\')
+            .eq_ignore_ascii_case(TASK_NAME)
+        {
+            return Err(CoreError::blocked(
+                "The original LoginFerry Windows task remains registered",
+            ));
+        }
+    }
+    Ok(true)
+}
+fn systemd_warmup_absent(runtime: &dyn ScheduleRuntime) -> Result<bool, CoreError> {
+    let dir = systemd_unit_dir(runtime)?;
+    for unit in [SYSTEMD_TIMER, SYSTEMD_SERVICE] {
+        if runtime.read_file(&dir.join(unit))?.is_some() {
+            return Err(CoreError::blocked(format!(
+                "The original systemd unit {unit} remains installed"
+            )));
+        }
+    }
+    // An explicitly unavailable user manager has no running jobs. A missing
+    // query binary, however, is not positive evidence about a previous task.
+    let probe = runtime.run(
+        "systemctl",
+        &["--user".into(), "show-environment".into()],
+        None,
+    )?;
+    if !probe.success {
+        if no_user_manager(&probe) {
+            return Ok(true);
+        }
+        return Err(CoreError::blocked(
+            "Could not confirm the original systemd user manager",
+        ));
+    }
+    verify_linux_manager_scope(runtime, &dir)?;
+    let output = runtime.run(
+        "systemctl",
+        &[
+            "--user".into(),
+            "list-jobs".into(),
+            "--no-pager".into(),
+            "--no-legend".into(),
+            "--plain".into(),
+        ],
+        None,
+    )?;
+    if !output.success {
+        return Err(CoreError::blocked(
+            "Could not confirm the systemd user job list",
+        ));
+    }
+    for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        if fields
+            .next()
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_none()
+        {
+            return Err(CoreError::blocked(
+                "The systemd user job list could not be safely parsed",
+            ));
+        }
+        let unit = fields.next().ok_or_else(|| {
+            CoreError::blocked("The systemd user job list could not be safely parsed")
+        })?;
+        if fields.next().is_none() || fields.next().is_none() {
+            return Err(CoreError::blocked(
+                "The systemd user job list could not be safely parsed",
+            ));
+        }
+        if unit == SYSTEMD_TIMER || unit == SYSTEMD_SERVICE {
+            return Err(CoreError::blocked(format!(
+                "The original systemd job for {unit} remains present"
+            )));
+        }
+    }
+    Ok(true)
+}
+
+pub fn warmup_status_with(
+    paths: &Paths,
+    runtime: &dyn ScheduleRuntime,
+) -> Result<ScheduleWarmupData, CoreError> {
+    let root = resolved_root(&runtime.lock_dir()?)?;
+    let _guard = OperationLock::shared_if_present(&root, "schedule.lock")?;
+    let pending = fleet::pending_notice(runtime)?;
+    let result = (|| {
+        verify_scheduler_scope(runtime, &root)?;
+        let mut status = match runtime.platform() {
+            SchedulePlatform::Windows => windows_status(runtime),
+            SchedulePlatform::Linux => linux_status(runtime),
+        }?;
+        status.scheduler_id = fleet::scheduler_id(runtime).ok();
+        fleet::reconcile_status(paths, runtime, &mut status)?;
+        if pending.is_none() {
+            reset::reconcile_status(paths, &mut status, runtime);
+        }
+        Ok(status)
+    })();
+    result.map_err(|error: CoreError| match pending {
+        Some(notice) => CoreError::RecoveryRequired(format!(
+            "{notice} Current native status could not be confirmed ({error})"
+        )),
+        None => error,
+    })
+}
+
+fn append_warning(status: &mut ScheduleWarmupData, message: &str) {
+    status.warning = Some(match status.warning.take() {
+        Some(previous) => format!("{previous}; {message}"),
+        None => message.into(),
+    });
 }
 
 pub fn warmup_enable_with(
@@ -119,36 +369,557 @@ pub fn warmup_enable_with(
     request: WarmupScheduleRequest,
     runtime: &dyn ScheduleRuntime,
 ) -> Result<ScheduleWarmupData, CoreError> {
-    let plan = Plan::new(paths, request)?;
     let platform = runtime.platform();
     let exe = absolute_path(&runtime.exe_path()?, platform)?;
     let data_dir = absolute_path(&paths.data_dir, platform)?;
-    let command = scheduled_command(&exe, &data_dir, &plan)?;
+    // Reject unsupported scheduler path syntax before the new binding capture
+    // touches any account-directory or data-directory paths.
+    validate_token("acct executable path", exe.as_os_str())?;
+    validate_token("data directory", data_dir.as_os_str())?;
+    let mut plan = Plan::new(paths, request)?;
+    let exe = if platform == SchedulePlatform::Windows {
+        runtime.windows_scheduled_exe(&exe)?
+    } else {
+        exe
+    };
     let _lock = schedule_lock(runtime)?;
-    match platform {
+    let stage = fleet::stage_plan(paths, runtime, &mut plan)?;
+    // No native write has occurred yet. A failed command/ledger preparation can
+    // close this exact marker while keeping dispatch revoked.
+    let command = match scheduled_command(&exe, &data_dir, &plan) {
+        Ok(command) => command,
+        Err(error) => return Err(close_failed_stage(runtime, &stage, error)),
+    };
+    let transition = match reset::prepare_transition(paths, Some(&plan)) {
+        Ok(transition) => transition,
+        Err(error) => return Err(close_failed_stage(runtime, &stage, error)),
+    };
+    let tracked = match NativeMutationTracker::new(runtime, &stage) {
+        Ok(tracked) => tracked,
+        Err(error) => return Err(close_failed_stage(runtime, &stage, error)),
+    };
+    let native = match platform {
         SchedulePlatform::Windows => {
-            windows_enable(runtime, &plan, &windows_command_line(&command))
+            windows_enable(&tracked, &plan, &windows_command_line(&command))
         }
-        SchedulePlatform::Linux => linux_enable(runtime, &plan, &command),
+        SchedulePlatform::Linux => linux_enable(&tracked, &plan, &command),
+    };
+    let mut result = match native {
+        Ok(result) => result,
+        Err(error) => {
+            return Err(finish_failed_native_stage(
+                paths,
+                runtime,
+                &stage,
+                transition.as_ref(),
+                &tracked,
+                error,
+            ))
+        }
+    };
+    if let Some(transition) = transition {
+        if transition.activate().is_err() {
+            if transition.disarm().is_ok() {
+                append_warning(&mut result, "Native plan installed, but reset ledger activation failed; scheduled dispatch is blocked. Repair the data directory and re-enable.");
+                // A known native install must not activate a failed reset ledger.
+                result.scheduler_id = fleet::scheduler_id(runtime).ok();
+                result.fleet = fleet::finish_transition(runtime, &stage, None)?;
+                return Ok(result);
+            } else {
+                match disable_native(&tracked) {
+                    Ok(_) => return Err(close_failed_stage(runtime, &stage, CoreError::blocked("Reset ledger activation failed; the native task was disabled to prevent uncertain execution. Re-enable after repairing the data directory."))),
+                    Err(error) => return Err(CoreError::RecoveryRequired(format!("Reset ledger activation and native task removal were not confirmed ({error}). {}", stage.notice()))),
+                }
+            }
+        }
     }
+    result.scheduler_id = fleet::scheduler_id(runtime).ok();
+    result.fleet = fleet::finish_transition(runtime, &stage, Some(&plan))?;
+    describe_bindings(&mut result, &plan);
+    Ok(result)
 }
 
 /// Serialize schedule transitions on the per-user scheduler lock so two
 /// commands cannot interleave their backend cleanup and leave the host with
 /// both backends or neither.
 fn schedule_lock(runtime: &dyn ScheduleRuntime) -> Result<OperationLock, CoreError> {
-    let dir = resolved_root(&runtime.lock_dir())?;
-    OperationLock::at(&dir, "schedule.lock")
+    let dir = resolved_root(&runtime.lock_dir()?)?;
+    let guard = OperationLock::at(&dir, "schedule.lock")?;
+    fleet::require_clear(runtime)?;
+    verify_scheduler_scope(runtime, &dir)?;
+    Ok(guard)
+}
+
+fn verify_scheduler_scope(runtime: &dyn ScheduleRuntime, root: &Path) -> Result<(), CoreError> {
+    if let Some(former) = runtime.legacy_lock_dir() {
+        reject_foreign_scheduler_files(
+            root,
+            &former,
+            &["schedule.lock", fleet::STATE],
+            "An earlier warmup scheduler record or lock is in a different profile directory. Stop the old timer and any running warmup, reconcile and explicitly retire the old fleet membership/record, then read this OS user's scheduler again. No authority was copied.",
+        )?;
+    }
+    runtime.verify_native_scope()
+}
+
+/// Check only known metadata. Never read or copy an alternate root's authority,
+/// task, ledger or account contents, and never treat an inspection error as absence.
+fn reject_foreign_scheduler_files(
+    expected: &Path,
+    former: &Path,
+    names: &[&str],
+    message: &str,
+) -> Result<(), CoreError> {
+    let blocked = || CoreError::blocked(message);
+    if !former.is_absolute() {
+        return Err(blocked());
+    }
+    let former = resolved_root(former).map_err(|_| blocked())?;
+    let expected = resolved_root(expected).map_err(|_| blocked())?;
+    if former == expected {
+        return Ok(());
+    }
+    for name in names {
+        let path = former.join(name);
+        crate::vault::check_file(&path).map_err(|_| blocked())?;
+        if path.try_exists().map_err(|_| blocked())? {
+            return Err(blocked());
+        }
+    }
+    Ok(())
+}
+
+/// The Windows base is the current token's LocalAppData known folder; Unix
+/// uses the effective UID's passwd home. Keep the ordinary existing layout so
+/// its fleet instance and consumed occurrence history do not change on upgrade.
+fn scheduler_root_from_base(base: &Path, platform: SchedulePlatform) -> PathBuf {
+    match platform {
+        SchedulePlatform::Windows => base.join("AccountSwitcher"),
+        SchedulePlatform::Linux => base.join(".local/share/account-switcher"),
+    }
+}
+
+pub(crate) fn principal_scheduler_root() -> Result<PathBuf, CoreError> {
+    #[cfg(windows)]
+    let (base, platform) = (
+        crate::paths::known_folder(windows_sys::core::GUID::from_u128(
+            0xf1b32785_6fba_4fcf_9d55_7b8e7f157091,
+        ))?,
+        SchedulePlatform::Windows,
+    );
+    #[cfg(unix)]
+    let (base, platform) = (
+        crate::paths::os_home()?.canonicalize()?,
+        SchedulePlatform::Linux,
+    );
+    if !base.is_absolute() {
+        return Err(CoreError::blocked(
+            "Cannot resolve the OS user's scheduler directory",
+        ));
+    }
+    resolved_root(&scheduler_root_from_base(&base, platform))
+}
+
+fn verify_linux_manager_scope(
+    runtime: &dyn ScheduleRuntime,
+    expected_dir: &Path,
+) -> Result<(), CoreError> {
+    if !systemd_probe(runtime)? {
+        return Ok(());
+    }
+    let blocked = || {
+        CoreError::blocked(
+        "The systemd user manager has an unknown or non-default warmup unit. Inspect its actual unit files and disable the old timer before re-enabling this scheduler.",
+    )
+    };
+    for name in [SYSTEMD_TIMER, SYSTEMD_SERVICE] {
+        let output = runtime.run(
+            "systemctl",
+            &[
+                "--user".into(),
+                "show".into(),
+                "--all".into(),
+                "--property=LoadState".into(),
+                "--property=FragmentPath".into(),
+                "--property=DropInPaths".into(),
+                name.into(),
+            ],
+            None,
+        )?;
+        let mut loads = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("LoadState="));
+        let mut fragments = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("FragmentPath="));
+        let mut drop_ins = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("DropInPaths="));
+        let load = loads.next().ok_or_else(blocked)?;
+        let fragment = fragments.next().ok_or_else(blocked)?;
+        let drop_in_paths = drop_ins.next().ok_or_else(blocked)?;
+        if loads.next().is_some() || fragments.next().is_some() || drop_ins.next().is_some() {
+            return Err(blocked());
+        }
+        // A valid primary fragment does not prove its effective ExecStart,
+        // trigger or stop behavior if another unit fragment overrides it.
+        if !drop_in_paths.is_empty() {
+            return Err(CoreError::blocked(
+                "The systemd warmup unit has effective drop-in overrides. Inspect those overrides and stop/reconcile the old timer before re-enabling. No override was removed.",
+            ));
+        }
+        if load == "not-found" && fragment.is_empty() {
+            continue;
+        }
+        let path = Path::new(fragment);
+        let expected = expected_dir.join(name);
+        if !output.success
+            || load != "loaded"
+            || !path.is_absolute()
+            || resolved_root(path).map_err(|_| blocked())?
+                != resolved_root(&expected).map_err(|_| blocked())?
+        {
+            return Err(blocked());
+        }
+        crate::vault::check_file(&expected).map_err(|_| blocked())?;
+        if !expected.try_exists().map_err(|_| blocked())? {
+            return Err(blocked());
+        }
+    }
+    Ok(())
+}
+
+fn verify_linux_config_scope(
+    principal_home: &Path,
+    former_home: Option<&Path>,
+    xdg_config: Option<&Path>,
+) -> Result<(), CoreError> {
+    let expected = principal_home.join(".config");
+    if let Some(xdg) = xdg_config {
+        if !xdg.is_absolute() || resolved_root(xdg)? != resolved_root(&expected)? {
+            return Err(CoreError::blocked(
+                "This user has a non-default XDG_CONFIG_HOME. The warmup timer requires the OS user's default systemd unit directory; inspect and remove any old timer before using that directory. No scheduler changes were made.",
+            ));
+        }
+    }
+    if let Some(home) = former_home {
+        reject_foreign_scheduler_files(
+            &expected.join("systemd/user"),
+            &home.join(".config/systemd/user"),
+            &[SYSTEMD_TIMER, SYSTEMD_SERVICE],
+            "Warmup units exist or could not be safely checked in the former HOME directory. Stop and reconcile those units before using the OS user's default scheduler.",
+        )?;
+    }
+    Ok(())
 }
 
 pub fn warmup_disable_with(
-    _paths: &Paths,
+    paths: &Paths,
     runtime: &dyn ScheduleRuntime,
 ) -> Result<ScheduleWarmupData, CoreError> {
     let _lock = schedule_lock(runtime)?;
+    let stage = fleet::stage_disable(paths, runtime)?;
+    let transition = match reset::prepare_transition(paths, None) {
+        Ok(transition) => transition,
+        Err(error) => return Err(close_failed_stage(runtime, &stage, error)),
+    };
+    let tracked = match NativeMutationTracker::new(runtime, &stage) {
+        Ok(tracked) => tracked,
+        Err(error) => return Err(close_failed_stage(runtime, &stage, error)),
+    };
+    let mut result = match disable_native(&tracked) {
+        Ok(result) => result,
+        Err(error) => {
+            return Err(finish_failed_native_stage(
+                paths,
+                runtime,
+                &stage,
+                transition.as_ref(),
+                &tracked,
+                error,
+            ))
+        }
+    };
+    result.scheduler_id = fleet::scheduler_id(runtime).ok();
+    result.fleet = fleet::finish_transition(runtime, &stage, None)?;
+    Ok(result)
+}
+
+// Track whether any native writer may actually have run. A typed pre-target
+// Io failure on a mutation command cannot by itself be a started request;
+// file operations may partially succeed before returning an error.
+struct NativeMutationTracker<'a> {
+    inner: &'a dyn ScheduleRuntime,
+    attempted: std::cell::Cell<bool>,
+    systemd_absent_before: std::cell::Cell<bool>,
+    systemd_touched: std::cell::Cell<bool>,
+    // For a previously active Windows plan retain the exact pre-mutation
+    // task XML. A parsed command alone cannot prove complete rollback.
+    windows_before: Option<String>,
+}
+impl<'a> NativeMutationTracker<'a> {
+    fn new(
+        inner: &'a dyn ScheduleRuntime,
+        stage: &fleet::NativeTransition,
+    ) -> Result<Self, CoreError> {
+        let windows_before =
+            if stage.previous.is_some() && inner.platform() == SchedulePlatform::Windows {
+                match windows_transition_xml(inner) {
+                    Ok(value) => value,
+                    Err(error @ CoreError::RecoveryRequired(_)) => return Err(error),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+        Ok(Self {
+            inner,
+            attempted: std::cell::Cell::new(false),
+            systemd_absent_before: std::cell::Cell::new(false),
+            systemd_touched: std::cell::Cell::new(false),
+            windows_before,
+        })
+    }
+}
+impl ScheduleRuntime for NativeMutationTracker<'_> {
+    fn platform(&self) -> SchedulePlatform {
+        self.inner.platform()
+    }
+    fn exe_path(&self) -> Result<PathBuf, CoreError> {
+        self.inner.exe_path()
+    }
+    fn windows_scheduled_exe(&self, exe: &Path) -> Result<PathBuf, CoreError> {
+        self.inner.windows_scheduled_exe(exe)
+    }
+    fn home_dir(&self) -> Result<PathBuf, CoreError> {
+        self.inner.home_dir()
+    }
+    fn config_home(&self) -> Option<PathBuf> {
+        self.inner.config_home()
+    }
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<RunOutput, CoreError> {
+        let result = self.inner.run(program, args, stdin);
+        if !self.attempted.get()
+            && program == "systemctl"
+            && args == ["--user", "show-environment"]
+            && stdin.is_none()
+        {
+            // Within this same transition, an explicitly missing backend
+            // which was never changed need not become a new recovery gate.
+            let absent = match &result {
+                Err(CoreError::Io(error)) => error.kind() == std::io::ErrorKind::NotFound,
+                Ok(output) => !output.success && no_user_manager(output),
+                _ => false,
+            };
+            self.systemd_absent_before.set(absent);
+        }
+        if native_schedule_effect(program, args, stdin.is_some()) == NativeScheduleEffect::Mutation
+            && !matches!(&result, Err(CoreError::Io(_)))
+        {
+            self.attempted.set(true);
+            if program == "systemctl" {
+                self.systemd_touched.set(true);
+            }
+        }
+        result
+    }
+    fn read_file(&self, path: &Path) -> Result<Option<String>, CoreError> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &Path, contents: &str) -> Result<(), CoreError> {
+        self.attempted.set(true);
+        self.systemd_touched.set(true);
+        self.inner.write_file(path, contents)
+    }
+    fn remove_file(&self, path: &Path) -> Result<(), CoreError> {
+        self.attempted.set(true);
+        self.systemd_touched.set(true);
+        self.inner.remove_file(path)
+    }
+    fn linger_enabled(&self) -> Option<bool> {
+        self.inner.linger_enabled()
+    }
+    fn lock_dir(&self) -> Result<PathBuf, CoreError> {
+        self.inner.lock_dir()
+    }
+    fn legacy_lock_dir(&self) -> Option<PathBuf> {
+        self.inner.legacy_lock_dir()
+    }
+    fn verify_native_scope(&self) -> Result<(), CoreError> {
+        self.inner.verify_native_scope()
+    }
+    fn fleet_machine_id(&self) -> Result<String, CoreError> {
+        self.inner.fleet_machine_id()
+    }
+    fn native_boot_generation(&self) -> Result<[u8; 32], CoreError> {
+        self.inner.native_boot_generation()
+    }
+}
+
+fn close_failed_stage(
+    runtime: &dyn ScheduleRuntime,
+    stage: &fleet::NativeTransition,
+    error: CoreError,
+) -> CoreError {
+    match fleet::finish_transition(runtime, stage, None) {
+        Ok(_) => error,
+        Err(close) => CoreError::RecoveryRequired(format!(
+            "{error}; could not confirm the end of the original scheduler transition ({close}). {}",
+            stage.notice()
+        )),
+    }
+}
+fn finish_failed_native_stage(
+    paths: &Paths,
+    runtime: &dyn ScheduleRuntime,
+    stage: &fleet::NativeTransition,
+    reset: Option<&reset::Transition>,
+    tracked: &NativeMutationTracker<'_>,
+    error: CoreError,
+) -> CoreError {
+    let attempted = tracked.attempted.get();
+    if !attempted {
+        // A read-only preflight failure (even with an unknown query exit) or
+        // definite pre-target failure has not started a native mutation.
+        let error = restore_reset_after_failure(paths, runtime, reset, error);
+        return close_failed_stage(runtime, stage, error);
+    }
+    if matches!(&error, CoreError::RecoveryRequired(_)) {
+        return CoreError::RecoveryRequired(format!("{error}. {}", stage.notice()));
+    }
+    // A known nonzero result alone is not an exact rollback proof.
+    match previous_native_confirmed(paths, runtime, stage, tracked) {
+        Ok(true) => {}
+        Err(proof @ CoreError::RecoveryRequired(_)) => {
+            return CoreError::RecoveryRequired(format!(
+                "{error}; rollback observation was unconfirmed ({proof}). {}",
+                stage.notice()
+            ))
+        }
+        Ok(false) | Err(_) => {
+            return CoreError::RecoveryRequired(format!("{error}. {}", stage.notice()))
+        }
+    }
+    let error = restore_reset_after_failure(paths, runtime, reset, error);
+    if attempted && matches!(&error, CoreError::RecoveryRequired(_)) {
+        return CoreError::RecoveryRequired(format!("{error}. {}", stage.notice()));
+    }
+    close_failed_stage(runtime, stage, error)
+}
+fn windows_transition_xml(runtime: &dyn ScheduleRuntime) -> Result<Option<String>, CoreError> {
+    let output = runtime.run(
+        "schtasks.exe",
+        &[
+            "/Query".into(),
+            "/TN".into(),
+            TASK_NAME.into(),
+            "/XML".into(),
+        ],
+        None,
+    )?;
+    if output.success && output.stdout.contains("<Task") {
+        Ok(Some(output.stdout))
+    } else if !output.success && recovery_windows_task_absent(runtime)? {
+        Ok(None)
+    } else {
+        Err(CoreError::blocked(
+            "The original Windows task XML could not be confirmed",
+        ))
+    }
+}
+fn previous_native_confirmed(
+    paths: &Paths,
+    runtime: &dyn ScheduleRuntime,
+    stage: &fleet::NativeTransition,
+    tracked: &NativeMutationTracker<'_>,
+) -> Result<bool, CoreError> {
+    let Some((plan, original_dir)) = &stage.previous else {
+        return native_warmup_absent(runtime);
+    };
+    if &resolved_root(&paths.data_dir)? != original_dir {
+        return Ok(false);
+    }
+    let matches = |actual: &ScheduleWarmupData| -> Result<bool, CoreError> {
+        Ok(actual.enabled
+            && fleet::cadence_matches(&plan.schedule, actual)
+            && reset::matches_native_command(
+                paths,
+                actual,
+                plan,
+                runtime.platform(),
+                &reset::expected_task_executable(runtime)?,
+            )?)
+    };
+    match runtime.platform() {
+        SchedulePlatform::Windows => {
+            let Some(before) = tracked.windows_before.as_deref() else {
+                return Ok(false);
+            };
+            let Some(after) = windows_transition_xml(runtime)? else {
+                return Ok(false);
+            };
+            Ok(after == before && matches(&parse_task_xml(&after))?)
+        }
+        SchedulePlatform::Linux => {
+            // A file read cannot prove that a systemd manager has finished
+            // applying its original effective unit. Only a fully absent
+            // systemd task/job plus an exact old crontab plan qualifies here.
+            let untouched_absent =
+                if tracked.systemd_absent_before.get() && !tracked.systemd_touched.get() {
+                    let dir = systemd_unit_dir(runtime)?;
+                    runtime.read_file(&dir.join(SYSTEMD_TIMER))?.is_none()
+                        && runtime.read_file(&dir.join(SYSTEMD_SERVICE))?.is_none()
+                        && !systemd_probe(runtime)?
+                } else {
+                    false
+                };
+            if !untouched_absent && !systemd_warmup_absent(runtime)? {
+                return Ok(false);
+            }
+            matches(&crontab_status(runtime)?)
+        }
+    }
+}
+
+fn disable_native(runtime: &dyn ScheduleRuntime) -> Result<ScheduleWarmupData, CoreError> {
     match runtime.platform() {
         SchedulePlatform::Windows => windows_disable(runtime),
         SchedulePlatform::Linux => linux_disable(runtime),
+    }
+}
+
+fn restore_reset_after_failure(
+    paths: &Paths,
+    runtime: &dyn ScheduleRuntime,
+    transition: Option<&reset::Transition>,
+    error: CoreError,
+) -> CoreError {
+    // A timeout with unconfirmed tree termination cannot authorize even a
+    // readback-driven restoration: the original native mutation may continue.
+    if matches!(&error, CoreError::RecoveryRequired(_)) {
+        return error;
+    }
+    let Some(transition) = transition else {
+        return error;
+    };
+    match transition.restore_if_unchanged(paths, runtime) {
+        Ok(true) => error,
+        Err(recovery @ CoreError::RecoveryRequired(_)) => CoreError::RecoveryRequired(format!(
+            "{error}; reset restoration could not be confirmed ({recovery})"
+        )),
+        _ => {
+            // The staged ledger is already disarmed. Do not re-arm it against an
+            // unconfirmed scheduler state after a failed native transition.
+            CoreError::blocked(format!("{error}; previous reset schedule was not safely restored. Check the native task and re-enable the reset plan."))
+        }
     }
 }
 
@@ -186,7 +957,7 @@ const CRON_RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)
 const CRON_FIELD_NAMES: [&str; 5] = ["minute", "hour", "day-of-month", "month", "day-of-week"];
 
 /// A validated five-field cron expression, kept in its normalized text form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CronSpec {
     text: String,
     fields: [String; 5],
@@ -380,7 +1151,7 @@ fn validate_interval(mins: u32) -> Result<u32, CoreError> {
 // Request plan
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Schedule {
     Interval(u32),
     Cron(CronSpec),
@@ -402,47 +1173,226 @@ impl Schedule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Targets {
     All,
     Accounts(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Plan {
+    fleet_tick: Option<String>,
+    after_reset: bool,
     jitter_mins: u32,
     schedule: Schedule,
     targets: Targets,
+    // An absent field is a legacy, alias-only plan. It can be inspected or
+    // disabled, never silently authorized against the current account roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<Vec<BoundSlot>>,
+}
+
+const MAX_BOUND_SLOTS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoundSlot {
+    alias: String,
+    // Stable user+workspace digest; None is a registered slot for which a
+    // complete login could not be established at the user's explicit enable.
+    owner: Option<String>,
+    // Digest of the canonical managed home, not a raw credential or token.
+    home: String,
+}
+
+fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn digest_shape(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl BoundSlot {
+    fn matches_digest(&self, alias: &str, owner: &str, home: &str) -> bool {
+        same_alias(&self.alias, alias) && self.owner.as_deref() == Some(owner) && self.home == home
+    }
+    fn matches(&self, alias: &str, owner: &str, home: &str) -> bool {
+        self.matches_digest(alias, owner, &digest(home))
+    }
+}
+
+fn valid_bindings(targets: &Targets, bindings: &[BoundSlot]) -> bool {
+    bindings.len() <= MAX_BOUND_SLOTS
+        && bindings.iter().enumerate().all(|(i, binding)| {
+            validate_alias(&binding.alias).is_ok()
+                && digest_shape(&binding.home)
+                && binding.owner.as_deref().is_none_or(digest_shape)
+                && !bindings[..i]
+                    .iter()
+                    .any(|other| same_alias(&other.alias, &binding.alias))
+        })
+        && match targets {
+            Targets::All => true,
+            Targets::Accounts(aliases) => aliases.iter().eq(bindings.iter().map(|b| &b.alias)),
+        }
+}
+
+const STALE_TARGETS: &str = "Scheduled warmup target identities or slot selection changed since review; refresh the account roster and confirm again.";
+
+fn capture_bindings(
+    paths: &Paths,
+    targets: &Targets,
+    expected: Option<&[WarmupTargetExpectation]>,
+) -> Result<Vec<BoundSlot>, CoreError> {
+    let headless = Headless::from_paths(paths)?;
+    let aliases = match targets {
+        Targets::All => headless
+            .registered_slots()?
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect(),
+        Targets::Accounts(names) => names.clone(),
+    };
+    if aliases.len() > MAX_BOUND_SLOTS {
+        return Err(invalid(
+            "Too many registered accounts; explicitly choose at most 256 slots",
+        ));
+    }
+    if let Some(expected) = expected {
+        if !valid_warmup_target_expectations(expected) {
+            return Err(invalid("Invalid confirmed warmup target selection"));
+        }
+        if aliases.len() != expected.len()
+            || aliases
+                .iter()
+                .any(|alias| !expected.iter().any(|t| &t.alias == alias))
+        {
+            return Err(CoreError::blocked(STALE_TARGETS));
+        }
+    }
+    let mut bindings = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        // Capture the actual login under the same managed slot lock used by
+        // native run/login/rename/remove/warmup. Never derive owner from alias.
+        let _slot = headless.slot_lock(&alias)?;
+        let home = headless.home(&alias)?;
+        let owner = crate::vault::read_bytes(&home.join("auth.json"), true)?
+            .as_deref()
+            .and_then(|raw| parse_auth(raw).ok())
+            .map(|identity| identity.owner());
+        let binding = BoundSlot {
+            alias,
+            owner,
+            home: digest(&crate::journal::home_string(&home)),
+        };
+        // Compare while the actual managed slot lock is held, before any
+        // schedule/fleet/ledger mutation. A later replacement is also blocked
+        // by the persisted binding at dispatch; never substitute a new owner.
+        if let Some(expected) = expected {
+            if !expected.iter().any(|t| {
+                t.alias == binding.alias
+                    && binding.owner.as_deref() == Some(t.owner.as_str())
+                    && binding.home == t.home_sha256
+            }) {
+                return Err(CoreError::blocked(STALE_TARGETS));
+            }
+        }
+        bindings.push(binding);
+    }
+    if expected.is_some() && matches!(targets, Targets::All) {
+        let current = headless.registered_slots()?;
+        if !current
+            .iter()
+            .map(|(a, _)| a)
+            .eq(bindings.iter().map(|b| &b.alias))
+        {
+            return Err(CoreError::blocked(STALE_TARGETS));
+        }
+    }
+    if !valid_bindings(targets, &bindings) {
+        return Err(invalid("Invalid scheduled warmup target binding"));
+    }
+    Ok(bindings)
+}
+
+const REENABLE_BINDINGS: &str = "Scheduled dispatch is blocked: this native warmup plan has no confirmed target identities; re-enable it explicitly with the intended accounts. For an immediate independent request use --manual.";
+
+fn describe_bindings(status: &mut ScheduleWarmupData, plan: &Plan) {
+    if let Some(bindings) = &plan.bindings {
+        let unknown = bindings.iter().filter(|b| b.owner.is_none()).count();
+        if matches!(plan.targets, Targets::All) {
+            append_warning(status, &format!("All is a fixed snapshot of {} registered slots at enable; newly added or renamed slots require re-enabling", bindings.len()));
+        }
+        if unknown > 0 {
+            append_warning(status, &format!("{unknown} selected slot(s) have no confirmed login and cannot dispatch until explicitly re-enabled"));
+        }
+    }
 }
 
 impl Plan {
     fn new(paths: &Paths, request: WarmupScheduleRequest) -> Result<Self, CoreError> {
-        let schedule = match (request.interval_mins, request.cron) {
-            (Some(_), Some(_)) => {
-                return Err(invalid(
-                    "Specify either `--interval-mins` or `--cron`, not both",
-                ));
-            }
-            (Some(mins), None) => Schedule::Interval(validate_interval(mins)?),
-            (None, Some(cron)) => Schedule::Cron(CronSpec::parse(&cron)?),
-            (None, None) => Schedule::Interval(DEFAULT_INTERVAL_MINS),
-        };
+        let after_reset = request.after_reset;
+        if after_reset && request.accounts.is_empty() && !request.all {
+            return Err(invalid(
+                "Explicitly select independent accounts or --all for reset-triggered warmup",
+            ));
+        }
+        let schedule =
+            match (request.interval_mins, request.cron) {
+                (None, None) if after_reset => Schedule::Interval(RESET_TICK_MINS),
+                _ if after_reset => return Err(invalid(
+                    "Reset-triggered warmup uses its own five-minute check; omit interval and cron",
+                )),
+                (Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "Specify either `--interval-mins` or `--cron`, not both",
+                    ));
+                }
+                (Some(mins), None) => Schedule::Interval(validate_interval(mins)?),
+                (None, Some(cron)) => Schedule::Cron(CronSpec::parse(&cron)?),
+                (None, None) => Schedule::Interval(DEFAULT_INTERVAL_MINS),
+            };
         let jitter_mins = request.jitter_mins;
-        if jitter_mins > 1440
-            || schedule
-                .interval_mins()
-                .is_some_and(|mins| jitter_mins >= mins)
+        if after_reset && jitter_mins > MAX_RESET_DELAY_MINS {
+            return Err(invalid(
+                "Reset-triggered delay must be between 0 and 300 minutes",
+            ));
+        }
+        if !after_reset
+            && (jitter_mins > 1440
+                || schedule
+                    .interval_mins()
+                    .is_some_and(|mins| jitter_mins >= mins))
         {
             return Err(invalid(
                 "Random delay must be at most 1440 minutes and shorter than the repeat interval",
             ));
         }
         let targets = validate_targets(paths, request.accounts, request.all)?;
+        let bindings = Some(capture_bindings(
+            paths,
+            &targets,
+            request.expected_targets.as_deref(),
+        )?);
         Ok(Self {
+            fleet_tick: None,
+            after_reset,
             schedule,
             targets,
+            bindings,
             jitter_mins,
         })
+    }
+    fn confirmed_bindings(&self) -> Result<&[BoundSlot], CoreError> {
+        self.bindings
+            .as_deref()
+            .filter(|b| valid_bindings(&self.targets, b))
+            .ok_or_else(|| CoreError::blocked(REENABLE_BINDINGS))
     }
 }
 
@@ -497,11 +1447,162 @@ fn scheduled_command(exe: &Path, data_dir: &Path, plan: &Plan) -> Result<Vec<Str
         Targets::All => command.push("--all".into()),
         Targets::Accounts(accounts) => command.extend(accounts.iter().cloned()),
     }
+    if plan.after_reset {
+        command.push("--after-reset".into());
+    }
     if plan.jitter_mins > 0 {
         command.push("--jitter-mins".into());
         command.push(plan.jitter_mins.to_string());
     }
+    if let Some(ticket) = &plan.fleet_tick {
+        command.extend(["--fleet-tick".into(), ticket.clone()]);
+    }
     Ok(command)
+}
+
+fn regular_scheduled_binary(path: &Path) -> Result<(), CoreError> {
+    crate::vault::reject_reparse_or_symlink(path)?;
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Err(CoreError::CommandFailed(
+            "A required scheduled-launch binary is missing or is not a regular file. Update acct and its scheduler companion together.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn windows_scheduled_exe(exe: &Path) -> Result<PathBuf, CoreError> {
+    if !exe
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("acct.exe"))
+    {
+        return Err(invalid(
+            "Windows scheduled launches require the installed acct.exe",
+        ));
+    }
+    regular_scheduled_binary(exe)?;
+    let launcher = exe.with_file_name(WINDOWS_LAUNCHER);
+    regular_scheduled_binary(&launcher)?;
+    Ok(launcher)
+}
+
+fn verify_scheduled_version(exe: &Path, product: &str) -> Result<(), CoreError> {
+    let mut command = std::process::Command::new(exe);
+    command.arg("--version");
+    let (ok, stdout) = crate::process::output(&mut command, "scheduler version check", 5)?;
+    if !ok
+        || std::str::from_utf8(&stdout).ok().map(str::trim)
+            != Some(format!("{product} {}", env!("CARGO_PKG_VERSION")).as_str())
+    {
+        return Err(CoreError::CommandFailed(
+            "The scheduled-launch binaries are incompatible. Update acct and its scheduler companion together.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_scheduled_args(args: &[String]) -> Result<(), CoreError> {
+    let [json, data, dir, warmup, codex, rest @ ..] = args else {
+        return Err(invalid("Invalid scheduled command"));
+    };
+    if json != "--json"
+        || data != "--data-dir"
+        || warmup != "warmup"
+        || codex != "codex"
+        || !Path::new(dir).is_absolute()
+    {
+        return Err(invalid("Invalid scheduled command"));
+    }
+    validate_token("data directory", OsStr::new(dir))?;
+    let rest = if let [prefix @ .., flag, ticket] = rest {
+        if flag == "--fleet-tick" {
+            if !fleet::valid_id(ticket) {
+                return Err(invalid("Invalid fleet plan ID"));
+            }
+            prefix
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let targets = if let [targets @ .., jitter, number] = rest {
+        if jitter == "--jitter-mins" {
+            if !number.parse::<u32>().is_ok_and(|n| (1..=1440).contains(&n)) {
+                return Err(invalid("Invalid scheduled delay"));
+            }
+            targets
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let (targets, after_reset) =
+        if let Some(targets) = targets.strip_suffix(&["--after-reset".to_string()]) {
+            (targets, true)
+        } else {
+            (targets, false)
+        };
+    if after_reset
+        && rest
+            .last()
+            .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n > MAX_RESET_DELAY_MINS))
+        && rest.iter().any(|s| s == "--jitter-mins")
+    {
+        return Err(invalid("Invalid reset-triggered delay"));
+    }
+    if targets.len() == 1 && targets[0] == "--all" {
+        return Ok(());
+    }
+    if targets.is_empty()
+        || targets
+            .iter()
+            .any(|alias| alias.starts_with('-') || validate_alias(alias).is_err())
+    {
+        return Err(invalid("Invalid scheduled accounts"));
+    }
+    Ok(())
+}
+
+/// The windowless companion is limited to the scheduler's existing command.
+/// It never searches PATH, accepts an executable argument, or logs child IO.
+#[cfg(windows)]
+pub fn run_windows_scheduled(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<i32, CoreError> {
+    use std::process::{Command, Stdio};
+    let args = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| invalid("Invalid scheduled command"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_windows_scheduled_args(&args)?;
+    let launcher = std::env::current_exe()?;
+    if !launcher
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(WINDOWS_LAUNCHER))
+    {
+        return Err(invalid("Invalid scheduled launcher"));
+    }
+    regular_scheduled_binary(&launcher)?;
+    let acct = launcher.with_file_name("acct.exe");
+    regular_scheduled_binary(&acct)?;
+    verify_scheduled_version(&acct, "acct")?;
+    let mut command = Command::new(acct);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = crate::process::spawn_background(&mut command)?;
+    let status = child.wait()?;
+    child.finish()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 /// The native trigger launches a short-lived CLI. Serialize delayed runs and
@@ -724,6 +1825,7 @@ fn split_windows_command(text: &str) -> Vec<String> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ScheduledTargets {
+    after_reset: bool,
     jitter_mins: u32,
     all: bool,
     accounts: Vec<String>,
@@ -739,7 +1841,11 @@ fn parse_scheduled_targets(tokens: &[String]) -> ScheduledTargets {
     }
     let mut args = tokens[position + 2..].iter();
     while let Some(token) = args.next() {
-        if token == "--jitter-mins" {
+        if token == "--after-reset" {
+            targets.after_reset = true;
+        } else if token == "--fleet-tick" {
+            args.next();
+        } else if token == "--jitter-mins" {
             targets.jitter_mins = args.next().and_then(|s| s.parse().ok()).unwrap_or_default();
         } else if token == "--all" {
             targets.all = true;
@@ -760,10 +1866,13 @@ fn scheduled_data(
     warning: Option<String>,
 ) -> ScheduleWarmupData {
     ScheduleWarmupData {
+        scheduler_id: None,
+        fleet: None,
         enabled: true,
         backend: Some(backend),
         task_name: Some(task_name.to_string()),
         jitter_mins: plan.jitter_mins,
+        after_reset: plan.after_reset,
         interval_mins: plan.schedule.interval_mins(),
         cron: plan.schedule.cron_text(),
         all: matches!(plan.targets, Targets::All),
@@ -1070,17 +2179,27 @@ fn task_listed(stdout: &str) -> bool {
 
 fn parse_task_xml(xml: &str) -> ScheduleWarmupData {
     let command = xml_text(xml, "Command").unwrap_or_default();
+    // Task XML stores executable and arguments separately. Preserve their token
+    // boundary even when the executable path includes spaces without quotes.
+    let command = if command.contains(char::is_whitespace) && !command.starts_with('"') {
+        windows_quote(&command)
+    } else {
+        command
+    };
     let arguments = xml_text(xml, "Arguments").unwrap_or_default();
     let command = format!("{command} {arguments}").trim().to_string();
     let targets = parse_scheduled_targets(&split_windows_command(&command));
     let (interval_mins, cron) = parse_trigger(xml);
     ScheduleWarmupData {
+        scheduler_id: None,
+        fleet: None,
         enabled: task_enabled(xml),
         backend: Some(ScheduleBackend::Schtasks),
         task_name: Some(TASK_NAME.to_string()),
         interval_mins,
         cron,
         jitter_mins: targets.jitter_mins,
+        after_reset: targets.after_reset,
         all: targets.all,
         accounts: targets.accounts,
         next_run_at: None,
@@ -1252,7 +2371,7 @@ fn linux_enable(
         // the timer that was in place instead of leaving a broken one behind.
         let previous = UnitSnapshot::read(runtime)?;
         let rollback =
-            |error: CoreError| report_rollback(error, rollback_units(runtime, &previous));
+            |error: CoreError| report_rollback(error, || rollback_units(runtime, &previous));
         let data = match systemd_enable(runtime, plan, command) {
             Ok(data) => data,
             Err(error) => return Err(rollback(error)),
@@ -1268,10 +2387,9 @@ fn linux_enable(
         let previous = crontab_read(runtime)?;
         let data = crontab_enable(runtime, plan, command, previous.as_deref())?;
         if let Err(error) = systemd_remove(runtime) {
-            return Err(report_rollback(
-                error,
-                restore_crontab(runtime, previous.as_deref()),
-            ));
+            return Err(report_rollback(error, || {
+                restore_crontab(runtime, previous.as_deref())
+            }));
         }
         return Ok(data);
     }
@@ -1330,7 +2448,7 @@ fn systemd_remove(runtime: &dyn ScheduleRuntime) -> Result<bool, CoreError> {
     }
     match delete_units(runtime, &dir, systemd) {
         Ok(()) => Ok(true),
-        Err(error) => Err(report_rollback(error, previous.restore(runtime))),
+        Err(error) => Err(report_rollback(error, || previous.restore(runtime))),
     }
 }
 
@@ -1474,9 +2592,19 @@ fn rollback_units(runtime: &dyn ScheduleRuntime, previous: &UnitSnapshot) -> Res
 
 /// Report a failed transition together with a failed rollback, so the caller
 /// can see that the host may still be in the intermediate state.
-fn report_rollback(error: CoreError, rollback: Result<(), CoreError>) -> CoreError {
-    match rollback {
+fn report_rollback(
+    error: CoreError,
+    rollback: impl FnOnce() -> Result<(), CoreError>,
+) -> CoreError {
+    // The closure must not run if a native writer may still be alive.
+    if matches!(&error, CoreError::RecoveryRequired(_)) {
+        return error;
+    }
+    match rollback() {
         Ok(()) => error,
+        Err(rollback @ CoreError::RecoveryRequired(_)) => {
+            CoreError::RecoveryRequired(format!("{error} (rollback unconfirmed: {rollback})"))
+        }
         Err(rollback) => CoreError::CommandFailed(format!("{error} (rollback failed: {rollback})")),
     }
 }
@@ -1720,8 +2848,8 @@ fn systemd_status(runtime: &dyn ScheduleRuntime) -> Result<Option<ScheduleWarmup
                 "systemctl",
                 &["--user".into(), "is-enabled".into(), SYSTEMD_TIMER.into()],
                 None,
-            )
-            .is_ok_and(|output| output.success)
+            )?
+            .success
     } else {
         // The unit files are installed; without a user bus the timer state is
         // only knowable once the user session returns.
@@ -1732,12 +2860,15 @@ fn systemd_status(runtime: &dyn ScheduleRuntime) -> Result<Option<ScheduleWarmup
         .filter(|enabled| !enabled)
         .map(|_| LINGER_WARNING.to_string());
     Ok(Some(ScheduleWarmupData {
+        scheduler_id: None,
+        fleet: None,
         enabled,
         backend: Some(ScheduleBackend::SystemdUser),
         task_name: Some(SYSTEMD_TIMER.to_string()),
         interval_mins,
         cron,
         jitter_mins: targets.jitter_mins,
+        after_reset: targets.after_reset,
         all: targets.all,
         accounts: targets.accounts,
         next_run_at: None,
@@ -1877,12 +3008,15 @@ fn crontab_status(runtime: &dyn ScheduleRuntime) -> Result<ScheduleWarmupData, C
     let targets =
         parse_scheduled_targets(&command.as_deref().map(split_command).unwrap_or_default());
     Ok(ScheduleWarmupData {
+        scheduler_id: None,
+        fleet: None,
         enabled: true,
         backend: Some(ScheduleBackend::Crontab),
         task_name: Some(TASK_NAME.to_string()),
         interval_mins: None,
         cron,
         jitter_mins: targets.jitter_mins,
+        after_reset: targets.after_reset,
         all: targets.all,
         accounts: targets.accounts,
         next_run_at: None,
@@ -2077,6 +3211,47 @@ fn parse_cron_line(line: &str) -> Option<(String, String)> {
 
 struct RealRuntime;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeScheduleEffect {
+    ReadOnly,
+    Mutation,
+}
+
+/// Only the fixed read operations used by this module may treat a stopped
+/// timed-out client as an ordinary failure. Even a completely stopped write
+/// client cannot establish that the native task manager aborted its request.
+fn native_schedule_effect(program: &str, args: &[String], has_stdin: bool) -> NativeScheduleEffect {
+    let read_only = !has_stdin
+        && match program {
+            "systemctl" => {
+                args.first().is_some_and(|arg| arg == "--user")
+                    && args.get(1).is_some_and(|verb| {
+                        matches!(
+                            verb.as_str(),
+                            "show" | "show-environment" | "is-enabled" | "is-active"
+                        ) || args
+                            == [
+                                "--user",
+                                "list-jobs",
+                                "--no-pager",
+                                "--no-legend",
+                                "--plain",
+                            ]
+                    })
+            }
+            "schtasks.exe" => args
+                .first()
+                .is_some_and(|arg| arg.eq_ignore_ascii_case("/Query")),
+            "crontab" => args == ["-l"],
+            _ => false,
+        };
+    if read_only {
+        NativeScheduleEffect::ReadOnly
+    } else {
+        NativeScheduleEffect::Mutation
+    }
+}
+
 impl ScheduleRuntime for RealRuntime {
     fn platform(&self) -> SchedulePlatform {
         if cfg!(windows) {
@@ -2091,15 +3266,14 @@ impl ScheduleRuntime for RealRuntime {
     }
 
     fn home_dir(&self) -> Result<PathBuf, CoreError> {
-        std::env::home_dir().ok_or_else(|| {
-            CoreError::InvalidConfig("Cannot determine the user home directory".into())
-        })
+        Ok(crate::paths::os_home()?.canonicalize()?)
     }
 
     fn config_home(&self) -> Option<PathBuf> {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+        // Always use the OS principal's default systemd unit directory. The
+        // scope guard rejects a different explicit XDG directory rather than
+        // operating on a second set of unit files for the same user manager.
+        None
     }
 
     fn run(
@@ -2110,9 +3284,24 @@ impl ScheduleRuntime for RealRuntime {
     ) -> Result<RunOutput, CoreError> {
         let mut command = crate::process::command_for(OsStr::new(program));
         command.args(args);
+        #[cfg(unix)]
+        if program == "systemctl" {
+            // The per-UID scheduler is not selected by a caller-supplied bus
+            // or shell HOME. Set only this child, never the real user env.
+            command
+                .env("HOME", self.home_dir()?)
+                .env(
+                    "XDG_RUNTIME_DIR",
+                    format!("/run/user/{}", unsafe { libc::geteuid() }),
+                )
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("SYSTEMD_UNIT_PATH");
+        }
+        let effect = native_schedule_effect(program, args, stdin.is_some());
         match stdin {
-            Some(input) => self.run_with_stdin(program, command, input),
-            None => self.run_captured(program, command),
+            Some(input) => self.run_with_stdin(program, command, input, effect),
+            None => self.run_captured(program, command, effect),
         }
     }
 
@@ -2147,13 +3336,31 @@ impl ScheduleRuntime for RealRuntime {
         }
     }
 
-    fn lock_dir(&self) -> PathBuf {
-        // The scheduler is a per-user resource: two invocations with different
-        // `--data-dir` values must still serialize on one lock, so the default
-        // data directory is resolved independently of the caller's overrides.
-        Paths::resolve(PathOverrides::default())
-            .map(|paths| paths.data_dir)
-            .unwrap_or_else(|_| std::env::temp_dir().join("account-switcher"))
+    fn lock_dir(&self) -> Result<PathBuf, CoreError> {
+        principal_scheduler_root()
+    }
+
+    fn legacy_lock_dir(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        #[cfg(unix)]
+        let base = std::env::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+        base.map(|base| scheduler_root_from_base(&base, self.platform()))
+    }
+
+    fn verify_native_scope(&self) -> Result<(), CoreError> {
+        if self.platform() == SchedulePlatform::Linux {
+            let former_home = std::env::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+            let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let home = self.home_dir()?;
+            verify_linux_config_scope(&home, former_home.as_deref(), xdg_config.as_deref())?;
+            verify_linux_manager_scope(self, &home.join(".config/systemd/user"))?;
+        }
+        Ok(())
     }
 }
 
@@ -2169,8 +3376,9 @@ impl RealRuntime {
         &self,
         program: &str,
         command: std::process::Command,
+        effect: NativeScheduleEffect,
     ) -> Result<RunOutput, CoreError> {
-        self.run_captured_within(program, command, Instant::now() + COMMAND_TIMEOUT)
+        self.run_captured_within(program, command, Instant::now() + COMMAND_TIMEOUT, effect)
     }
 
     /// Capture both pipes under one deadline shared with the child's exit, so a
@@ -2180,6 +3388,7 @@ impl RealRuntime {
         program: &str,
         mut command: std::process::Command,
         deadline: Instant,
+        effect: NativeScheduleEffect,
     ) -> Result<RunOutput, CoreError> {
         use std::process::Stdio;
 
@@ -2187,21 +3396,27 @@ impl RealRuntime {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::process::background(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| start_error(program, error))?;
-        let (sender, receiver) = mpsc::channel();
-        spawn_reader(child.stdout.take(), Capture::Stdout, &sender);
-        spawn_reader(child.stderr.take(), Capture::Stderr, &sender);
-        drop(sender);
-        let status = wait_for(&mut child, program, deadline)?;
-        let captured = collect_capture(&receiver, 2, program, deadline, &mut child)?;
-        Ok(RunOutput {
-            success: status.success(),
-            stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
-        })
+        let mut child = start_scheduler_child(program, &mut command)?;
+        let result = (|| {
+            let (sender, receiver) = mpsc::channel();
+            spawn_reader(child.stdout.take(), Capture::Stdout, &sender, deadline);
+            spawn_reader(child.stderr.take(), Capture::Stderr, &sender, deadline);
+            drop(sender);
+            let status = wait_for(&mut child, program, deadline)?;
+            let captured = collect_capture(&receiver, 2, program, deadline)?;
+            child.finish()?;
+            if status.success() && !child.positive_completion() {
+                return Err(CoreError::CommandFailed(
+                    "Native scheduler root exited successfully but complete process-tree success was not confirmed".into()
+                ));
+            }
+            Ok(RunOutput {
+                success: status.success(),
+                stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+            })
+        })();
+        settle_scheduler_child(program, &mut child, effect, result)
     }
 
     fn run_with_stdin(
@@ -2209,8 +3424,15 @@ impl RealRuntime {
         program: &str,
         command: std::process::Command,
         input: &str,
+        effect: NativeScheduleEffect,
     ) -> Result<RunOutput, CoreError> {
-        self.run_with_stdin_within(program, command, input, Instant::now() + COMMAND_TIMEOUT)
+        self.run_with_stdin_within(
+            program,
+            command,
+            input,
+            Instant::now() + COMMAND_TIMEOUT,
+            effect,
+        )
     }
 
     fn run_with_stdin_within(
@@ -2219,62 +3441,143 @@ impl RealRuntime {
         mut command: std::process::Command,
         input: &str,
         deadline: Instant,
+        effect: NativeScheduleEffect,
     ) -> Result<RunOutput, CoreError> {
-        use std::{io::Write, process::Stdio};
+        use std::process::Stdio;
 
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        crate::process::background(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| start_error(program, error))?;
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| CoreError::Internal("Missing command stdin".into()))?;
-        let input = input.as_bytes().to_vec();
-        // The write shares the deadline: a reader that is gone must not leave
-        // this call blocked in `join`.
-        let (written, writer_done) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = pipe.write_all(&input);
-            // The pipe is closed before the report, so a child still waiting for
-            // EOF sees it even when the send below finds no receiver.
-            drop(pipe);
-            let _ = written.send(result);
-        });
-        let (sender, receiver) = mpsc::channel();
-        spawn_reader(child.stdout.take(), Capture::Stdout, &sender);
-        drop(sender);
-        let status = wait_for(&mut child, program, deadline)?;
-        // A write that never finished lost the input, and a failed write only
-        // means the child kept its own error when it exited non-zero after
-        // closing stdin early.
-        match writer_done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if status.success() || error.kind() != std::io::ErrorKind::BrokenPipe {
-                    crate::process::stop_tree(&mut child);
-                    return Err(CoreError::Io(error));
+        let mut child = start_scheduler_child(program, &mut command)?;
+        let result = (|| {
+            let mut pipe = child
+                .stdin
+                .take()
+                .ok_or_else(|| CoreError::Internal("Missing command stdin".into()))?;
+            let input = input.as_bytes().to_vec();
+            let (written, writer_done) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = write_scheduler_input(&mut pipe, &input, deadline);
+                // Close stdin before the report, so a child waiting for EOF
+                // sees it even when the receiver is no longer alive.
+                drop(pipe);
+                let _ = written.send(result);
+            });
+            let (sender, receiver) = mpsc::channel();
+            spawn_reader(child.stdout.take(), Capture::Stdout, &sender, deadline);
+            drop(sender);
+            let status = wait_for(&mut child, program, deadline)?;
+            match writer_done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(timeout_error(program));
+                }
+                Ok(Err(error)) => {
+                    if status.success() || error.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(CoreError::Io(error));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_error(program)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CoreError::Internal("Command stdin writer panicked".into()));
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                crate::process::stop_tree(&mut child);
-                return Err(timeout_error(program));
+            let captured = collect_capture(&receiver, 1, program, deadline)?;
+            child.finish()?;
+            if status.success() && !child.positive_completion() {
+                return Err(CoreError::CommandFailed(
+                    "Native scheduler root exited successfully but complete process-tree success was not confirmed".into()
+                ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                crate::process::stop_tree(&mut child);
-                return Err(CoreError::Internal("Command stdin writer panicked".into()));
+            Ok(RunOutput {
+                success: status.success(),
+                stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+                stderr: String::new(),
+            })
+        })();
+        settle_scheduler_child(program, &mut child, effect, result)
+    }
+}
+
+fn start_scheduler_child(
+    program: &str,
+    command: &mut std::process::Command,
+) -> Result<crate::process::ManagedChild, CoreError> {
+    use crate::process::SpawnFailure;
+    crate::process::spawn_background_cancellable(command).map_err(|failure| match failure {
+        SpawnFailure::NotStarted(error) => start_error(program, error),
+        SpawnFailure::Unknown(error) => CoreError::RecoveryRequired(format!(
+            "Could not confirm start of {program}: {error}. Inspect the original scheduler locally before retrying"
+        )),
+    })
+}
+
+/// A read-query timeout is an ordinary failed command only after confirmed
+/// tree cleanup. For a started write whose result is lost, even successful
+/// cleanup is not evidence that the external scheduler withdrew its request.
+fn settle_scheduler_child<T>(
+    program: &str,
+    child: &mut crate::process::ManagedChild,
+    effect: NativeScheduleEffect,
+    result: Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => match child.stop() {
+            Ok(()) if effect == NativeScheduleEffect::Mutation => {
+                Err(CoreError::RecoveryRequired(format!(
+                    "{error}; the original {program} client tree stopped, but the native scheduler may have changed or still be completing the request. Inspect the original scheduler locally before retrying"
+                )))
+            }
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(CoreError::RecoveryRequired(format!(
+                "{error}; {program} native process cleanup could not be confirmed ({cleanup}). Inspect the original scheduler locally before retrying"
+            ))),
+        },
+    }
+}
+
+/// Keep stdin delivery bounded too: on Unix an abandoned blocking writer
+/// must not keep delivering a crontab after the operation's deadline.
+fn write_scheduler_input(
+    pipe: &mut std::process::ChildStdin,
+    input: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::{io, os::fd::AsRawFd};
+        let mut input = input;
+        let fd = pipe.as_raw_fd();
+        // SAFETY: only this parent-owned pipe endpoint is set nonblocking.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        while !input.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match pipe.write(input) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => input = &input[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                Err(error) => return Err(error),
             }
         }
-        let captured = collect_capture(&receiver, 1, program, deadline, &mut child)?;
-        Ok(RunOutput {
-            success: status.success(),
-            stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-            stderr: String::new(),
-        })
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows owns the native Job tree and closes its pipes on stop.
+        let _ = deadline;
+        pipe.write_all(input)
     }
 }
 
@@ -2304,23 +3607,37 @@ struct Captured {
 /// Read a captured stream on its own thread, so a full pipe cannot stall the
 /// child while it is being waited for, and report the bytes to the collector.
 fn spawn_reader(
-    pipe: Option<impl std::io::Read + Send + 'static>,
+    pipe: Option<impl std::io::Read + crate::process::Pipe + Send + 'static>,
     stream: Capture,
     sender: &mpsc::Sender<(Capture, std::io::Result<Vec<u8>>)>,
+    deadline: Instant,
 ) {
-    use std::io::Read;
-
-    let Some(pipe) = pipe else {
-        return;
-    };
     let sender = sender.clone();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let read = pipe
-            .take(MAX_CAPTURED_OUTPUT + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sender.send((stream, read));
+        let result = (|| {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    match crate::process::read_ready(&mut pipe, &mut buf)? {
+                        Some(0) => break,
+                        Some(n) => {
+                            bytes.extend_from_slice(&buf[..n]);
+                            if bytes.len() as u64 > MAX_CAPTURED_OUTPUT {
+                                break;
+                            }
+                        }
+                        None => std::thread::sleep(remaining.min(Duration::from_millis(5))),
+                    }
+                }
+            }
+            Ok(bytes)
+        })();
+        let _ = sender.send((stream, result));
     });
 }
 
@@ -2334,7 +3651,6 @@ fn collect_capture(
     expected: usize,
     program: &str,
     deadline: Instant,
-    child: &mut std::process::Child,
 ) -> Result<Captured, CoreError> {
     let mut captured = Captured::default();
     for _ in 0..expected {
@@ -2342,14 +3658,19 @@ fn collect_capture(
         let (stream, bytes) = match received {
             Ok(received) => received,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                crate::process::stop_tree(child);
                 return Err(timeout_error(program));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(CoreError::Internal("Command output reader panicked".into()))
             }
         };
-        let bytes = bytes?;
+        let bytes = bytes.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                timeout_error(program)
+            } else {
+                CoreError::Io(error)
+            }
+        })?;
         if bytes.len() as u64 > MAX_CAPTURED_OUTPUT {
             return Err(CoreError::CommandFailed(format!(
                 "Command output exceeds {} MiB",
@@ -2368,21 +3689,20 @@ fn timeout_error(program: &str) -> CoreError {
     CoreError::CommandFailed(format!("{program} timed out"))
 }
 
-/// Wait for the child under the shared deadline, killing its process group when
-/// it overruns.
+/// Wait for the original owned child/tree under the shared deadline. The
+/// outer caller is responsible for bounded cancellation on every failure.
 fn wait_for(
-    child: &mut std::process::Child,
+    child: &mut crate::process::ManagedChild,
     program: &str,
     deadline: Instant,
 ) -> Result<std::process::ExitStatus, CoreError> {
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            crate::process::stop_tree(child);
             return Err(timeout_error(program));
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
         }
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }

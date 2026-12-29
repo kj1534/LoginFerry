@@ -203,10 +203,16 @@ pub struct StatusData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_version: Option<String>,
     pub providers: StatusProviders,
+    /// Present only for explicitly negotiated provider-isolated overview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_providers: Option<crate::IndependentProviderEvidence>,
     pub recovery_required: bool,
     pub pending_transactions: Vec<PendingTransaction>,
     pub services: Vec<ServiceHealth>,
     pub processes: Vec<ProcessHealth>,
+    /// Coarse, freshly observed CLI activity; older peers omit it (unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::maintenance_cli::CliActivitySnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_sessions: Vec<SessionSummary>,
 }
@@ -235,6 +241,51 @@ pub struct AgyStatus {
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linger_enabled: Option<bool>,
+    /// When present, AGY login and roster are unknown, not empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorInfo>,
+}
+
+/// The opt-in overview accepts only credential-related AGY failures.
+pub fn agy_status_error(code: &str) -> Option<ErrorInfo> {
+    use crate::error_codes as codes;
+    let message = match code {
+        codes::AGY_CREDENTIAL_SESSION_UNAVAILABLE => {
+            "Windows logon session cannot access AGY Credential Manager (os error 1312)"
+        }
+        codes::CREDENTIAL_INVALID => "AGY credentials could not be validated",
+        codes::PREFLIGHT_BLOCKED => "AGY credential storage is inconsistent or unavailable",
+        _ => return None,
+    };
+    Some(ErrorInfo {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        details: None,
+    })
+}
+
+#[cfg(test)]
+mod agy_status_tests {
+    use super::*;
+
+    #[test]
+    fn provider_errors_are_optional_and_only_known_credential_codes_are_accepted() {
+        let old: AgyStatus = serde_json::from_value(serde_json::json!({"active":"saved"})).unwrap();
+        assert!(old.error.is_none());
+        assert!(serde_json::to_value(old).unwrap().get("error").is_none());
+        assert!(agy_status_error("UNRECOGNIZED").is_none());
+        let error =
+            agy_status_error(crate::error_codes::AGY_CREDENTIAL_SESSION_UNAVAILABLE).unwrap();
+        let status = AgyStatus {
+            active: None,
+            linger_enabled: None,
+            error: Some(error.clone()),
+        };
+        let decoded: AgyStatus =
+            serde_json::from_value(serde_json::to_value(status).unwrap()).unwrap();
+        assert!(decoded.active.is_none());
+        assert_eq!(decoded.error, Some(error));
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +391,8 @@ struct RawJobBinding {
     #[serde(default)]
     codex_home: Option<String>,
     #[serde(default)]
+    codex_owner: Option<String>,
+    #[serde(default)]
     sub: Option<String>,
     #[serde(default)]
     credential_id: Option<String>,
@@ -357,6 +410,10 @@ pub struct JobBinding {
     pub provider: AccountProvider,
     pub alias: String,
     pub home_dir: String,
+    /// Stable Codex account owner at the first verified job dispatch.
+    /// Missing on legacy bindings; do not infer it from a later login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +437,7 @@ impl From<RawJobBinding> for JobBinding {
             provider: raw.provider,
             alias: raw.alias,
             home_dir,
+            codex_owner: raw.codex_owner,
             sub: raw.sub,
             credential_id: raw.credential_id,
             created_at: raw.created_at,
@@ -401,10 +459,36 @@ pub struct AccountsListData {
     pub accounts: Vec<AccountEntry>,
 }
 
+/// Relationship of the live shared login to the target machine's saved account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginSaveState {
+    Unsaved,
+    Saved,
+    Changed,
+    AccountOnly,
+    PendingReauth,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountEntry {
     pub provider: AccountProvider,
     pub alias: String,
+    /// Stable local identity for binding a persisted quota observation. Not a credential digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_identity: Option<String>,
+    /// Stable, verified target of an exact saved-account reauthorization. Not a quota observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reauth_identity: Option<String>,
+    /// A newly authorized saved grant has not yet been applied to the shared login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reauth_pending: Option<bool>,
+    /// Omitted when the source is ambiguous, not the shared live login, or predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_save_state: Option<LoginSaveState>,
+    /// Short-lived host/profile-scoped version precondition; not an authorization or a reusable grant fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_save_binding: Option<String>,
     pub scope: Option<AccountScope>,
     pub codex_home: Option<String>,
     pub email: Option<String>,
@@ -413,10 +497,145 @@ pub struct AccountEntry {
     pub auth_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Optional local user-provided note for the exact project ID; not a cloud display-name lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedLoginIntent {
+    New,
+    Reauthorize(String),
+    /// Explicit AGY billing/route selection. None requires a new alias; Some
+    /// must equal the existing AGY credential identity (not an OAuth secret).
+    Agy {
+        billing: AgyLoginBilling,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_identity: Option<String>,
+    },
+    /// Establish a distinct AGY GCP credential slot, same verified account/project,
+    /// explicitly different region. The requested alias is always new.
+    AgyRegion {
+        billing: AgyLoginBilling,
+        source_identity: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyLoginBilling {
+    Subscription,
+    Gcp {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+    },
+}
+
+impl AgyLoginBilling {
+    /// Safe explicit identifiers for the native interactive route. This only
+    /// validates the intent, not whether a GCP project or entitlement exists.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Subscription => true,
+            Self::Gcp {
+                project_id,
+                location,
+            } => {
+                valid_agy_project_id(project_id)
+                    && location.as_deref().is_none_or(|value| {
+                        ["global", "us", "eu"]
+                            .iter()
+                            .any(|allowed| value.eq_ignore_ascii_case(allowed))
+                    })
+            }
+        }
+    }
+
+    /// Compare confirmed native billing metadata to the exact selected route.
+    /// A missing auth method/project/location must never be guessed.
+    pub fn matches(
+        &self,
+        auth_method: Option<&str>,
+        project_id: Option<&str>,
+        location: Option<&str>,
+    ) -> bool {
+        self.is_valid()
+            && match self {
+                Self::Subscription => auth_method == Some("consumer") && project_id.is_none(),
+                Self::Gcp {
+                    project_id: expected,
+                    location: region,
+                } => {
+                    matches!(auth_method, Some("gcp" | "business"))
+                        && project_id == Some(expected.as_str())
+                        && region.as_deref().is_none_or(|wanted| {
+                            location.is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+                        })
+                }
+            }
+    }
+}
+
+pub fn valid_agy_project_id(project_id: &str) -> bool {
+    (1..=128).contains(&project_id.len())
+        && project_id.as_bytes()[0].is_ascii_alphanumeric()
+        && project_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+/// Human note stored locally, not sent to the cloud. Limit byte size and reject control characters.
+pub fn valid_agy_project_note(note: &str) -> bool {
+    !note.is_empty()
+        && note.len() <= 256
+        && note.trim() == note
+        && !note.chars().any(char::is_control)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyLoginReceipt {
+    pub attempt: String,
+    pub alias: String,
+    pub credential_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
+    pub auth_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub saved_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyLoginReceiptData {
+    pub attempt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<AgyLoginReceipt>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyProjectNoteData {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+}
+
+/// Structural UUID check for an expected AGY credential identity. Exact
+/// equality with the currently registered native identity is required separately.
+pub fn valid_agy_credential_identity(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,12 +646,35 @@ pub struct AccountActionData {
     pub scope: Option<AccountScope>,
     pub previous_alias: Option<String>,
     pub verified: Option<bool>,
+    /// Stable identity of a Codex account written by this native login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_identity: Option<String>,
+    /// Exact account aliases saved by an import. Older CLIs omit this receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_aliases: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_required: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_email: Option<String>,
+}
+
+/// One-time duplicate grant diagnostic. Proofs are challenge-specific and
+/// must not be logged, stored, or used as account identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexGrantAuditData {
+    pub slots: Vec<CodexGrantAuditSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexGrantAuditSlot {
+    pub alias: String,
+    pub scope: AccountScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,9 +757,68 @@ pub enum ScheduleBackend {
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A reviewed headless Codex target. Only stable owner and canonical-home
+/// digests cross the request; neither authorization data nor raw paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmupTargetExpectation {
+    pub alias: String,
+    pub owner: String,
+    pub home_sha256: String,
+}
+
+pub const MAX_WARMUP_TARGETS_JSON_BYTES: usize = 16 * 1024;
+
+pub fn valid_warmup_target_expectations(targets: &[WarmupTargetExpectation]) -> bool {
+    let digest = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    !targets.is_empty()
+        && targets.len() <= 256
+        && targets.iter().enumerate().all(|(i, t)| {
+            !t.alias.is_empty()
+                && t.alias.len() <= 120
+                && !t.alias.starts_with('-')
+                && t.alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && !matches!(
+                    t.alias.to_ascii_lowercase().as_str(),
+                    "." | ".." | "active" | "default"
+                )
+                && digest(&t.owner)
+                && digest(&t.home_sha256)
+                && !targets[..i]
+                    .iter()
+                    .any(|other| other.alias.eq_ignore_ascii_case(&t.alias))
+        })
+}
+
+pub fn parse_warmup_target_expectations(json: &str) -> Option<Vec<WarmupTargetExpectation>> {
+    if json.len() > MAX_WARMUP_TARGETS_JSON_BYTES {
+        return None;
+    }
+    let targets: Vec<_> = serde_json::from_str(json).ok()?;
+    valid_warmup_target_expectations(&targets).then_some(targets)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleWarmupData {
+    /// Non-secret scheduler identity for compare-and-set enrollment; absent on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_id: Option<String>,
+    /// Present after this host explicitly joins a single-authority warmup group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<WarmupFleet>,
+    /// The native trigger checks previously observed 5-hour reset events.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub after_reset: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub jitter_mins: u32,
     pub enabled: bool,
@@ -541,6 +842,12 @@ pub struct ScheduleWarmupData {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmupFleet {
+    pub instance: String,
+    pub authority: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,6 +940,205 @@ pub struct BackupData {
     pub accounts: usize,
     pub skipped: usize,
     pub restored: usize,
+    /// Per-grant AGY result, absent from older clients and aggregate-only providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<BackupItemDetail>,
+    /// Exact Codex desktop/isolated slot outcomes (new readers only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_details: Vec<CodexBackupItemDetail>,
+}
+
+impl BackupData {
+    pub fn codex_restore_partial(&self) -> bool {
+        self.provider == AccountProvider::Codex
+            && self.codex_details.iter().any(|item| {
+                matches!(
+                    item.decision,
+                    CodexBackupItemDecision::Unknown | CodexBackupItemDecision::Unexecuted
+                )
+            })
+    }
+    /// Confirm that a restore receipt addresses the reviewed archive rows.
+    /// A new or differently classified target may never be reported as a
+    /// confirmed restored item from an older preview. This is display/admission
+    /// binding, not a replacement for a future CLI lock-held preview CAS.
+    pub fn codex_matches_preview(&self, checked: &Self) -> bool {
+        use CodexBackupItemDecision as D;
+        if !checked.codex_report_valid(true)
+            || !self.codex_report_valid(false)
+            || self.name != checked.name
+            || self.created_at != checked.created_at
+            || self.accounts != checked.accounts
+        {
+            return false;
+        }
+        self.codex_details
+            .iter()
+            .zip(&checked.codex_details)
+            .all(|(actual, preview)| {
+                actual.index == preview.index
+                    && actual.scope == preview.scope
+                    && actual.alias == preview.alias
+                    && match actual.decision {
+                        D::Restored => {
+                            preview.decision == D::WouldRestore && actual.reason == preview.reason
+                        }
+                        D::Unknown => preview.decision == D::WouldRestore,
+                        _ => true,
+                    }
+            })
+    }
+    /// Validate the complete Codex report, not merely aggregate counts. An old
+    /// response with no detail cannot authorize a new restore in a new GUI.
+    pub fn codex_report_valid(&self, preview: bool) -> bool {
+        use CodexBackupItemDecision as D;
+        use CodexBackupItemReason as R;
+        if self.provider != AccountProvider::Codex
+            || self.codex_details.len() != self.accounts
+            || self.skipped > self.accounts
+            || !self.details.is_empty()
+        {
+            return false;
+        }
+        if !self.codex_details.iter().enumerate().all(|(i, item)| {
+            item.index == i + 1
+                && match item.decision {
+                    D::WouldRestore => {
+                        preview && matches!(item.reason, R::MissingSlot | R::RemovedSlotVerified)
+                    }
+                    D::Restored => {
+                        !preview && matches!(item.reason, R::MissingSlot | R::RemovedSlotVerified)
+                    }
+                    D::Skipped => item.reason == R::AlreadyPresent,
+                    D::Conflict => matches!(
+                        item.reason,
+                        R::AliasConflict
+                            | R::DirectoryUnverified
+                            | R::RemovedGrantChanged
+                            | R::DuplicateIdentity
+                            | R::SharedGrant
+                            | R::ArchiveGrantConflict
+                            | R::InvalidCredential
+                            | R::TargetUnavailable
+                    ),
+                    D::Unknown => !preview && item.reason == R::WriteUnconfirmed,
+                    D::Unexecuted => {
+                        !preview
+                            && matches!(
+                                item.reason,
+                                R::EarlierWriteUnconfirmed
+                                    | R::EarlierTargetBlocked
+                                    | R::TargetUnavailable
+                                    | R::ActiveProcess
+                                    | R::TargetChanged
+                            )
+                    }
+                }
+        }) {
+            return false;
+        }
+        let count = self
+            .codex_details
+            .iter()
+            .filter(|item| {
+                if preview {
+                    item.decision == D::WouldRestore
+                } else {
+                    item.decision == D::Restored
+                }
+            })
+            .count();
+        (if preview {
+            self.restored == 0
+        } else {
+            self.restored == count
+        }) && self.skipped.checked_add(count) == Some(self.accounts)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexBackupItemDetail {
+    pub index: usize,
+    /// Display alias only; potentially identifying aliases are withheld.
+    pub alias: String,
+    pub scope: AccountScope,
+    pub decision: CodexBackupItemDecision,
+    pub reason: CodexBackupItemReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexBackupItemDecision {
+    WouldRestore,
+    Restored,
+    Skipped,
+    Conflict,
+    Unexecuted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexBackupItemReason {
+    MissingSlot,
+    RemovedSlotVerified,
+    AlreadyPresent,
+    AliasConflict,
+    DirectoryUnverified,
+    RemovedGrantChanged,
+    DuplicateIdentity,
+    SharedGrant,
+    ArchiveGrantConflict,
+    InvalidCredential,
+    TargetUnavailable,
+    ActiveProcess,
+    TargetChanged,
+    WriteUnconfirmed,
+    EarlierWriteUnconfirmed,
+    EarlierTargetBlocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupItemDetail {
+    /// One-based position in the authenticated archive, including redacted aliases.
+    pub index: usize,
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub decision: BackupItemDecision,
+    pub reason: BackupItemReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupItemDecision {
+    WouldRestore,
+    Restored,
+    Skipped,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupItemReason {
+    MissingSlot,
+    AlternateGrant,
+    IndependentUnverifiedSlot,
+    DuplicateGrant,
+    PendingRotation,
+    GrantIdentityConflict,
+    GrantRouteConflict,
+    UnverifiedIdentityConflict,
+    AliasConflict,
+    IdentityMismatch,
+    InvalidCredential,
+    AccountStateConflict,
+    RevokedRoute,
+    RoutePreferenceConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,6 +1170,102 @@ pub struct DesktopResumeCandidate {
 pub struct DesktopResumeData {
     pub thread_id: String,
     pub turn_id: String,
-    /// False means the process was launched but no new turn has been observed.
+    /// True only after the exact new follow-up turn is observed. False is
+    /// not proof that a native process was launched.
     pub confirmed: bool,
+    /// New device-side supervision evidence. Older responses may omit it;
+    /// callers must not infer a successful launch from that absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_state: Option<crate::DesktopResumeDispatchState>,
+    /// False: this operation cannot positively prove old grant reuse, even
+    /// if the standalone native process exits or its follow-up becomes visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_release_eligible: Option<bool>,
+}
+
+#[cfg(test)]
+mod agy_login_billing_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exact_billing_selection_and_credential_shape_are_explicit_and_legacy_wire_stays_stable() {
+        let sub = AgyLoginBilling::Subscription;
+        assert!(sub.is_valid());
+        assert!(sub.matches(Some("consumer"), None, None));
+        assert!(!sub.matches(None, None, None));
+        assert!(!sub.matches(Some("consumer"), Some(""), None));
+        assert!(!sub.matches(Some("business"), None, None));
+        let gcp = AgyLoginBilling::Gcp {
+            project_id: "test-project".into(),
+            location: Some("EU".into()),
+        };
+        assert!(gcp.is_valid());
+        assert!(gcp.matches(Some("gcp"), Some("test-project"), Some("eu")));
+        assert!(gcp.matches(Some("business"), Some("test-project"), Some("EU")));
+        assert!(!gcp.matches(Some("gcp"), Some("TEST-project"), Some("eu")));
+        assert!(!gcp.matches(Some("gcp"), Some("test-project"), None));
+        assert!(!gcp.matches(Some("gcp"), Some("test-project"), Some("us")));
+        assert!(!gcp.matches(Some("consumer"), Some("test-project"), Some("eu")));
+        assert!(!gcp.matches(None, Some("test-project"), Some("eu")));
+        for name in [
+            "",
+            "--test",
+            "unsafe project",
+            "project/dir",
+            "project|command",
+            "项目",
+        ] {
+            assert!(!AgyLoginBilling::Gcp {
+                project_id: name.into(),
+                location: None
+            }
+            .is_valid());
+        }
+        assert!(!AgyLoginBilling::Gcp {
+            project_id: "test-project".into(),
+            location: Some(String::new())
+        }
+        .is_valid());
+        for invalid in [
+            "",
+            "1234567812344321abcd1234567890ab",
+            "12345678-1234-4321-abcd-1234567890ag",
+            "1234567-81234-4321-abcd-1234567890ab",
+        ] {
+            assert!(!valid_agy_credential_identity(invalid));
+        }
+        let id = "12345678-1234-4321-abcd-1234567890ab";
+        assert!(valid_agy_credential_identity(id));
+        assert_eq!(
+            serde_json::to_value(SharedLoginIntent::New).unwrap(),
+            json!("new")
+        );
+        assert_eq!(
+            serde_json::to_value(SharedLoginIntent::Reauthorize("owner".into())).unwrap(),
+            json!({"reauthorize":"owner"})
+        );
+        let new = SharedLoginIntent::Agy {
+            billing: sub,
+            expected_identity: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&new).unwrap(),
+            json!({"agy":{"billing":"subscription"}})
+        );
+        assert_eq!(
+            serde_json::from_value::<SharedLoginIntent>(json!({"agy":{"billing":"subscription"}}))
+                .unwrap(),
+            new
+        );
+        let reauth = SharedLoginIntent::Agy {
+            billing: gcp,
+            expected_identity: Some(id.into()),
+        };
+        assert_eq!(
+            serde_json::from_value::<SharedLoginIntent>(serde_json::to_value(&reauth).unwrap())
+                .unwrap(),
+            reauth
+        );
+    }
 }

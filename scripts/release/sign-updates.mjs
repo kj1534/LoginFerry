@@ -11,8 +11,8 @@ function decode(text) {
 }
 
 // Tauri 2 uses a Minisign ED (prehashed) signature and signs its trusted comment separately.
-// Check both before a manifest can be uploaded. The app verifies them again with Tauri.
-export function verifyUpdate(payload, signature, publicKey, version) {
+// Check both before a manifest can be uploaded. The native app verifies them again with minisign-verify.
+export function verifyUpdate(payload, signature, publicKey, version, file) {
   const [, key] = decode(publicKey.trim()).toString().split(/\r?\n/);
   const [, body, trusted, seal] = decode(signature.trim()).toString().split(/\r?\n/);
   const pk = decode(key), packet = decode(body);
@@ -24,6 +24,10 @@ export function verifyUpdate(payload, signature, publicKey, version) {
   const versions = comment?.split("\t").filter(item => item.startsWith("version:"));
   if (versions?.length !== 1 || versions[0] !== "version:" + version) {
     throw Error("Signed version does not match the desktop version");
+  }
+  const filenames = comment?.split("\t").filter(item => item.startsWith("file:"));
+  if (filenames?.length !== 1 || filenames[0] !== "file:" + file) {
+    throw Error("Signed filename does not match the installer");
   }
   const keyObject = createPublicKey({
     format: "der", type: "spki",
@@ -52,7 +56,7 @@ export function updateManifest({ version, repo, arch, installers, publicKey }) {
   const platforms = {};
   for (const { file, signature, data } of installers) {
     const target = base + (file.endsWith(".msi") ? "-msi" : "-nsis");
-    verifyUpdate(data, signature, publicKey, version);
+    verifyUpdate(data, signature, publicKey, version, file);
     platforms[target] = { signature, url: "https://github.com/" + repo + "/releases/download/v" + version + "/" + file };
   }
   platforms[base] = platforms[base + "-nsis"];
@@ -65,9 +69,9 @@ async function sign(directory, repo) {
       !publicKey?.trim() || !repo || endpoint !== "https://github.com/" + repo + "/releases/latest/download/latest.json") {
     throw Error("Set the Tauri signing key, password, public key and matching release endpoint");
   }
-  const require = createRequire(new URL("../../apps/desktop/package.json", import.meta.url));
+  const require = createRequire(new URL("./package.json", import.meta.url));
   const cli = require("@tauri-apps/cli");
-  const { version } = require("./src-tauri/tauri.conf.json");
+  const { version } = require("../../apps/desktop-native/installer/tauri.conf.json");
   const expected = JSON.parse(readFileSync(join(directory, "update-config.json"), "utf8"));
   if (expected.version !== version || expected.pubkey !== publicKey.trim() || expected.endpoint !== endpoint) {
     throw Error("The signed source differs from the build configuration");

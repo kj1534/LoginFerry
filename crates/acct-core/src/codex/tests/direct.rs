@@ -3,6 +3,75 @@ use crate::codex::{headless::Headless, quota::direct::query_with};
 use acct_protocol::{error_codes as codes, CodexQuotaSource};
 
 #[test]
+fn malformed_usage_is_never_promoted_to_a_full_reset_window() {
+    let f = Fixture::new(StateBackend::Json);
+    for percent in [json!(-1), json!(101), json!(0), json!(100)] {
+        let rows = query_with(Some(&f.service), None, &["Beta".into()], Duration::from_secs(5),
+            |_, _, _, _| Ok(json!({
+                "rate_limit": {"allowed":true,
+                    "primary_window":{"used_percent":percent,"limit_window_seconds":18000,"reset_after_seconds":18000},
+                    "secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":10000}}
+            }))).unwrap();
+        let actual = rows[0].windows.five_hour.as_ref().map(|w| w.remaining_pct);
+        match percent.as_i64().unwrap() {
+            0 => assert_eq!(actual, Some(100.0)),
+            100 => assert_eq!(actual, Some(0.0)),
+            _ => assert_eq!(actual, None),
+        }
+        assert_eq!(
+            rows[0].windows.seven_day.as_ref().unwrap().remaining_pct,
+            90.0
+        );
+    }
+}
+
+#[test]
+fn invalid_reset_at_and_contradictory_limits_cannot_certify_a_reset() {
+    let f = Fixture::new(StateBackend::Json);
+    for invalid in [
+        json!({"reset_at":"invalid"}),
+        json!({"reset_at":i64::MAX}),
+        json!({"reset_after_seconds":-1}),
+        json!({"reset_after_seconds":"1"}),
+    ] {
+        let mut primary = json!({"used_percent":0,"limit_window_seconds":18000});
+        primary
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        let rows = query_with(
+            Some(&f.service),
+            None,
+            &["Beta".into()],
+            Duration::from_secs(5),
+            |_, _, _, _| {
+                Ok(json!({
+                    "rate_limit":{"allowed":true,"primary_window":primary,
+                        "secondary_window":{"used_percent":10,"limit_window_seconds":604800}}
+                }))
+            },
+        )
+        .unwrap();
+        assert!(rows[0].windows.five_hour.is_none());
+    }
+    let rows = query_with(
+        Some(&f.service),
+        None,
+        &["Beta".into()],
+        Duration::from_secs(5),
+        |_, _, _, _| {
+            Ok(json!({
+                "rate_limit":{"allowed":true,"limit_reached":true,
+                    "primary_window":{"used_percent":0,"limit_window_seconds":18000},
+                    "secondary_window":{"used_percent":10,"limit_window_seconds":604800}}
+            }))
+        },
+    )
+    .unwrap();
+    assert_eq!(rows[0].ordinary_usage_allowed, Some(false));
+}
+
+#[test]
 fn direct_saved_account_uses_only_its_snapshot_and_never_installs_a_login() {
     let f = Fixture::new(StateBackend::Json);
     let before = f.targets();
@@ -28,6 +97,7 @@ fn direct_saved_account_uses_only_its_snapshot_and_never_installs_a_login() {
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row.alias, "Beta");
+    assert_eq!(row.quota_identity.as_deref(), Some(f.b.as_str()));
     assert_eq!(row.source, CodexQuotaSource::LiveHttp);
     assert_eq!(row.ordinary_usage_allowed, Some(false));
     assert_eq!(row.plan.as_deref(), Some("pro"));

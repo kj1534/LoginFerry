@@ -7,8 +7,10 @@
 pub mod chrome;
 pub mod client;
 pub mod discovery;
+mod evidence;
 pub mod fleet;
 pub mod install;
+pub mod peer_bootstrap;
 pub mod process;
 pub mod redact;
 pub mod terminal;
@@ -166,6 +168,9 @@ pub struct ExecRequest {
     pub acct_bin: Option<PathBuf>,
     /// Timeout for this call; `None` uses [`DEFAULT_TIMEOUT_SECS`].
     pub timeout_secs: Option<u64>,
+    // Only typed LocalTransport user-requested application start/resume may
+    // hand off a specific descendant. Arbitrary invocations remain bounded.
+    pub(crate) local_handoff: bool,
 }
 
 impl ExecRequest {
@@ -174,6 +179,7 @@ impl ExecRequest {
             args: args.into_iter().map(Into::into).collect(),
             acct_bin: None,
             timeout_secs: None,
+            local_handoff: false,
         }
     }
 
@@ -266,6 +272,13 @@ pub enum TransportError {
     MissingReleaseAsset(String),
     #[error("could not open a terminal: {0}")]
     TerminalFailed(String),
+    /// A typed client attempted a call; retain bounded, redacted receipt evidence.
+    #[error("{error}")]
+    Call {
+        #[source]
+        error: Box<TransportError>,
+        evidence: Vec<evidence::CallEvidence>,
+    },
 }
 
 impl From<io::Error> for TransportError {
@@ -275,6 +288,37 @@ impl From<io::Error> for TransportError {
 }
 
 impl TransportError {
+    /// Original kind for callers which classify transport failures.
+    pub fn root_cause(&self) -> &Self {
+        match self {
+            Self::Call { error, .. } => error.root_cause(),
+            error => error,
+        }
+    }
+
+    pub fn evidence(&self) -> &[evidence::CallEvidence] {
+        match self {
+            Self::Call { evidence, .. } => evidence,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn with_evidence(self, mut prior: Vec<evidence::CallEvidence>) -> Self {
+        match self {
+            Self::Call { error, evidence } => {
+                prior.extend(evidence);
+                Self::Call {
+                    error,
+                    evidence: prior,
+                }
+            }
+            error => Self::Call {
+                error: Box::new(error),
+                evidence: prior,
+            },
+        }
+    }
+
     pub fn invalid_target(message: impl AsRef<str>) -> Self {
         Self::InvalidTarget(redact::redact_text(message.as_ref(), &[]))
     }
@@ -291,11 +335,27 @@ impl TransportError {
     }
 
     pub(crate) fn command_failed(message: impl AsRef<str>, output: &ExecOutput) -> Self {
-        Self::CommandFailed {
-            message: redact::redact_text(message.as_ref(), &[]),
+        // The general redactor deliberately hides values following "key",
+        // including words in SSH diagnostics. Retain the typed trust reason
+        // from the raw stream before redaction, never the raw reason text.
+        let message = message.as_ref();
+        let trust = if message == "SSH connection failed" {
+            evidence::ssh_boundary_error(output.exit_code, &String::from_utf8_lossy(&output.stderr))
+        } else {
+            None
+        };
+        let error = Self::CommandFailed {
+            message: redact::redact_text(message, &[]),
             exit_code: output.exit_code,
             stdout: output.stdout_text(),
             stderr: output.stderr_text(),
+        };
+        if let Some((code, message)) = trust {
+            let mut proof = evidence::CallEvidence::failed_attempt(None, &error, false);
+            proof.error = Some(evidence::fixed_error(code, message));
+            error.with_evidence(vec![proof])
+        } else {
+            error
         }
     }
 
@@ -312,7 +372,7 @@ impl TransportError {
             stdout: None,
             stderr: None,
         };
-        match self {
+        match self.root_cause() {
             Self::Protocol { stderr, .. } => details.stderr = excerpt(stderr),
             Self::CommandFailed {
                 exit_code,
@@ -335,7 +395,22 @@ impl TransportError {
             Self::InvalidTarget(message) => Self::invalid_target(message),
             Self::Io(message) => Self::Io(redact::redact_text(&message, &[])),
             Self::Protocol { message, stderr } => Self::protocol(message, stderr),
+            Self::CommandFailed {
+                message,
+                exit_code,
+                stdout,
+                stderr,
+            } => Self::CommandFailed {
+                message: redact::redact_text(&message, &[]),
+                exit_code,
+                stdout: redact::redact_text(&stdout, &[]),
+                stderr: redact::redact_text(&stderr, &[]),
+            },
             Self::TerminalFailed(message) => Self::terminal_failed(message),
+            Self::Call { error, evidence } => Self::Call {
+                error: Box::new(error.redacted()),
+                evidence,
+            },
             error => error,
         }
     }
@@ -380,9 +455,37 @@ pub trait Transport: Send + Sync {
         Err(TransportError::UnsupportedTarget)
     }
 
+    /// Read the scoped preflight and its negotiated, strictly trusted SSH server
+    /// key trace. No generic shell fallback is permitted for peer bootstrap.
+    #[doc(hidden)]
+    fn exec_peer_scope_probe(
+        &self,
+        _target: &NodeTarget,
+        _script: &str,
+        _timeout_secs: u64,
+    ) -> Result<peer_bootstrap::SshScopeReply, TransportError> {
+        Err(TransportError::UnsupportedTarget)
+    }
+
+    /// Only the peer module can construct the opaque scoped command. Its payload
+    /// is withheld until readiness and the same negotiated SSH keys are verified.
+    #[doc(hidden)]
+    fn exec_peer_with_stdin(
+        &self,
+        _target: &NodeTarget,
+        _command: &peer_bootstrap::PeerStdinCommand,
+        _stdin: &[u8],
+        _timeout_secs: u64,
+    ) -> Result<ExecOutput, TransportError> {
+        Err(TransportError::UnsupportedTarget)
+    }
+
     /// Run a trusted shell command on `target`, feeding `stdin` to it.
     ///
-    /// Only the release installer uses this: the script is a constant owned by this crate and
+    /// Only the release installer and the bounded peer SSH bootstrap use this:
+    /// scripts are fixed, internally constructed operations. Input is an archive/binary
+    /// or an exact one-time invitation, not shell syntax.
+    ///
     /// `stdin` is either the `acct` binary or its base64 encoding, never shell syntax.
     fn exec_script_with_stdin(
         &self,
@@ -493,7 +596,12 @@ impl LocalTransport {
         let program = self.resolve(request.acct_bin.as_deref())?;
         let mut command = process::hidden_command(&program);
         command.args(&request.args);
-        process::run(command, request.resolved_timeout_secs())
+        if request.local_handoff {
+            process::run_with_local_handoff(command, request.resolved_timeout_secs())
+        } else {
+            command.env_remove("LOGIN_FERRY_LOCAL_HANDOFF");
+            process::run(command, request.resolved_timeout_secs())
+        }
     }
 }
 
@@ -505,7 +613,9 @@ impl Transport for LocalTransport {
     ) -> Result<ExecOutput, TransportError> {
         let program = self.resolve(request.acct_bin.as_deref())?;
         let mut command = process::hidden_command(&program);
-        command.args(&request.args);
+        command
+            .args(&request.args)
+            .env_remove("LOGIN_FERRY_LOCAL_HANDOFF");
         process::run_with_stdin(command, input, request.resolved_timeout_secs())
     }
 
@@ -872,6 +982,63 @@ impl Transport for SshTransport {
         process::run(command, timeout_secs)
     }
 
+    fn exec_peer_scope_probe(
+        &self,
+        target: &NodeTarget,
+        script: &str,
+        timeout_secs: u64,
+    ) -> Result<peer_bootstrap::SshScopeReply, TransportError> {
+        let args = Self::script_arguments(target, script)?;
+        let trace = process::SshKeyTrace::new()?;
+        let mut command = process::hidden_command(self.program());
+        command
+            .arg("-E")
+            .arg(trace.path())
+            .arg("-o")
+            .arg("LogLevel=DEBUG1")
+            .args(args);
+        let mut output = process::run(command, timeout_secs)?;
+        let host_keys = trace
+            .host_keys()
+            .filter(|keys| !keys.is_empty())
+            .ok_or_else(|| {
+                TransportError::invalid_target("Could not bind the negotiated SSH server identity")
+            })?;
+        output.stderr.clear();
+        Ok(peer_bootstrap::SshScopeReply { output, host_keys })
+    }
+
+    fn exec_peer_with_stdin(
+        &self,
+        target: &NodeTarget,
+        scoped: &peer_bootstrap::PeerStdinCommand,
+        stdin: &[u8],
+        timeout_secs: u64,
+    ) -> Result<ExecOutput, TransportError> {
+        if target != scoped.target() {
+            return Err(TransportError::invalid_target(
+                "The scoped SSH target changed",
+            ));
+        }
+        let args = Self::script_arguments(target, scoped.script())?;
+        let trace = process::SshKeyTrace::new()?;
+        let mut command = process::hidden_command(self.program());
+        command
+            .arg("-E")
+            .arg(trace.path())
+            .arg("-o")
+            .arg("LogLevel=DEBUG1")
+            .args(args);
+        process::run_after_ready(
+            command,
+            scoped.ready(),
+            scoped.host_keys(),
+            Some(process::TraceEvidence::Local(&trace)),
+            stdin,
+            timeout_secs,
+        )
+    }
+
     fn exec_script_with_stdin(
         &self,
         target: &NodeTarget,
@@ -1113,6 +1280,26 @@ impl Transport for MultiTransport {
             NodeTarget::Wsl { .. } => self.wsl.exec_script(target, script, timeout_secs),
             NodeTarget::Ssh { .. } => self.ssh.exec_script(target, script, timeout_secs),
         }
+    }
+
+    fn exec_peer_scope_probe(
+        &self,
+        target: &NodeTarget,
+        script: &str,
+        timeout_secs: u64,
+    ) -> Result<peer_bootstrap::SshScopeReply, TransportError> {
+        self.ssh.exec_peer_scope_probe(target, script, timeout_secs)
+    }
+
+    fn exec_peer_with_stdin(
+        &self,
+        target: &NodeTarget,
+        command: &peer_bootstrap::PeerStdinCommand,
+        stdin: &[u8],
+        timeout_secs: u64,
+    ) -> Result<ExecOutput, TransportError> {
+        self.ssh
+            .exec_peer_with_stdin(target, command, stdin, timeout_secs)
     }
 
     fn exec_script_with_stdin(

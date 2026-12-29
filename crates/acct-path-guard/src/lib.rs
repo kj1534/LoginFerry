@@ -157,3 +157,7 @@ pub fn is_config(path: &Path) -> bool {
         name.eq_ignore_ascii_case("config.toml")
     })
 }
+#[cfg(windows)]
+mod atomic_replace;
+#[cfg(windows)]
+pub use atomic_replace::{retry_atomic_replace, AtomicTempCleanup, RETAINED_TEMP_HINT};
