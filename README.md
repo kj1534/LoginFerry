@@ -37,7 +37,7 @@ acct --json quota codex --direct --scope desktop --account personal
 ```powershell
 cargo --config build.incremental=false fmt --all -- --check
 cargo --config build.incremental=false clippy --workspace --all-targets --locked -- -D warnings
-cargo --config build.incremental=false test --workspace --locked
+cargo --config build.incremental=false test --workspace --locked -- --test-threads=1
 node --test scripts/cospan/agy-bin.test.mjs scripts/release/sign-updates.test.mjs scripts/release/collect-licenses.test.mjs
 cargo fmt --manifest-path apps/desktop-native/Cargo.toml -- --check
 cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
@@ -45,4 +45,4 @@ cargo build --manifest-path apps/desktop-native/Cargo.toml --locked --release
 cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
 ```
 
-桌面端使用 CPUI 原生 Rust 界面及 Windows 构建环境，不需要 WebView2 或浏览器测试环境。离屏界面测试使用合成设备和账号；可用 `--demo` 运行独立演示，演示不会访问真实凭据或管理设备。与正式程序并行演示时，请使用异名的演示可执行文件副本；升级前须退出所有旧版桌面程序，不要同时运行旧 Tauri 与原生桌面程序。[发布构建](docs/install-and-update.md#构建与发布)说明跨架构 CLI、测试安装包、正式签名与 GitHub Actions 的区别。项目代码遵循 [MIT 许可](LICENSE)。随包分发的依赖请查阅[第三方许可通知](docs/install-and-update.md#许可与第三方通知)。
+桌面端使用 CPUI 原生 Rust 界面及 Windows 构建环境，不需要 WebView2 或浏览器测试环境。离屏界面测试使用合成设备和账号；可用 `--demo` 运行独立演示，演示不会访问真实凭据或管理设备。与正式程序并行演示时，请使用异名的演示可执行文件副本；升级前须退出所有旧版桌面程序，不要同时运行旧 Tauri 与原生桌面程序。[发布构建](docs/install-and-update.md#构建与发布)说明跨架构 CLI、测试安装包、正式签名、Forgejo CI 与 GitHub 发布的区别。项目代码遵循 [MIT 许可](LICENSE)。随包分发的依赖请查阅[第三方许可通知](docs/install-and-update.md#许可与第三方通知)。

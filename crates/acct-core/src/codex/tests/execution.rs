@@ -1201,16 +1201,21 @@ fn live_job_plan_gates_the_loaded_binding_only_and_offline_plan_never_takes_prov
         ]),
     )
     .unwrap();
+    // This fixture owns a fresh profile and its gate files. Do not acquire and
+    // drop a temporary shared guard merely to create them: another Linux test
+    // can fork while that file description is locked, making the drop transient.
+    let gate_dir = tmp.path().join(".loginferry-maintenance");
+    crate::vault::create_private_dir(&gate_dir).unwrap();
     let exclusive = |tool: CliTool| {
-        drop(crate::maintenance_cli::managed_run_guard(&paths, tool).unwrap());
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(
-                tmp.path()
-                    .join(".loginferry-maintenance")
-                    .join(format!("{}.lock", tool.as_str())),
-            )
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(gate_dir.join(format!("{}.lock", tool.as_str())))
             .unwrap();
         file.try_lock().unwrap();
         file
@@ -1223,6 +1228,10 @@ fn live_job_plan_gates_the_loaded_binding_only_and_offline_plan_never_takes_prov
     // Unbound fixture deliberately has no credential/home, so even the live
     // query path can produce its unavailable plan without launching Codex.
     assert!(jobs_resume(&paths, "codex-fixture", true, 1).is_ok());
+    // Release the deliberately held raw lock explicitly before testing the
+    // other provider. A parallel child's inherited FD must not extend this
+    // fixture-only exclusive lock beyond the assertion that owned it.
+    codex_gate.unlock().unwrap();
     drop(codex_gate);
     let agy_gate = exclusive(CliTool::Agy);
     assert!(matches!(
@@ -1232,6 +1241,7 @@ fn live_job_plan_gates_the_loaded_binding_only_and_offline_plan_never_takes_prov
     let plan = jobs_resume(&paths, "codex-fixture", false, 1).unwrap();
     assert_eq!(plan.provider, AccountProvider::Codex);
     assert!(!plan.slot_available);
+    agy_gate.unlock().unwrap();
     drop(agy_gate);
 }
 

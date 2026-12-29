@@ -1,0 +1,311 @@
+name: LoginFerry checks (unsigned)
+# This pipeline is for a private, owner-controlled Forgejo repository. Grant
+# the Windows host runner only to trusted repositories; do not expose it to
+# untrusted forks or PRs. No repository secret is needed by any step.
+# Keep repository Actions OFF on the unpatched server. After the approved
+# upgrade and review, enable Actions and manually dispatch master first.
+# Only then consider adding a trusted master push trigger.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
+    runs-on: linux-x64
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Linux toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" = 0
+          node --version | grep -Eq '^v24\.'
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config
+          mkdir -p "$RUNNER_TEMP/loginferry-rustup"
+          cd "$RUNNER_TEMP/loginferry-rustup"
+          base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
+          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
+          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
+          hash=$(cut -d' ' -f1 rustup-init.sha256)
+          [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
+          printf '%s  rustup-init\n' "$hash" | sha256sum -c -
+          chmod +x rustup-init
+          export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
+          ./rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.1 --component clippy,rustfmt
+          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Check formatting and release scripts
+        run: |
+          set -euo pipefail
+          rustc --version | grep -Eq '^rustc 1\.100\.1 '
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path apps/desktop-native/Cargo.toml -- --check
+          node --test scripts/cospan/agy-bin.test.mjs scripts/release/sign-updates.test.mjs scripts/release/collect-licenses.test.mjs
+      - name: Strict workspace lint and tests
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          # Preserve full coverage; serialize the process-heavy Linux tests.
+          cargo test --workspace --locked -- --test-threads=1
+
+  validate-windows:
+    if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
+    runs-on: windows-x64:host
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify runner account toolchain and clean target directory
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((rustc --version) -notmatch '^rustc 1\.100\.1 ') { throw 'Provision Rust 1.100.1 in runner toolchain cache first.' }
+          if ((node --version) -notmatch '^v24\.') { throw 'Provision Node.js 24 for the runner service account.' }
+          $target = Join-Path $env:RUNNER_TEMP "lf-validate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+      - name: Run strict Windows workspace checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+  linux-cli:
+    if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
+    runs-on: linux-x64
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C link-self-contained=yes"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C link-self-contained=yes"
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
+      AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare musl tools inside the disposable container
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" = 0
+          node --version | grep -Eq '^v24\.'
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            dpkg --add-architecture arm64
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential curl ca-certificates pkg-config binutils musl-tools
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu musl-dev:arm64 qemu-user
+            command -v aarch64-linux-musl-gcc
+            command -v qemu-aarch64
+          fi
+          mkdir -p "$RUNNER_TEMP/loginferry-rustup"
+          cd "$RUNNER_TEMP/loginferry-rustup"
+          base="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}/rustup/dist/x86_64-unknown-linux-gnu"
+          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init" -o rustup-init
+          curl -fL --proto '=https' --proto-redir '=https' "$base/rustup-init.sha256" -o rustup-init.sha256
+          hash=$(cut -d' ' -f1 rustup-init.sha256)
+          [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]]
+          printf '%s  rustup-init\n' "$hash" | sha256sum -c -
+          chmod +x rustup-init
+          export CARGO_HOME="$RUNNER_TEMP/loginferry-cargo" RUSTUP_HOME="$RUNNER_TEMP/loginferry-rust"
+          ./rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --target "$TARGET"
+          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build static CLI and verify its extracted binary
+        run: |
+          set -euo pipefail
+          rustc --version | grep -Eq '^rustc 1\.95\.0 '
+          bash scripts/release/build-release.sh --target "$TARGET" --out-dir dist/artifacts
+          cd dist/artifacts
+          sha256sum -c SHA256SUMS.txt
+          mkdir -p extracted
+          tar -xzf "acct-$TARGET.tar.gz" -C extracted
+          for item in LICENSE THIRD-PARTY-NOTICES.txt THIRD-PARTY-MANIFEST.json Rust-Linux-LICENSE.html; do
+            test -s "extracted/$item"
+          done
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              actual=$(extracted/acct --version)
+              LC_ALL=C readelf -h extracted/acct | grep -q 'Advanced Micro Devices X86-64'
+              ;;
+            aarch64-unknown-linux-musl)
+              actual=$(qemu-aarch64 extracted/acct --version)
+              LC_ALL=C readelf -h extracted/acct | grep -q 'AArch64'
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$actual" = "acct $(cut -d' ' -f1 "acct-$TARGET.tar.gz.info")"
+      - uses: https://data.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # Forgejo v3
+        with:
+          name: linux-${{ matrix.target }}
+          path: |
+            dist/artifacts/acct-${{ matrix.target }}.tar.gz
+            dist/artifacts/acct-${{ matrix.target }}.tar.gz.info
+            dist/artifacts/Rust-Linux-LICENSE.html
+            dist/artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  desktop:
+    if: ${{ github.repository == 'accx/LoginFerry' && github.ref == 'refs/heads/master' }}
+    needs: [validate, validate-windows, linux-cli]
+    runs-on: windows-x64:host
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: https://data.forgejo.org/actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # Forgejo v3
+        with:
+          name: linux-x86_64-unknown-linux-musl
+          path: dist/linux-x64
+      - uses: https://data.forgejo.org/actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a
+        with:
+          name: linux-aarch64-unknown-linux-musl
+          path: dist/linux-arm64
+      - name: Verify exact build identity and intake
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $config = Get-Content -Raw apps/desktop-native/installer/tauri.conf.json | ConvertFrom-Json
+          $version = $config.version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A stable release version is required' }
+          foreach ($manifest in @('Cargo.toml', 'apps/desktop-native/Cargo.toml')) {
+            if ([regex]::Match((Get-Content -Raw $manifest), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value -ne $version) { throw "Version mismatch: $manifest" }
+          }
+          if (-not (Test-Path "docs/release-$version.md" -PathType Leaf)) { throw 'The versioned release notes are missing' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          if ((rustc --version) -notmatch '^rustc 1\.100\.1 ') { throw 'Required Rust toolchain not provisioned.' }
+          if ((node --version) -notmatch '^v24\.') { throw 'Required Node 24 not provisioned.' }
+          $target = Join-Path $env:RUNNER_TEMP "lf-desktop-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force dist/artifacts | Out-Null
+          $licenses = @()
+          foreach ($intake in @(@('dist/linux-x64','x86_64-unknown-linux-musl'), @('dist/linux-arm64','aarch64-unknown-linux-musl'))) {
+            $root = $intake[0]
+            $archive = "acct-$($intake[1]).tar.gz"
+            # Fixed inputs only, verify metadata and matching header/asset hash.
+            $expected = @($archive, "$archive.info", 'Rust-Linux-LICENSE.html', 'SHA256SUMS.txt') | Sort-Object
+            $actual = @(Get-ChildItem -LiteralPath $root -File | ForEach-Object Name) | Sort-Object
+            if (Compare-Object $expected $actual) { throw "Unexpected Linux artifact files: $root" }
+            $info = (Get-Content -Raw -LiteralPath (Join-Path $root "$archive.info")).Trim() -split ' '
+            if ($info.Count -ne 2 -or $info[0] -ne $version -or $info[1] -notmatch '^[a-f0-9]{64}$') { throw "Invalid archive info: $archive" }
+            if ((Get-FileHash -LiteralPath (Join-Path $root $archive) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $info[1]) { throw "Invalid archive hash: $archive" }
+            $linuxSums = @{}
+            foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt')) {
+              if ($line -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9_.-]+)$' -or $linuxSums.ContainsKey($Matches[2])) { throw "Invalid Linux checksum manifest: $root" }
+              $linuxSums[$Matches[2]] = $Matches[1]
+            }
+            if (Compare-Object (@($archive,'Rust-Linux-LICENSE.html') | Sort-Object) ($linuxSums.Keys | Sort-Object)) { throw "Unexpected Linux checksum manifest: $root" }
+            foreach ($name in $linuxSums.Keys) {
+              if ((Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $linuxSums[$name]) { throw "Linux checksum mismatch: $name" }
+            }
+            Copy-Item -LiteralPath (Join-Path $root $archive),(Join-Path $root "$archive.info") -Destination dist/artifacts
+            $licenses += (Get-FileHash -LiteralPath (Join-Path $root 'Rust-Linux-LICENSE.html') -Algorithm SHA256).Hash
+          }
+          if ($licenses[0] -ne $licenses[1]) { throw 'Linux notice mismatch' }
+          Copy-Item -LiteralPath dist/linux-x64/Rust-Linux-LICENSE.html -Destination dist/artifacts
+      - name: Install pinned packaging tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm --prefix scripts/release ci
+      - name: Native desktop and rendering tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --manifest-path apps/desktop-native/Cargo.toml --locked --lib
+          cargo clippy --manifest-path apps/desktop-native/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Build test installers without updater
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/release/build-release.ps1 -OutDir dist/artifacts
+      - name: Verify unsigned package assets and checksums
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = 'dist/artifacts'
+          $version = '${{ steps.version.outputs.version }}'
+          $expected = @(
+            'acct-x86_64-unknown-linux-musl.tar.gz',
+            'acct-aarch64-unknown-linux-musl.tar.gz',
+            'acct-x86_64-pc-windows-msvc.zip',
+            "AccountSwitcher_${version}_x64-setup.exe",
+            "AccountSwitcher_${version}_x64_zh-CN.msi",
+            'AccountSwitcher-LICENSE.txt',
+            'Rust-Linux-LICENSE.html',
+            'Rust-Windows-LICENSE.html',
+            'THIRD-PARTY-NOTICES.txt',
+            'THIRD-PARTY-MANIFEST.json'
+          )
+          $manifest = @{}
+          foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt')) {
+            if ($line -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9_.-]+)$' -or $manifest.ContainsKey($Matches[2])) { throw 'Invalid checksum manifest' }
+            $manifest[$Matches[2]] = $Matches[1]
+          }
+          if (Compare-Object ($expected | Sort-Object) ($manifest.Keys | Sort-Object)) { throw 'Package asset set mismatch' }
+          foreach ($name in $expected) {
+            $file = Get-Item -LiteralPath (Join-Path $root $name)
+            if ($file.Length -le 0 -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest[$name]) { throw "Invalid package $name" }
+          }
+          if (Get-ChildItem -LiteralPath $root -File | Where-Object { $_.Name -eq 'latest.json' -or $_.Extension -eq '.sig' -or $_.Name -eq 'update-config.json' }) {
+            throw 'Unsigned test pipeline unexpectedly generated update assets'
+          }
+      - uses: https://data.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
+        with:
+          name: test-installers-no-updater
+          path: |
+            dist/artifacts/*.tar.gz
+            dist/artifacts/*.zip
+            dist/artifacts/*.msi
+            dist/artifacts/*-setup.exe
+            dist/artifacts/AccountSwitcher-LICENSE.txt
+            dist/artifacts/Rust-Linux-LICENSE.html
+            dist/artifacts/Rust-Windows-LICENSE.html
+            dist/artifacts/THIRD-PARTY-NOTICES.txt
+            dist/artifacts/THIRD-PARTY-MANIFEST.json
+            dist/artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
